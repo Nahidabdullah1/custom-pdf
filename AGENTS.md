@@ -6,3 +6,7 @@
 4. Report সবসময় বাংলায়, সহজ ভাষায়।
 5. API key বা password কখনো code-এ লিখবে না, Git-এ commit করবে না।
 6. ব্যবহারকারী না বললে কোনো feature যোগ করবে না, কোনো file মুছবে না।
+7. প্রতিটা step শেষে report chat-এ নয়, `docs/PROGRESS.md`-র শেষে তারিখসহ লিখবে: কী করলে, test-এর ফল, কোনো সমস্যা বা প্রশ্ন থাকলে তা।
+8. Report লেখার পর commit করে GitHub-এ push করবে।
+9. Push ব্যর্থ হলে থেমে আমাকে বাংলায় জানাবে, জোর করে force push নয়।
+10. API key/password কখনো commit করবে না।

@@ -17,3 +17,13 @@
 - Git init + প্রথম commit
 
 নাম বদল: LeafPDF -> Custom PDF, folder এখন D:\Projects\custom-pdf
+
+## Step 2.5 — GitHub bridge setup (2026-12-29)
+
+- Private repo `Nahidabdullah1/custom-pdf`-এ push শুরু; এখন থেকে প্রতিটা step-এর report এখানে লেখা হবে।
+- কী করলাম:
+  - `docs/MASTER_PLAN.md`-এর line 140-এর উদাহরণ path `D:\Projects\leafpdf` → `D:\Projects\custom-pdf`
+  - `.gitignore` তৈরি: `node_modules/`, `dist/`, `src-tauri/target/`, `.env`, `.env.*`, `*.log`, `.DS_Store`, `Thumbs.db`
+  - `AGENTS.md`-এ নতুন নিয়ম যোগ: প্রতিটা step-এর report chat-এ নয়, `docs/PROGRESS.md`-র শেষে তারিখসহ; report লেখার পর commit ও GitHub-এ push; push ব্যর্থ হলে থেমে জানানো, force push নয়; API key/password কখনো commit নয়
+- Test: পরিবর্তনগুলো `git diff`-এ যাচাই, `git status` পরিষ্কার, `git push -u origin main` সফল
+- সমস্যা/প্রশ্ন: নেই

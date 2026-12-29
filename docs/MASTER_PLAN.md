@@ -137,7 +137,7 @@ winget install Microsoft.EdgeWebView2Runtime
 - OpenCode already setup করা আছে; শুধু project folder-এ চালাতে হবে।
 
 ### ধাপ C: Project folder
-- নতুন folder, যেমন `D:\Projects\leafpdf` (পুরোনো project থেকে আলাদা)
+- নতুন folder, যেমন `D:\Projects\custom-pdf` (পুরোনো project থেকে আলাদা)
 - ভেতরে docs: `README.md`, `AGENTS.md` (OpenCode-এর নিয়ম),
   `docs/SPEC.md`, `docs/ARCHITECTURE.md`, `docs/ROADMAP.md`, `docs/PROGRESS.md`
 - Git init, প্রথম commit শুধু docs দিয়ে — code-এর আগে design কাগজে
