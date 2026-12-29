@@ -109,13 +109,18 @@ fn open_pdf_document(
     ))
 }
 
-fn render_open_page(open: &OpenPdf, index: usize) -> Result<RenderedPng, String> {
+fn render_open_page(open: &OpenPdf, index: usize, scale: f64) -> Result<RenderedPng, String> {
     let total_start = Instant::now();
 
     if index >= open.page_count {
         return Err(format!(
             "Page index {index} is out of range (0..{})",
             open.page_count
+        ));
+    }
+    if !scale.is_finite() || !(0.05..=12.0).contains(&scale) {
+        return Err(format!(
+            "Render scale {scale} is out of range (0.05..=12.0)"
         ));
     }
 
@@ -125,8 +130,10 @@ fn render_open_page(open: &OpenPdf, index: usize) -> Result<RenderedPng, String>
         .get(index as i32)
         .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
 
-    // 2x scale (144 DPI) keeps text crisp when the page is fit to the window.
-    let render_config = PdfRenderConfig::new().scale_page_by_factor(2.0);
+    // Scale = CSS zoom × devicePixelRatio. Rendering at the final device
+    // resolution (rather than enlarging a fixed bitmap) keeps text crisp at
+    // 400% zoom.
+    let render_config = PdfRenderConfig::new().scale_page_by_factor(scale as f32);
 
     let render_start = Instant::now();
     let bitmap = page
@@ -196,7 +203,11 @@ fn open_pdf(
 }
 
 #[tauri::command(async)]
-fn render_page(state: State<'_, PdfState>, index: usize) -> Result<RenderedPage, String> {
+fn render_page(
+    state: State<'_, PdfState>,
+    index: usize,
+    scale: f64,
+) -> Result<RenderedPage, String> {
     let guard = state
         .open
         .lock()
@@ -205,11 +216,12 @@ fn render_page(state: State<'_, PdfState>, index: usize) -> Result<RenderedPage,
         .as_ref()
         .ok_or_else(|| "No PDF is open".to_string())?;
 
-    let rendered = render_open_page(open, index)?;
+    let rendered = render_open_page(open, index, scale)?;
 
     println!(
-        "render_page[{}]: render={:.1} ms, total={:.1} ms, {}x{}, png={} bytes",
+        "render_page[{}]: scale={:.3}, render={:.1} ms, total={:.1} ms, {}x{}, png={} bytes",
         index,
+        scale,
         rendered.render_ms,
         rendered.total_ms,
         rendered.width,
@@ -322,7 +334,7 @@ mod tests {
         assert!((info.pages[1].width - 612.0).abs() < 0.01);
         assert!((info.pages[1].height - 792.0).abs() < 0.01);
 
-        let first = render_open_page(&open, 0).expect("render page 0");
+        let first = render_open_page(&open, 0, 2.0).expect("render page 0");
         println!(
             "TEST render_page[0]: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
             first.width, first.height, first.png.len(), first.render_ms, first.total_ms
@@ -330,7 +342,22 @@ mod tests {
         assert_eq!(&first.png[..4], b"\x89PNG");
         assert_eq!((first.width, first.height), (1190, 1684));
 
-        let second = render_open_page(&open, 1).expect("render page 1");
+        // Scale comes from the caller, so zoomed views can be rendered at their
+        // true resolution instead of upscaling the 2x bitmap.
+        let actual_size = render_open_page(&open, 0, 1.0).expect("render page 0 at 100%");
+        println!(
+            "TEST render_page[0] @ scale 1.0: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
+            actual_size.width,
+            actual_size.height,
+            actual_size.png.len(),
+            actual_size.render_ms,
+            actual_size.total_ms
+        );
+        assert_eq!((actual_size.width, actual_size.height), (595, 842));
+        assert!(render_open_page(&open, 0, 0.0).is_err());
+        assert!(render_open_page(&open, 0, f64::NAN).is_err());
+
+        let second = render_open_page(&open, 1, 2.0).expect("render page 1");
         println!(
             "TEST render_page[1]: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
             second.width, second.height, second.png.len(), second.render_ms, second.total_ms
@@ -339,14 +366,14 @@ mod tests {
         assert_eq!((second.width, second.height), (1224, 1584));
 
         // Rendering the same page again reuses the held document.
-        let again = render_open_page(&open, 0).expect("render page 0 again");
+        let again = render_open_page(&open, 0, 2.0).expect("render page 0 again");
         assert_eq!((again.width, again.height), (1190, 1684));
-        assert!(render_open_page(&open, 3).is_err());
+        assert!(render_open_page(&open, 3, 2.0).is_err());
 
         // A second document in the same process must also open and render.
         let (open2, info2) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf again");
         assert_eq!(info2.page_count, 3);
-        let third = render_open_page(&open2, 2).expect("render page 2");
+        let third = render_open_page(&open2, 2, 2.0).expect("render page 2");
         assert_eq!(&third.png[..4], b"\x89PNG");
 
         drop(open);

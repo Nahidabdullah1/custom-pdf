@@ -11,12 +11,17 @@ export type Stroke = {
 };
 
 export const INK_COLOR = "#111111";
+// Ink widths are tuned at a 680 CSS px page width. At any zoom the width is
+// scaled with the page, so an existing stroke keeps its place and its relative
+// thickness instead of getting thinner as the page grows.
+const INK_REFERENCE_WIDTH = 680;
 
 // Black ballpoint: ~2.5px effective width. With no real pressure (mouse),
 // perfect-freehand simulates light pressure from velocity so the line
 // thickens slightly on slow strokes and thins on fast ones.
+const PEN_SIZE = 3.2;
 const PEN_OPTIONS: StrokeOptions = {
-  size: 3.2,
+  size: PEN_SIZE,
   thinning: 0.4,
   smoothing: 0.5,
   streamline: 0.65,
@@ -56,7 +61,10 @@ export function clearCanvas(ctx: CanvasRenderingContext2D): void {
 export function buildPenPath(points: PagePoint[], pageWidthCss: number): Path2D | null {
   if (points.length === 0 || pageWidthCss <= 0) return null;
   const scaled = points.map(([nx, ny]) => [nx * pageWidthCss, ny * pageWidthCss]);
-  const outline = getStroke(scaled, PEN_OPTIONS);
+  const outline = getStroke(scaled, {
+    ...PEN_OPTIONS,
+    size: PEN_SIZE * (pageWidthCss / INK_REFERENCE_WIDTH),
+  });
   if (outline.length === 0) return null;
   return new Path2D(getSvgPathFromStroke(outline));
 }
@@ -180,7 +188,11 @@ export function compositeHighlight(
   scratchCtx.clearRect(0, 0, scratch.width, scratch.height);
   scratchCtx.restore();
 
-  const path = buildChiselPath(points, pageWidthCss, HIGHLIGHT_WIDTH);
+  const path = buildChiselPath(
+    points,
+    pageWidthCss,
+    HIGHLIGHT_WIDTH * (pageWidthCss / INK_REFERENCE_WIDTH),
+  );
   if (!path) return;
   scratchCtx.fillStyle = HIGHLIGHT_COLOR;
   scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even

@@ -7,10 +7,21 @@ import type { Stroke, Tool } from "./ink";
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
+const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400] as const;
+const MIN_ZOOM = ZOOM_STEPS[0];
+const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
+const ZOOM_RENDER_DEBOUNCE_MS = 220;
+const PAGE_SIDE_PADDING = 48;
+const FIT_VERTICAL_MARGIN = 180;
+
+type FitMode = "page" | "width" | null;
 
 type CachedEntry = {
   data: RenderedPage;
   lastUsed: number;
+  pageIndex: number;
+  scaleKey: string;
+  scale: number;
 };
 
 type HistoryEntry = {
@@ -23,6 +34,37 @@ type PdfDocState = {
   info: PdfInfo;
 };
 
+type PendingAnchor = {
+  pageIndex: number;
+  relX: number;
+  relY: number;
+  viewX: number;
+  viewY: number;
+};
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function deviceScaleForZoom(zoom: number): number {
+  return (zoom / 100) * (window.devicePixelRatio || 1);
+}
+
+function formatScale(scale: number): string {
+  return scale.toFixed(3);
+}
+
+function pageCacheKey(scaleKey: string, pageIndex: number): string {
+  return `${scaleKey}:${pageIndex}`;
+}
+
+function nextZoomStep(current: number, direction: 1 | -1): number {
+  if (direction > 0) {
+    return ZOOM_STEPS.find((step) => step > current + 0.01) ?? MAX_ZOOM;
+  }
+  return [...ZOOM_STEPS].reverse().find((step) => step < current - 0.01) ?? MIN_ZOOM;
+}
+
 function App() {
   const [doc, setDoc] = useState<PdfDocState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -32,6 +74,9 @@ function App() {
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [inkVersion, setInkVersion] = useState(0);
+  const [zoom, setZoom] = useState(100);
+  const [fitMode, setFitMode] = useState<FitMode>(null);
+  const [renderScale, setRenderScale] = useState(() => deviceScaleForZoom(100));
   const [, setCacheVersion] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -41,12 +86,21 @@ function App() {
   const intersectingRef = useRef<Set<number>>(new Set());
   const scrollRafRef = useRef<number | null>(null);
 
-  // Rendered page images (LRU, max MAX_CACHED_PAGES). Mutated via ref so adding
-  // a page image only re-renders the one PageView whose data changed.
-  const cacheRef = useRef<Map<number, CachedEntry>>(new Map());
+  const zoomRef = useRef(100);
+  const fitModeRef = useRef<FitMode>(null);
+  const renderScaleRef = useRef(renderScale);
+  const zoomTimerRef = useRef<number | null>(null);
+  const zoomSettlingRef = useRef(false);
+  const pendingAnchorRef = useRef<PendingAnchor | null>(null);
+  const wheelAnchorRef = useRef<PendingAnchor | null>(null);
+  const wheelAnchorAtRef = useRef(0);
+
+  // Rendered images are keyed by render scale + page. The cache is shared
+  // across zoom levels but still capped at MAX_CACHED_PAGES entries.
+  const cacheRef = useRef<Map<string, CachedEntry>>(new Map());
   const touchSeqRef = useRef(0);
   const wantedRef = useRef<number[]>([]);
-  const failedPagesRef = useRef<Set<number>>(new Set());
+  const failedRef = useRef<Set<string>>(new Set());
   const inFlightRef = useRef(false);
   const openingRef = useRef(false);
   const docIdRef = useRef(0);
@@ -94,49 +148,221 @@ function App() {
     [],
   );
 
-  // One render_page request at a time. Before each request, pick the first
-  // page from the current wanted set (visible pages + the next one), so pages
-  // skipped during fast scrolling are never rendered.
+  useEffect(
+    () => () => {
+      if (zoomTimerRef.current !== null) {
+        window.clearTimeout(zoomTimerRef.current);
+        zoomTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Capture the page point under a screen position before changing zoom.
+  const captureAnchorAt = useCallback(
+    (clientX: number, clientY: number, pageIndex?: number): PendingAnchor | null => {
+      const root = scrollRef.current;
+      const els = pageElsRef.current;
+      if (!root || els.length === 0) return null;
+
+      let el: HTMLElement | null =
+        pageIndex !== undefined ? (els[pageIndex] ?? null) : null;
+      if (!el) {
+        for (const candidate of els) {
+          const rect = candidate.getBoundingClientRect();
+          if (
+            clientX >= rect.left &&
+            clientX <= rect.right &&
+            clientY >= rect.top &&
+            clientY <= rect.bottom
+          ) {
+            el = candidate;
+            break;
+          }
+        }
+      }
+      if (!el) {
+        const centerIndex = Math.min(els.length - 1, computeCurrentPage() - 1);
+        el = els[centerIndex] ?? els[0];
+      }
+      if (!el) return null;
+
+      const rootRect = root.getBoundingClientRect();
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+
+      return {
+        pageIndex: Number(el.dataset.pageIndex ?? 0),
+        relX: clamp((clientX - rect.left) / rect.width, 0, 1),
+        relY: clamp((clientY - rect.top) / rect.height, 0, 1),
+        viewX: clientX - rootRect.left,
+        viewY: clientY - rootRect.top,
+      };
+    },
+    [computeCurrentPage],
+  );
+
+  const captureViewportCenterAnchor = useCallback(
+    (pageIndex?: number): PendingAnchor | null => {
+      const root = scrollRef.current;
+      if (!root) return null;
+      const rect = root.getBoundingClientRect();
+      return captureAnchorAt(
+        rect.left + root.clientWidth / 2,
+        rect.top + root.clientHeight / 2,
+        pageIndex,
+      );
+    },
+    [captureAnchorAt],
+  );
+
+  // Used by Fit page: after zooming, centre the whole page in the viewport.
+  const capturePageCenterAnchor = useCallback(
+    (pageIndex: number): PendingAnchor | null => {
+      const root = scrollRef.current;
+      const el = pageElsRef.current[pageIndex];
+      if (!root || !el) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      return {
+        pageIndex,
+        relX: 0.5,
+        relY: 0.5,
+        viewX: root.clientWidth / 2,
+        viewY: root.clientHeight / 2,
+      };
+    },
+    [],
+  );
+
+  const settleZoomRender = useCallback(() => {
+    zoomSettlingRef.current = false;
+    wheelAnchorRef.current = null;
+    wheelAnchorAtRef.current = 0;
+    const scale = deviceScaleForZoom(zoomRef.current);
+    renderScaleRef.current = scale;
+    failedRef.current.clear();
+    setRenderScale(scale);
+    pumpRef.current();
+  }, []);
+
+  const changeZoom = useCallback(
+    (
+      requestedZoom: number,
+      options?: { fit?: FitMode; anchor?: PendingAnchor | null; immediate?: boolean },
+    ) => {
+      const nextZoom = clamp(requestedZoom, MIN_ZOOM, MAX_ZOOM);
+      const fitWasProvided = options !== undefined && "fit" in options;
+      const nextFit = fitWasProvided ? (options?.fit ?? null) : fitModeRef.current;
+      const fitChanged = nextFit !== fitModeRef.current;
+
+      if (fitWasProvided) {
+        fitModeRef.current = nextFit;
+        setFitMode(nextFit);
+      }
+
+      const zoomChanged = Math.abs(nextZoom - zoomRef.current) >= 0.001;
+      if (!zoomChanged && !fitChanged) return;
+
+      if (options?.anchor) pendingAnchorRef.current = options.anchor;
+      zoomRef.current = nextZoom;
+      setZoom(nextZoom);
+
+      if (zoomTimerRef.current !== null) {
+        window.clearTimeout(zoomTimerRef.current);
+        zoomTimerRef.current = null;
+      }
+
+      if (options?.immediate) {
+        settleZoomRender();
+        return;
+      }
+
+      zoomSettlingRef.current = true;
+      zoomTimerRef.current = window.setTimeout(() => {
+        zoomTimerRef.current = null;
+        settleZoomRender();
+      }, ZOOM_RENDER_DEBOUNCE_MS);
+    },
+    [settleZoomRender],
+  );
+
+  // One render_page request at a time. Rendering is paused while a zoom
+  // gesture is still settling, so wheel zoom sends only one request at the end.
   const pump = useCallback(() => {
-    if (inFlightRef.current || openingRef.current) return;
+    if (inFlightRef.current || openingRef.current || zoomSettlingRef.current) return;
     const generation = docIdRef.current;
     if (generation === 0) return;
 
     const cache = cacheRef.current;
-    const failed = failedPagesRef.current;
-    const index = wantedRef.current.find((i) => !cache.has(i) && !failed.has(i));
+    const failed = failedRef.current;
+    const scale = renderScaleRef.current;
+    const scaleKey = formatScale(scale);
+    const index = wantedRef.current.find((i) => {
+      const key = pageCacheKey(scaleKey, i);
+      return !cache.has(key) && !failed.has(key);
+    });
     if (index === undefined) return;
 
+    const requestKey = pageCacheKey(scaleKey, index);
     inFlightRef.current = true;
-    invoke<RenderedPage>("render_page", { index })
+    invoke<RenderedPage>("render_page", { index, scale })
       .then((rendered) => {
         if (docIdRef.current !== generation) return;
 
-        cache.set(index, { data: rendered, lastUsed: ++touchSeqRef.current });
+        cache.set(requestKey, {
+          data: rendered,
+          lastUsed: ++touchSeqRef.current,
+          pageIndex: index,
+          scaleKey,
+          scale,
+        });
 
-        // Keep at most 20 rendered pages; drop the least-recently-used page
-        // that is not currently wanted.
+        // Keep at most 20 rendered pages across all zoom levels; drop the
+        // least-recently-used entry that is not wanted at the current scale.
         while (cache.size > MAX_CACHED_PAGES) {
-          const wanted = new Set(wantedRef.current);
-          let victimIndex = -1;
+          const wantedKeys = new Set(
+            wantedRef.current.map((i) =>
+              pageCacheKey(formatScale(renderScaleRef.current), i),
+            ),
+          );
+          // While a new zoom is still rendering, the visible pages may be
+          // showing their newest old-scale image. Protect that one too so the
+          // temporary scaled image does not blink away.
+          for (const pageIndex of intersectingRef.current) {
+            let newestKey: string | null = null;
+            let newestUsed = -1;
+            for (const [key, entry] of cache) {
+              if (entry.pageIndex === pageIndex && entry.lastUsed > newestUsed) {
+                newestUsed = entry.lastUsed;
+                newestKey = key;
+              }
+            }
+            if (newestKey) wantedKeys.add(newestKey);
+          }
+
+          let victimKey: string | null = null;
           let victimUsed = Infinity;
-          for (const [i, entry] of cache) {
-            if (!wanted.has(i) && entry.lastUsed < victimUsed) {
+          for (const [key, entry] of cache) {
+            if (!wantedKeys.has(key) && entry.lastUsed < victimUsed) {
               victimUsed = entry.lastUsed;
-              victimIndex = i;
+              victimKey = key;
             }
           }
-          if (victimIndex < 0) break;
-          cache.delete(victimIndex);
-          console.log(`page cache: evicted page ${victimIndex + 1}`);
+          if (victimKey === null) break;
+          const victim = cache.get(victimKey);
+          cache.delete(victimKey);
+          console.log(
+            `page cache: evicted page ${(victim?.pageIndex ?? 0) + 1} at ${victim?.scaleKey ?? "?"}x`,
+          );
         }
 
         setCacheVersion((v) => v + 1);
       })
       .catch((err) => {
         if (docIdRef.current !== generation) return;
-        failed.add(index);
-        console.error(`render_page[${index}] failed:`, err);
+        failed.add(requestKey);
+        console.error(`render_page[${index}] at ${scaleKey}x failed:`, err);
         setError(`Page ${index + 1}: ${String(err)}`);
       })
       .finally(() => {
@@ -164,8 +390,13 @@ function App() {
     }
     wantedRef.current = wanted;
 
+    const displayScaleKey = formatScale(deviceScaleForZoom(zoomRef.current));
     for (const index of visiblePages) {
-      const entry = cacheRef.current.get(index);
+      const entry =
+        cacheRef.current.get(pageCacheKey(displayScaleKey, index)) ??
+        Array.from(cacheRef.current.values())
+          .filter((candidate) => candidate.pageIndex === index)
+          .sort((a, b) => b.lastUsed - a.lastUsed)[0];
       if (entry) entry.lastUsed = ++touchSeqRef.current;
     }
 
@@ -219,6 +450,43 @@ function App() {
     };
   }, [doc, computeCurrentPage]);
 
+  // Apply a pending zoom anchor after the new page sizes are laid out. This is
+  // what keeps the cursor point (or the page at viewport centre) fixed.
+  useLayoutEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor) return;
+    pendingAnchorRef.current = null;
+
+    const root = scrollRef.current;
+    const stack = stackRef.current;
+    if (!root || !stack) return;
+    const page = stack.querySelector<HTMLElement>(
+      `[data-page-index="${anchor.pageIndex}"]`,
+    );
+    if (!page) return;
+
+    const rootRect = root.getBoundingClientRect();
+    const pageRect = page.getBoundingClientRect();
+    if (pageRect.width <= 0 || pageRect.height <= 0) return;
+
+    const pageLeft = pageRect.left - rootRect.left + root.scrollLeft;
+    const pageTop = pageRect.top - rootRect.top + root.scrollTop;
+    const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
+    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+
+    root.scrollLeft = clamp(
+      pageLeft + anchor.relX * pageRect.width - anchor.viewX,
+      0,
+      maxLeft,
+    );
+    root.scrollTop = clamp(
+      pageTop + anchor.relY * pageRect.height - anchor.viewY,
+      0,
+      maxTop,
+    );
+    handleScroll();
+  }, [zoom, handleScroll]);
+
   // New document: start at the top of the scroll container.
   useLayoutEffect(() => {
     if (!doc) return;
@@ -226,14 +494,163 @@ function App() {
     const root = scrollRef.current;
     if (root) {
       root.scrollTop = 0;
+      root.scrollLeft = 0;
       root.focus({ preventScroll: true });
     }
     setCurrentPage(1);
   }, [doc]);
 
-  // Esc toggles drawing on/off; PageUp/PageDown/arrows scroll the viewer.
+  const fitZoomFor = useCallback(
+    (mode: FitMode, pageIndex: number, infoOverride?: PdfInfo): number | null => {
+      if (!mode) return null;
+      const root = scrollRef.current;
+      const info = infoOverride ?? doc?.info;
+      if (!root || !info) return null;
+      const page = info.pages[pageIndex] ?? info.pages[0];
+      if (!page || page.width <= 0 || page.height <= 0) return null;
+
+      const availableWidth = Math.max(80, root.clientWidth - PAGE_SIDE_PADDING);
+      const availableHeight = Math.max(80, root.clientHeight - FIT_VERTICAL_MARGIN);
+      const widthZoom = (availableWidth / page.width) * 100;
+      const heightZoom = (availableHeight / page.height) * 100;
+      const raw = mode === "width" ? widthZoom : Math.min(widthZoom, heightZoom);
+      return clamp(raw, MIN_ZOOM, MAX_ZOOM);
+    },
+    [doc],
+  );
+
+  const handleFit = useCallback(
+    (mode: Exclude<FitMode, null>) => {
+      const pageIndex = Math.max(0, computeCurrentPage() - 1);
+      const nextZoom = fitZoomFor(mode, pageIndex);
+      if (nextZoom === null) return;
+      wheelAnchorRef.current = null;
+      wheelAnchorAtRef.current = 0;
+      const anchor =
+        mode === "page"
+          ? capturePageCenterAnchor(pageIndex)
+          : captureViewportCenterAnchor(pageIndex);
+      changeZoom(nextZoom, { fit: mode, anchor });
+    },
+    [
+      changeZoom,
+      capturePageCenterAnchor,
+      captureViewportCenterAnchor,
+      computeCurrentPage,
+      fitZoomFor,
+    ],
+  );
+
+  const stepZoomBy = useCallback(
+    (direction: 1 | -1) => {
+      const next = nextZoomStep(zoomRef.current, direction);
+      if (Math.abs(next - zoomRef.current) < 0.001) return;
+
+      // Rapid +/− clicks are one gesture, same as a Ctrl+wheel burst.
+      const now = performance.now();
+      if (
+        !wheelAnchorRef.current ||
+        now - wheelAnchorAtRef.current > ZOOM_RENDER_DEBOUNCE_MS + 250
+      ) {
+        wheelAnchorRef.current = captureViewportCenterAnchor();
+      }
+      wheelAnchorAtRef.current = now;
+      const anchor = wheelAnchorRef.current;
+      changeZoom(next, { fit: null, anchor });
+    },
+    [changeZoom, captureViewportCenterAnchor],
+  );
+
+  // Recalculate Fit page/Fit width whenever the viewer changes size.
+  useEffect(() => {
+    if (!doc || !fitMode) return;
+    const root = scrollRef.current;
+    if (!root) return;
+
+    let raf = 0;
+    const observer = new ResizeObserver(() => {
+      if (raf !== 0) cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const mode = fitModeRef.current;
+        if (!mode) return;
+        const pageIndex = Math.max(0, computeCurrentPage() - 1);
+        const nextZoom = fitZoomFor(mode, pageIndex);
+        if (nextZoom === null || Math.abs(nextZoom - zoomRef.current) < 0.01) {
+          return;
+        }
+        const anchor =
+          mode === "page"
+            ? capturePageCenterAnchor(pageIndex)
+            : captureViewportCenterAnchor(pageIndex);
+        changeZoom(nextZoom, { fit: mode, anchor });
+      });
+    });
+    observer.observe(root);
+
+    return () => {
+      if (raf !== 0) cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [
+    doc,
+    fitMode,
+    changeZoom,
+    capturePageCenterAnchor,
+    captureViewportCenterAnchor,
+    computeCurrentPage,
+    fitZoomFor,
+  ]);
+
+  // Ctrl + wheel zooms around the cursor. Plain wheel keeps native scrolling.
+  useEffect(() => {
+    if (!doc) return;
+    const root = scrollRef.current;
+    if (!root) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey || e.deltaY === 0) return;
+      e.preventDefault();
+      const direction: 1 | -1 = e.deltaY < 0 ? 1 : -1;
+      const next = nextZoomStep(zoomRef.current, direction);
+      if (Math.abs(next - zoomRef.current) < 0.001) return;
+
+      // A burst of wheel notches is one gesture: remember the page point that
+      // was under the cursor when it started, so intermediate layout changes
+      // cannot make the anchor drift.
+      const now = performance.now();
+      if (
+        !wheelAnchorRef.current ||
+        now - wheelAnchorAtRef.current > ZOOM_RENDER_DEBOUNCE_MS + 250
+      ) {
+        wheelAnchorRef.current = captureAnchorAt(e.clientX, e.clientY);
+      }
+      wheelAnchorAtRef.current = now;
+      const anchor = wheelAnchorRef.current;
+      if (!anchor) return;
+      changeZoom(next, { fit: null, anchor });
+    };
+
+    root.addEventListener("wheel", onWheel, { passive: false });
+    return () => root.removeEventListener("wheel", onWheel);
+  }, [doc, captureAnchorAt, changeZoom]);
+
+  // Esc toggles drawing on/off; Ctrl+0 resets zoom; PageUp/PageDown/arrows
+  // scroll the viewer.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (e.key === "0" || e.code === "Numpad0")
+      ) {
+        e.preventDefault();
+        wheelAnchorRef.current = null;
+        wheelAnchorAtRef.current = 0;
+        const anchor = captureViewportCenterAnchor();
+        changeZoom(100, { fit: null, anchor });
+        return;
+      }
+
       if (e.key === "Escape") {
         e.preventDefault();
         const next = !inkEnabledRef.current;
@@ -277,7 +694,7 @@ function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [captureViewportCenterAnchor, changeZoom]);
 
   const handleStrokeCommitted = useCallback((pageIndex: number, stroke: Stroke) => {
     const list = strokesByPageRef.current.get(pageIndex);
@@ -333,11 +750,29 @@ function App() {
         const nextId = docIdRef.current + 1;
         docIdRef.current = nextId;
         wantedRef.current = [];
-        failedPagesRef.current.clear();
+        failedRef.current.clear();
         cacheRef.current.clear();
         strokesByPageRef.current.clear();
         historyRef.current = [];
         drawingRef.current = false;
+        pendingAnchorRef.current = null;
+
+        if (zoomTimerRef.current !== null) {
+          window.clearTimeout(zoomTimerRef.current);
+          zoomTimerRef.current = null;
+        }
+        zoomSettlingRef.current = false;
+        wheelAnchorRef.current = null;
+        wheelAnchorAtRef.current = 0;
+
+        const activeFit = fitModeRef.current;
+        const fitted = activeFit ? fitZoomFor(activeFit, 0, info) : null;
+        const nextZoom = fitted ?? zoomRef.current;
+        zoomRef.current = nextZoom;
+        setZoom(nextZoom);
+        const nextScale = deviceScaleForZoom(nextZoom);
+        renderScaleRef.current = nextScale;
+        setRenderScale(nextScale);
 
         setVisiblePages([]);
         setCurrentPage(1);
@@ -355,6 +790,23 @@ function App() {
   }
 
   const pageCount = doc?.info.page_count ?? 0;
+  const visibleSet = new Set(visiblePages);
+
+  // Fall back to the newest cached image of the same page while the sharp
+  // image for the new zoom is being rendered. Old images stretch temporarily.
+  const displayScaleKey = formatScale(deviceScaleForZoom(zoom));
+  const latestByPage = new Map<number, CachedEntry>();
+  for (const entry of cacheRef.current.values()) {
+    const previous = latestByPage.get(entry.pageIndex);
+    if (!previous || entry.lastUsed > previous.lastUsed) {
+      latestByPage.set(entry.pageIndex, entry);
+    }
+  }
+  const renderedForPage = (index: number): RenderedPage | null => {
+    const exact = cacheRef.current.get(pageCacheKey(displayScaleKey, index));
+    if (exact) return exact.data;
+    return latestByPage.get(index)?.data ?? null;
+  };
 
   return (
     <main className="app">
@@ -405,6 +857,48 @@ function App() {
           <span className="ink-status">
             {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}
           </span>
+
+          <div className="zoom-controls" role="group" aria-label="Zoom controls">
+            <button
+              className="zoom-button"
+              onClick={() => stepZoomBy(-1)}
+              disabled={zoom <= MIN_ZOOM}
+              aria-label="Zoom out"
+              title="Zoom out"
+            >
+              −
+            </button>
+            <span className="zoom-value" aria-live="polite" title="Ctrl+0 = 100%">
+              {Math.round(zoom)}%
+            </span>
+            <button
+              className="zoom-button"
+              onClick={() => stepZoomBy(1)}
+              disabled={zoom >= MAX_ZOOM}
+              aria-label="Zoom in"
+              title="Zoom in"
+            >
+              +
+            </button>
+            <span className="zoom-separator" aria-hidden="true" />
+            <button
+              className="zoom-fit"
+              aria-pressed={fitMode === "page"}
+              onClick={() => handleFit("page")}
+              title="Fit the current page in the window"
+            >
+              Fit page
+            </button>
+            <button
+              className="zoom-fit"
+              aria-pressed={fitMode === "width"}
+              onClick={() => handleFit("width")}
+              title="Fit the current page width in the window"
+            >
+              Fit width
+            </button>
+          </div>
+
           <span className="page-indicator" title="Current page / total pages">
             {currentPage} / {pageCount}
           </span>
@@ -416,8 +910,9 @@ function App() {
                   key={`${doc.key}-${index}`}
                   pageIndex={index}
                   info={info}
-                  rendered={cacheRef.current.get(index)?.data ?? null}
-                  mountCanvas={visiblePages.includes(index)}
+                  widthCss={Math.max(1, (info.width * zoom) / 100)}
+                  rendered={renderedForPage(index)}
+                  mountCanvas={visibleSet.has(index)}
                   tool={tool}
                   inkEnabled={inkEnabled}
                   inkVersion={inkVersion}

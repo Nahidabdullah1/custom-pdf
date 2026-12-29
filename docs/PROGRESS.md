@@ -114,3 +114,30 @@
   - আসল বড় PDF: `DOC-20250217-WA0007.pdf` (136 page, 128.4 MB) — open 401.5 ms; 1.2 সেকেন্ডে page 119 পর্যন্ত fast scroll, গড় frame 19 ms, max 66.6 ms, long task/stall নেই; শুধু page 119 ও 120 নতুন render হয়েছে (render ~2.5 s/debug build), বাকি 131 page placeholder থেকেছে। 400% zoom এখনো Step 8-এর কাজ।
   - নতুন PDF খুললে scrollTop 0, indicator `1 / N`, আগের cache ও stroke পরিষ্কার হয় — যাচাই করা হয়েছে।
 - সমস্যা/প্রশ্ন: debug build-এ scanned page-এর PNG encode ~2.3–2.6 s, তাই থামার পর image আসতে কিছুটা সময় লাগে (placeholder দেখা যায়); release build-এ অনেক কম হবে। user-এর নিজে scroll/feel test করা বাকি।
+
+## Step 8 — Zoom, fit page and width (2026-12-30)
+
+- Status: Done (self-test পাস; user-এর নিজে test করা বাকি)
+- কী করলাম:
+  - Rust: `render_page(index, scale)` এখন caller-এর দেওয়া scale-এ render করে (scale সীমা 0.05–12.0, invalid/NaN হলে error)। Frontend scale = zoom × devicePixelRatio, তাই 400%-এ যে bitmap আসে সেটা CSS-এ stretch হয় না — device pixel-এর সাথে 1:1 মেলে এবং লেখা ধারালো থাকে।
+  - Zoom control নিচে ডান কোণায়: `−`, শতাংশ, `+`; ধাপ 25, 50, 75, 100, 125, 150, 200, 300, 400। দুই প্রান্তে বাটন disabled। `Fit page` ও `Fit width` বাটন পাশে; aktif fit বাটন হলুদ দেখায়।
+  - `Ctrl + mouse wheel` cursor-এর নিচের page point ধরে zoom করে; `Ctrl+0` 100%-এ ফেরে। Ctrl+wheel শুধু viewer-এ ধরা হয়, browser-এর নিজের zoom হয় না।
+  - Zoom gesture-এর শেষে 220 ms debounce করে তবেই নতুন scale-এ render request যায়। Wheel/+/− চাপার মাঝপথে render হয় না; দেখা page-এর পুরোনো image CSS-এ scale হয়ে দেখানো হয়, নতুন sharp image এলে সেটি replace করে।
+  - Scroll position: zoom-এর আগে cursor (Ctrl+wheel) বা viewport-এর centre-এর page coordinate ধরা হয়, নতুন layout-এর পর সেই point আবার সেই জায়গায় বসানো হয়। Fit page-এ current page-কে centre করে পুরো page দেখানো হয়। তাই zoom করলে first page-এ ফিরে যায় না।
+  - Fit page/Fit width `ResizeObserver` দিয়ে window resize-এ আবার হিসাব হয়; fit page-এর available height toolbar ও নিচের control-এর জায়গা বাদ দিয়ে নেওয়া হয়, যাতে পুরো page দেখা যায়।
+  - Cache এখন `scale + page` key-এ আলাদা; মোট 20 entry-র LRU সীমা আগের মতোই। Zoom করতে করতে কোনো page-এর নতুন-scale image না এলে তার সবচেয়ে নতুন পুরোনো-scale image temporary fallback হিসেবে দেখানো হয়; 20-entry cap-এ visible page-এর fallback রক্ষা করা হয়। বড় zoom-এ decoded image memory কমাতে offscreen page-এর `<img>` DOM-এ mount করা হয় না, তবে data URL cache-এ থাকে।
+  - Ink: stroke page coordinate-এ normalized থাকে; ink-এর প্রস্থও page width-এর সাথে scale হয় (`INK_REFERENCE_WIDTH = 680`)। তাই zoom করলে stroke একই page জায়গায় থাকে এবং page-এর সাথে বড়-ছোট হয়; 200% ও 300%-এ আঁকা ও scroll করে ফেরা পরীক্ষা করা হয়েছে।
+  - নতুন dependency নেই; tab/toolbar/find/contents কিছুই যোগ করা হয়নি।
+- Test:
+  - `cargo test -- --nocapture`: পাস — scale 2.0-এ 1190×1684, scale 1.0-এ 595×842, scale 0/NaN error, page range ও document reuse যাচাই।
+  - `npm run build`: পাস (TypeScript + Vite)।
+  - 136-page `DOC-20250217-WA0007.pdf` (128.4 MB): 100%-এ page CSS 848.16×611.88, render image 1272×918 (DPR 1.5), open 75.2 ms (test instance-এ)। `+` ধাপে 125, 150, 200, 300, 400 দেখা গেছে; `−` ধাপে 300, 200, 150, 125, 100, 75, 50, 25; 400/25-এ button disabled। 125%-এ render scale 1.875, image 1590×1147।
+  - 400% (136-page): page CSS 3392.64×2447.51, render image 5089×3671 (scale 6.0), `naturalWidth / CSS width = 1.5` — অর্থাৎ device pixel-এ 1:1, blurry enlargement নয়। Debug build-এ scanned page render total 15.1 s (render 236 ms, বাকিটা PNG encode); নতুন image আসার আগে পুরোনো 1272-wide image scaled অবস্থায় ছিল।
+  - 400% vector PDF (60-page synthetic): page CSS 2380×3368, image 3570×5052, scale 6.0; screenshot-এ vector লেখা ধারালো দেখা গেছে; render total 5.16 s (debug)।
+  - Ctrl+wheel: cursor (400,350)-এ 3 notch-এ 100→200%; anchor page coordinate `relX 0.22608 → 0.22598`, `relY 0.43473 → 0.43473` — cursor-এর জায়গা ধরে আছে। ওই burst-এ intermediate scale render হয়নি; শুধু final scale 3.0-এর render হয়েছে।
+  - Page position: 136-page PDF-এ page 50-এ দাঁড়িয়ে 200→150→100% করলে indicator প্রতিবার `50 / 136` থেকেছে; Ctrl+0-তেও page 50-ই থেকেছে, page 1-এ লাফায়নি। 300%-এ page 50-এ Fit page করলে page 50-ই fully visible হয়েছে।
+  - Fit page (136-page): 98% এ page 831.7×600 fully visible। Fit width: 143% এ page 1217×878। Window 1600×1000-এ resize করলে fit width 117% (page 989×713, image 1484×1070, scale 1.749) এবং fit page 74% (page 623.8×450 fully visible) — দুটোই আবার হিসাব হয়েছে।
+  - Ink zoom: page 50-এ 200%-এ pen ও highlighter আঁকার পর 300%-এ গেলে pen-এর normalized bbox `(0.23423,0.49030)-(0.71764,0.59925)` → `(0.23423,0.48957)-(0.71789,0.59997)`; highlighter yellow bbox `(0.26410,0.67988)-(0.73100,0.70821)` → `(0.26410,0.68205)-(0.73099,0.70602)` — জায়গা/আকার page-এর সাথে ঠিক আছে। 300%-এ নতুন pen stroke-ও কাজ করেছে, canvas-এ dark pixel বেড়েছে।
+  - Zoom cache আলাদা: 100%-এর image natural 1272×918, 200%-এ 2544×1836; Ctrl+0 করলে 100%-এর cached image সঙ্গে সঙ্গে ফিরেছে, নতুন render লাগেনি। 20-entry cap অপরিবর্তিত, key এখন scale+page।
+  - App এখন 136-page PDF খুলে রাখা হয়েছে, যাতে user নিজে Ctrl+wheel, 400%, fit ও আঁকা test করতে পারেন।
+- সমস্যা/প্রশ্ন: 136-page scanned PDF-এ debug build-এ 400% render করতে ~15 s লাগে (PNG encode-এর কারণে); ততক্ষণ পুরোনো image scaled দেখা যায়। release build-এ সময় অনেক কম হবে বলে আশা করা হচ্ছে, তবে release build এখনো মাপা হয়নি। user-এর নিজে 136-page PDF-এ 400% ও Ctrl+wheel test করা বাকি।

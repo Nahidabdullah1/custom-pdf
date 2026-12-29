@@ -39,6 +39,7 @@ type RefLike<T> = { current: T };
 type PageViewProps = {
   pageIndex: number;
   info: PageInfo;
+  widthCss: number;
   rendered: RenderedPage | null;
   mountCanvas: boolean;
   tool: Tool;
@@ -69,6 +70,7 @@ function appendCoalescedPoints(
 function PageViewComponent({
   pageIndex,
   info,
+  widthCss,
   rendered,
   mountCanvas,
   tool,
@@ -308,9 +310,12 @@ function PageViewComponent({
       ref={frameRef}
       className="page-frame"
       data-page-index={pageIndex}
-      style={{ aspectRatio: `${info.width} / ${info.height}` }}
+      style={{
+        width: `${Math.max(1, widthCss)}px`,
+        aspectRatio: `${info.width} / ${info.height}`,
+      }}
     >
-      {rendered ? (
+      {mountCanvas && rendered ? (
         <img
           className="page-image"
           src={rendered.data_url}
@@ -321,23 +326,23 @@ function PageViewComponent({
         <div className="page-placeholder" aria-label={`Page ${pageIndex + 1} placeholder`} />
       )}
       {mountCanvas && (
-        <>
-          <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />
-          <canvas
-            ref={wetCanvasRef}
-            className="ink-layer ink-layer--wet"
-            aria-hidden="true"
-            style={{
-              pointerEvents: inkEnabled ? "auto" : "none",
-              cursor: inkEnabled ? "crosshair" : "default",
-            }}
-            onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={(e) => finishStroke(e.pointerId, e.nativeEvent, true)}
-            onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
-            onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
-          />
-        </>
+        <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />
+      )}
+      {mountCanvas && (
+        <canvas
+          ref={wetCanvasRef}
+          className="ink-layer ink-layer--wet"
+          aria-hidden="true"
+          style={{
+            pointerEvents: inkEnabled ? "auto" : "none",
+            cursor: inkEnabled ? "crosshair" : "default",
+          }}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={(e) => finishStroke(e.pointerId, e.nativeEvent, true)}
+          onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
+          onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
+        />
       )}
     </div>
   );
