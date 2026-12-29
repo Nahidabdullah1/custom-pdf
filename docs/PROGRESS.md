@@ -1,4 +1,4 @@
-# LeafPDF — Progress
+# Custom PDF — Progress
 
 ## Step 1 — Setup check: PASS
 
@@ -15,3 +15,5 @@
 - `docs/MASTER_PLAN.md` — master plan হুবহু save করা হয়েছে
 - `README.md`, `AGENTS.md`, `docs/PROGRESS.md` তৈরি
 - Git init + প্রথম commit
+
+নাম বদল: LeafPDF -> Custom PDF, folder এখন D:\Projects\custom-pdf

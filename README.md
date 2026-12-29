@@ -1,4 +1,4 @@
-# LeafPDF
+# Custom PDF
 
 Microsoft Edge-এর PDF viewer-এর মতো একটি Windows app — শুধু toolbar বদলানো,
 যাতে annotation Edge-এর চেয়ে অনেক ভালো হয়।

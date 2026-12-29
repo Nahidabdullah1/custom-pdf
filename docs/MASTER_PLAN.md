@@ -1,4 +1,4 @@
-# LeafPDF — Master Plan (2026-12-29)
+# Custom PDF — Master Plan (2026-12-29)
 
 ## ১. মূল লক্ষ্য
 
@@ -8,7 +8,7 @@ Microsoft Edge-এর PDF viewer-এর হুবহু একই অভিজ�
 EPUB ও অন্য document format এবং ছবি (JPG/PNG/WebP) খুলবে, PDF-এ ছবি বসানো যাবে।
 Mouse ও stylus দুটোতেই সুন্দর annotation।
 
-পুরোনো LeafPDF project (Step 1.7 পর্যন্ত) বাদ। Code নেওয়া হবে না; নেওয়া হবে
+পুরোনো Custom PDF project (Step 1.7 পর্যন্ত) বাদ। Code নেওয়া হবে না; নেওয়া হবে
 শুধু শিক্ষা: pen-এর feel-এর parameter, highlighter-এর নিয়ম, bug-এর list, spec।
 
 ## ২. কাজের পদ্ধতি (handmade, step by step)
@@ -207,7 +207,7 @@ winget install Microsoft.EdgeWebView2Runtime
 laptop-এর setup যাচাই করে report দেবে।
 
 ```text
-তুমি আমার নতুন LeafPDF project-এর setup যাচাই করবে। এখন কোনো app বানাবে না,
+তুমি আমার নতুন Custom PDF project-এর setup যাচাই করবে। এখন কোনো app বানাবে না,
 কোনো code লিখবে না, কিছু install-ও করবে না। শুধু check করে report দেবে।
 
 এই command গুলো একটা একটা করে চালাও:
@@ -240,4 +240,4 @@ cargo --version
 - Sonnet প্রতিদিনের কাজে নয় — output-এ Flash-এর প্রায় ১৮ গুণ দাম।
 - Kimi K2.7 Code বিকল্প হিসেবে রাখা, DeepSeek tool-call-এ সমস্যা করলে।
 - API key কখনো code/Git-এ commit নয়; Progga intermediary code দেখতে পায়,
-  তাই private research এই পথে নয় (LeafPDF code-এর জন্য ঠিক আছে)।
+  তাই private research এই পথে নয় (Custom PDF code-এর জন্য ঠিক আছে)।
