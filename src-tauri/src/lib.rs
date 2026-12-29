@@ -1,5 +1,6 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -25,12 +26,23 @@ struct RenderedPng {
     total_ms: f64,
 }
 
+// Pdfium's bindings are process-global: binding a second time fails with
+// PdfiumLibraryBindingsAlreadyInitialized, so bind once and reuse afterwards.
+static PDFIUM: OnceLock<Result<Pdfium, String>> = OnceLock::new();
+
+fn pdfium_instance(dll_path: &Path) -> Result<&'static Pdfium, String> {
+    let instance = PDFIUM.get_or_init(|| {
+        let bindings = Pdfium::bind_to_library(dll_path)
+            .map_err(|e| format!("pdfium.dll load failed ({}): {e}", dll_path.display()))?;
+        Ok(Pdfium::new(bindings))
+    });
+    instance.as_ref().map_err(|e| e.clone())
+}
+
 fn render_first_page_png(dll_path: &Path, pdf_path: &Path) -> Result<RenderedPng, String> {
     let total_start = Instant::now();
 
-    let bindings = Pdfium::bind_to_library(dll_path)
-        .map_err(|e| format!("pdfium.dll load failed ({}): {e}", dll_path.display()))?;
-    let pdfium = Pdfium::new(bindings);
+    let pdfium = pdfium_instance(dll_path)?;
 
     let document = pdfium
         .load_pdf_from_file(pdf_path, None)
@@ -188,6 +200,18 @@ mod tests {
 
         assert_eq!(&rendered.png[..4], b"\x89PNG");
         assert_eq!((rendered.width, rendered.height), (1190, 1684));
+
+        // A second render in the same process must also work (reuses the bound Pdfium).
+        let warm = render_first_page_png(&dll_path, &pdf_path).expect("render again");
+        println!(
+            "TEST RESULT (2nd render): {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
+            warm.width,
+            warm.height,
+            warm.png.len(),
+            warm.render_ms,
+            warm.total_ms
+        );
+        assert_eq!(&warm.png[..4], b"\x89PNG");
 
         let _ = fs::remove_file(&pdf_path);
     }

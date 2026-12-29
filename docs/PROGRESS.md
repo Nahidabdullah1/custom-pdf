@@ -53,3 +53,21 @@
   - `npm run build`: সফল
   - App চালিয়ে আসল PDF খুলে render: 1191×1684 px, PNG 1,017,472 bytes, render 74.5 ms, total 2,188.4 ms (প্রথম call; DLL load + PNG encode + base64 সহ)
 - সমস্যা/প্রশ্ন: নেই
+
+## Step 5 — Pen spike on first page (2026-12-30)
+
+- কী করলাম:
+  - `perfect-freehand` 1.2.3 install; render করা page-এর ঠিক ওপরে page-frame-এর সমান দুটো canvas overlay — নিচে dry (শেষ হওয়া stroke), ওপরে wet (চলতি stroke); দুটোই devicePixelRatio অনুযায়ী scaled, তাই ink Crisp
+  - Mouse দিয়ে আঁকা যায়: কালো (`#111111`) ballpoint, `size: 3.2` (velocity-simulated pressure-এ কার্যকর প্রস্থ মোটামুটি ~2.5px), `thinning: 0.4` (ধীরে মোটা, দ্রুত হালকা চিকন), `smoothing: 0.5`, `streamline: 0.5`; `simulatePressure: true` (pressure না থাকলে velocity থেকে thickness)
+  - Performance: pointermove-এ কোনো React state update নেই (সব ref); `getCoalescedEvents()` দিয়ে সব point নেওয়া; আঁকার সময় শুধু wet layer আঁকা হয়, page/dry layer ছোঁয়া হয় না; `requestAnimationFrame` দিয়ে frame-এ একবার; pointerup-এ stroke টা dry layer-এ commit হয়
+  - Stroke data vector হিসেবে page-এর coordinate-এ রাখা: প্রতিটা point `(clientX - rect.left) / pageWidthCss`, `(clientY - rect.top) / pageWidthCss` — অর্থাৎ page-এর প্রস্থের অনুপাতে normalized; resize/zoom হলেও stroke নড়ে না, page-এর সাথেই scale হয়
+  - কোণায় ছোট দুটো button: `Clear` (সব stroke মোছা) ও `Undo` (শেষ stroke মোছা) top-right-এ; `Esc` চাপলে pen on/off toggle; নিচে বাঁ কোণায় ছোট status (`Pen: on/off · Esc`), pen off থাকলে wet canvas pointer event নেয় না; নতুন PDF খুললে পুরোনো stroke মুছে যায়
+  - Test করতে গিয়ে ধরা পড়া bug fix: একই process-এ দ্বিতীয়বার PDF খুললে `pdfium-render`-এর `bind_to_library` `PdfiumLibraryBindingsAlreadyInitialized` error দিচ্ছিল; এখন `OnceLock` দিয়ে PDFium একবারই bind হয় ও পরে reuse হয় (`src-tauri/src/lib.rs`); `cargo test`-এ একই process-এ পরপর দুইবার render যাচাই করা হয়েছে
+- Version: perfect-freehand 1.2.3; আগের Step 4-এর dependency অপরিবর্তিত
+- Test:
+  - `npm run build`: সফল (TypeScript + Vite)
+  - `cargo test -- --nocapture`: 1 passed; একই process-এ দুইবার render — 1190×1684 px, PNG 61,927 bytes, ১ম render 2.5 ms (total 397.2 ms), ২য় render 2.7 ms (total 513.9 ms)
+  - Live app (`npm run tauri dev`): fix-এর পর একই process-এ পরপর দুটি আসল PDF সফলভাবে খুলেছে — `survey_questionnaire(3).pdf` render 19.4 ms / total 1494.7 ms, `Digital_Image_Processing___Kazi_Arif_Hossain_Nafi.pdf` render 8.6 ms / total 940.9 ms; page window-এ fit (UIA: 778×1098 physical px @150% scaling = 518×732 CSS px, 1280×780 CSS viewport-এর মাঝে centered)
+  - Live screen-এ page-এর ওপরে পরপর কয়েকটা mouse stroke আঁকা হয়েছে — কালো, মসৃণ, হালকা thickness বদলসহ page-এর সাথে ঠিক জায়গায় বসেছে; `Esc` চেপে status `Pen: off · Esc` হওয়া ও আঁকা বন্ধ হওয়া যাচাই করা হয়েছে
+  - Clear/Undo button দুটো window-এ দেখা যাচ্ছে (UIA bounds-এ on-screen); live stroke মোছা এড়াতে এগুলো automated click করে test করা হয়নি — feel যাচাইয়ের সময় user নিজে পরীক্ষা করবেন
+- সমস্যা/প্রশ্ন: user-এর pen feel যাচাই এখনো বাকি (তিনি app-এ আঁকছেন)। আলাদা লক্ষণীয় (Step 5-এর নয়, Step 3-এর window size): 150% display scaling-এ 1280×800 logical window-এর physical size 1942×1226 px হয়ে যায়, যা 1920×1200 screen-এর চেয়ে একটু বড় — Clear/Undo/Open PDF সবই screen-এ দেখা যায়, তবে চাইলে পরে window size screen work area-র ভেতরে আনা যেতে পারে।
