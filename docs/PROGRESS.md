@@ -71,3 +71,23 @@
   - Live screen-এ page-এর ওপরে পরপর কয়েকটা mouse stroke আঁকা হয়েছে — কালো, মসৃণ, হালকা thickness বদলসহ page-এর সাথে ঠিক জায়গায় বসেছে; `Esc` চেপে status `Pen: off · Esc` হওয়া ও আঁকা বন্ধ হওয়া যাচাই করা হয়েছে
   - Clear/Undo button দুটো window-এ দেখা যাচ্ছে (UIA bounds-এ on-screen); live stroke মোছা এড়াতে এগুলো automated click করে test করা হয়নি — feel যাচাইয়ের সময় user নিজে পরীক্ষা করবেন
 - সমস্যা/প্রশ্ন: user-এর pen feel যাচাই এখনো বাকি (তিনি app-এ আঁকছেন)। আলাদা লক্ষণীয় (Step 5-এর নয়, Step 3-এর window size): 150% display scaling-এ 1280×800 logical window-এর physical size 1942×1226 px হয়ে যায়, যা 1920×1200 screen-এর চেয়ে একটু বড় — Clear/Undo/Open PDF সবই screen-এ দেখা যায়, তবে চাইলে পরে window size screen work area-র ভেতরে আনা যেতে পারে।
+
+## Step 6 — Highlighter spike, multiply chisel (2026-12-30)
+
+- কী করলাম:
+  - Pen fix: `PEN_OPTIONS.streamline` 0.5 → 0.65; বাকি সব pen setting (size 3.2, thinning 0.4, smoothing 0.5, simulatePressure, easing, caps) আগের মতোই
+  - Top-right-এ `Pen` / `Highlighter` দুটো toggle button — একটাই active, active button হলুদ (`#ffd43b`) + inset ring + `aria-pressed`; আগের `Clear` / `Undo` অপরিবর্তিত (দুটো tool-এরই এক stroke history-তে কাজ করে); নিচে বাঁ কোণায় status `Drawing: on/off · Esc`
+  - Highlighter chisel: `HIGHLIGHT_COLOR = #ffe000`, প্রস্থ `18px`, target alpha `0.45`; প্রতিটা stroke একটা constant-width ribbon polygon — দুই মাথা perpendicular flat (butt) cut, গোল নয়; miter join clamp করা (`cosHalf ≥ 0.35`) যাতে sharp bend-এ spike না হয়; শুধু click করলে 18×18 flat dab
+  - Multiply compositing: dry ও wet canvas দুটোতেই CSS `mix-blend-mode: multiply`; highlighter-এর প্রতিটা stroke আগে opaque offscreen scratch buffer-এ full alpha-তে পুরোটা আঁকা হয় (self-overlap flatten), তারপর target-এ একবার `globalAlpha = 0.45` ও `globalCompositeOperation = 'multiply'` দিয়ে বসে — এক stroke-এর ভেতরে নিজের ওপর দিয়ে গেলে গাঢ় হয় না, আলাদা stroke একই জায়গায় এলে multiply হয়ে গাঢ় হয়
+  - Pen-এর মতোই: pointermove-এ React state update নেই (refs), `getCoalescedEvents()`, rAF-এ frame-এ একবার, আঁকার সময় শুধু wet layer (highlighter-এ wet canvas + scratch buffer) আঁকে, dry/page ছোঁয়া হয় না; pointerup-এ dry-এ commit; সব stroke `{ tool, points }` আকারে page coordinate-এ (page width দিয়ে normalized) রাখা — resize/zoom-এও নড়বে না
+- Version: নতুন dependency নেই (perfect-freehand 1.2.3 আগের মতোই)
+- Test:
+  - `npm run build`: সফল (TypeScript + Vite)
+  - Live app-এ নতুন build-এ আসল PDF (`Revised_Mango_Digital_Image_Processing_Project_Hum_261001_135513.pdf`) খুলে highlight ও pen stroke আঁকা হয়েছে (render 74.6 ms / total 1076.1 ms); UIA-তে `Pen`, `Highlighter`, `Clear`, `Undo` button আছে; screenshot-এ active tool হলুদ দেখা গেছে (একবার Pen, পরে Highlighter)
+  - Screenshot pixel বিশ্লেষণ:
+    - Single-pass highlight রঙ `RGB(255,241,140)`; আলাদা stroke 겹치면 discrete multiply ধাপে গাঢ় — ২ pass `(255,228,77)`, ৩ pass `(255,215,42)`, ৪ pass `(255,203,23)`, ৫ pass `(255,192,13)` (গণনার সাথে মিলে)
+    - একটানা বড় scribble-এ page-এর প্রায় পুরো অংশ ঢাকার পরও yellow pixel-এর 93.7% হুবহু single-pass `(255,241,140)` — এক stroke-এর ভেতরের self-overlap গাঢ় হয়নি; বাকি ~6% edge/text-এর antialias
+    - Highlight-এর নিচের লেখা: title-এর darkest pixel `RGB(0,0,0)` (unhighlighted লেখার মতোই), `Submitted by` `RGB(1,1,1)`, নিচের date `RGB(5,5,3)`; highlighted title অংশে lum<60 dark pixel 2407টি — লেখা jet-black ও ধারালো আছে
+    - Stroke-এর end-এর zoomed crop-এ straight perpendicular flat cut দেখা গেছে, round cap নয়
+  - Clear/Undo ও pen-এর streamline 0.65-এর feel user নিজে test করছেন; report লেখার সময় app খোলা রেখে দেওয়া হয়েছে
+- সমস্যা/প্রশ্ন: highlighter ও pen-এর feel নিয়ে user-এর চূড়ান্ত verdict এখনো বাকি; yellow রঙ/আলফা (`#ffe000`, α 0.45) বেশি হালকা/গাঢ় লাগলে tune করা যাবে। (Step 3-এর 150% scaling window size note আগের মতোই আছে)

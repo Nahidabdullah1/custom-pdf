@@ -105,6 +105,9 @@ body {
   width: 100%;
   height: 100%;
   pointer-events: none;
+  /* Highlight yellow multiplies with the page + earlier ink, so black text
+     underneath stays jet-black and sharp; pen black is unaffected. */
+  mix-blend-mode: multiply;
 }
 
 .ink-layer--wet {
@@ -117,7 +120,15 @@ body {
   right: 16px;
   z-index: 10;
   display: flex;
+  align-items: center;
   gap: 8px;
+}
+
+.ink-separator {
+  width: 1px;
+  height: 24px;
+  margin: 0 2px;
+  background-color: rgba(255, 255, 255, 0.28);
 }
 
 .ink-button {
@@ -142,7 +153,29 @@ body {
   background-color: #d9d9d9;
 }
 
-.pen-status {
+.ink-tool[aria-pressed="false"] {
+  background-color: rgba(240, 240, 240, 0.62);
+}
+
+.ink-tool[aria-pressed="true"] {
+  background-color: #ffd43b;
+  color: #1a1a1a;
+  font-weight: 700;
+  box-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.35),
+    inset 0 0 0 2px rgba(0, 0, 0, 0.4);
+}
+
+.ink-tool[aria-pressed="true"]:hover {
+  background-color: #ffe066;
+}
+
+.ink-tool:focus-visible {
+  outline: 2px solid #6cb6ff;
+  outline-offset: 2px;
+}
+
+.ink-status {
   position: fixed;
   left: 16px;
   bottom: 14px;
