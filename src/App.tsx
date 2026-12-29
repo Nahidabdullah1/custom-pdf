@@ -1,49 +1,83 @@
 import { useState } from "react";
-import reactLogo from "./assets/react.svg";
 import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
-function App() {
-  const [greetMsg, setGreetMsg] = useState("");
-  const [name, setName] = useState("");
+type RenderedPage = {
+  data_url: string;
+  width: number;
+  height: number;
+  render_ms: number;
+  total_ms: number;
+};
 
-  async function greet() {
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    setGreetMsg(await invoke("greet", { name }));
+function App() {
+  const [page, setPage] = useState<RenderedPage | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleOpenPdf() {
+    try {
+      setError(null);
+      const selected = await open({
+        multiple: false,
+        directory: false,
+        filters: [{ name: "PDF", extensions: ["pdf"] }],
+      });
+
+      if (!selected || Array.isArray(selected)) {
+        return;
+      }
+
+      setBusy(true);
+      const rendered = await invoke<RenderedPage>("render_first_page", {
+        path: selected,
+      });
+      setPage(rendered);
+      console.log(
+        `render_first_page: ${rendered.render_ms.toFixed(1)} ms (total ${rendered.total_ms.toFixed(1)} ms), ${rendered.width}x${rendered.height}`,
+      );
+    } catch (err) {
+      setError(String(err));
+    } finally {
+      setBusy(false);
+    }
   }
 
   return (
-    <main className="container">
-      <h1>Welcome to Tauri + React</h1>
-
-      <div className="row">
-        <a href="https://vite.dev" target="_blank">
-          <img src="/vite.svg" className="logo vite" alt="Vite logo" />
-        </a>
-        <a href="https://tauri.app" target="_blank">
-          <img src="/tauri.svg" className="logo tauri" alt="Tauri logo" />
-        </a>
-        <a href="https://react.dev" target="_blank">
-          <img src={reactLogo} className="logo react" alt="React logo" />
-        </a>
-      </div>
-      <p>Click on the Tauri, Vite, and React logos to learn more.</p>
-
-      <form
-        className="row"
-        onSubmit={(e) => {
-          e.preventDefault();
-          greet();
-        }}
-      >
-        <input
-          id="greet-input"
-          onChange={(e) => setName(e.currentTarget.value)}
-          placeholder="Enter a name..."
-        />
-        <button type="submit">Greet</button>
-      </form>
-      <p>{greetMsg}</p>
+    <main className="app">
+      {!page ? (
+        <div className="empty-state">
+          <button
+            className="open-button"
+            onClick={handleOpenPdf}
+            disabled={busy}
+          >
+            {busy ? "Opening…" : "Open PDF"}
+          </button>
+          {error && <p className="error">{error}</p>}
+        </div>
+      ) : (
+        <>
+          <button
+            className="open-button open-button--floating"
+            onClick={handleOpenPdf}
+            disabled={busy}
+          >
+            {busy ? "Opening…" : "Open PDF"}
+          </button>
+          {error && <p className="error error--floating">{error}</p>}
+          <div className="page-stage">
+            <img
+              className="page-image"
+              src={page.data_url}
+              alt="PDF first page"
+              width={page.width}
+              height={page.height}
+            />
+          </div>
+        </>
+      )}
     </main>
   );
 }
