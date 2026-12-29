@@ -1,13 +1,26 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use pdfium_render::prelude::{PdfRenderConfig, Pdfium};
+use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
 use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::Manager;
+use tauri::State;
+
+#[derive(Serialize)]
+struct PageInfo {
+    width: f32,
+    height: f32,
+}
+
+#[derive(Serialize)]
+struct PdfInfo {
+    page_count: usize,
+    pages: Vec<PageInfo>,
+}
 
 #[derive(Serialize)]
 struct RenderedPage {
@@ -39,19 +52,78 @@ fn pdfium_instance(dll_path: &Path) -> Result<&'static Pdfium, String> {
     instance.as_ref().map_err(|e| e.clone())
 }
 
-fn render_first_page_png(dll_path: &Path, pdf_path: &Path) -> Result<RenderedPng, String> {
+struct OpenPdf {
+    // Borrows from the process-wide Pdfium in PDFIUM, hence 'static.
+    document: PdfDocument<'static>,
+    page_count: usize,
+}
+
+#[derive(Default)]
+struct PdfState {
+    open: Mutex<Option<OpenPdf>>,
+}
+
+fn open_pdf_document(
+    dll_path: &Path,
+    pdf_path: &Path,
+) -> Result<(OpenPdf, PdfInfo), String> {
     let total_start = Instant::now();
 
     let pdfium = pdfium_instance(dll_path)?;
 
-    let document = pdfium
+    let document: PdfDocument<'static> = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| format!("Could not open PDF: {e}"))?;
 
-    let page = document
+    let page_count = document.pages().len().max(0) as usize;
+    if page_count == 0 {
+        return Err("PDF has no pages".to_string());
+    }
+
+    let mut pages = Vec::with_capacity(page_count);
+    for index in 0..page_count {
+        let page = document
+            .pages()
+            .get(index as i32)
+            .map_err(|e| format!("Could not read page {}: {e}", index + 1))?;
+        pages.push(PageInfo {
+            width: page.width().value,
+            height: page.height().value,
+        });
+    }
+
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "open_pdf: pages={}, total={:.1} ms, pdf={}",
+        page_count,
+        total_ms,
+        pdf_path.display()
+    );
+
+    Ok((
+        OpenPdf {
+            document,
+            page_count,
+        },
+        PdfInfo { page_count, pages },
+    ))
+}
+
+fn render_open_page(open: &OpenPdf, index: usize) -> Result<RenderedPng, String> {
+    let total_start = Instant::now();
+
+    if index >= open.page_count {
+        return Err(format!(
+            "Page index {index} is out of range (0..{})",
+            open.page_count
+        ));
+    }
+
+    let page = open
+        .document
         .pages()
-        .get(0)
-        .map_err(|e| format!("Could not get first page: {e}"))?;
+        .get(index as i32)
+        .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
 
     // 2x scale (144 DPI) keeps text crisp when the page is fit to the window.
     let render_config = PdfRenderConfig::new().scale_page_by_factor(2.0);
@@ -105,21 +177,44 @@ fn resolve_pdfium_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Err("pdfium.dll not found (resources/pdfium.dll)".to_string())
 }
 
-#[tauri::command]
-fn render_first_page(app: tauri::AppHandle, path: String) -> Result<RenderedPage, String> {
+#[tauri::command(async)]
+fn open_pdf(
+    app: tauri::AppHandle,
+    state: State<'_, PdfState>,
+    path: String,
+) -> Result<PdfInfo, String> {
     let dll_path = resolve_pdfium_path(&app)?;
-    println!("render_first_page: using pdfium at {}", dll_path.display());
+    let (open, info) = open_pdf_document(&dll_path, Path::new(&path))?;
 
-    let rendered = render_first_page_png(&dll_path, Path::new(&path))?;
+    let mut guard = state
+        .open
+        .lock()
+        .map_err(|_| "PDF state lock poisoned".to_string())?;
+    *guard = Some(open);
+
+    Ok(info)
+}
+
+#[tauri::command(async)]
+fn render_page(state: State<'_, PdfState>, index: usize) -> Result<RenderedPage, String> {
+    let guard = state
+        .open
+        .lock()
+        .map_err(|_| "PDF state lock poisoned".to_string())?;
+    let open = guard
+        .as_ref()
+        .ok_or_else(|| "No PDF is open".to_string())?;
+
+    let rendered = render_open_page(open, index)?;
 
     println!(
-        "render_first_page: render={:.1} ms, total={:.1} ms, {}x{}, png={} bytes, pdf={}",
+        "render_page[{}]: render={:.1} ms, total={:.1} ms, {}x{}, png={} bytes",
+        index,
         rendered.render_ms,
         rendered.total_ms,
         rendered.width,
         rendered.height,
-        rendered.png.len(),
-        path
+        rendered.png.len()
     );
 
     Ok(RenderedPage {
@@ -134,9 +229,10 @@ fn render_first_page(app: tauri::AppHandle, path: String) -> Result<RenderedPage
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(PdfState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![render_first_page])
+        .invoke_handler(tauri::generate_handler![open_pdf, render_page])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -146,16 +242,39 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn build_test_pdf() -> Vec<u8> {
-        let content = "q 0.93 0.95 0.99 rg 40 40 515 760 re f Q\n\
-                       BT /F1 28 Tf 0.1 0.1 0.1 rg 72 760 Td (Custom PDF - PDFium test page) Tj ET";
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_string(),
-            format!("<< /Length {} >>\nstream\n{}\nendstream", content.len(), content),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
-        ];
+    fn build_test_pdf(page_count: usize) -> Vec<u8> {
+        let pages_obj_id = 2;
+        let font_obj_id = 3 + page_count * 2;
+
+        let mut objects: Vec<String> = Vec::new();
+        objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+
+        let kids: String = (0..page_count)
+            .map(|index| format!("{} 0 R", 3 + index * 2))
+            .collect::<Vec<_>>()
+            .join(" ");
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"
+        ));
+
+        for index in 0..page_count {
+            let page_obj_id = 3 + index * 2;
+            let content_obj_id = page_obj_id + 1;
+            let (width, height) = if index == 1 { (612, 792) } else { (595, 842) };
+            let content = format!(
+                "q 0.93 0.95 0.99 rg 40 40 515 760 re f Q\nBT /F1 28 Tf 0.1 0.1 0.1 rg 72 760 Td (Custom PDF - page {}) Tj ET",
+                index + 1
+            );
+            objects.push(format!(
+                "<< /Type /Page /Parent {pages_obj_id} 0 R /MediaBox [0 0 {width} {height}] /Resources << /Font << /F1 {font_obj_id} 0 R >> >> /Contents {content_obj_id} 0 R >>"
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{}\nendstream",
+                content.len(),
+                content
+            ));
+        }
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
 
         let mut pdf = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
@@ -180,39 +299,58 @@ mod tests {
     }
 
     #[test]
-    fn renders_first_page_of_a_pdf() {
+    fn opens_a_document_once_and_renders_its_pages() {
         let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources")
             .join("pdfium.dll");
-        let pdf_path = std::env::temp_dir().join("custom-pdf-render-test.pdf");
-        fs::write(&pdf_path, build_test_pdf()).expect("write test pdf");
+        let pdf_path = std::env::temp_dir().join("custom-pdf-step7-test.pdf");
+        fs::write(&pdf_path, build_test_pdf(3)).expect("write test pdf");
 
-        let rendered = render_first_page_png(&dll_path, &pdf_path).expect("render first page");
-
+        let (open, info) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf");
         println!(
-            "TEST RESULT: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
-            rendered.width,
-            rendered.height,
-            rendered.png.len(),
-            rendered.render_ms,
-            rendered.total_ms
+            "TEST open_pdf: pages={}, dims={:?}",
+            info.page_count,
+            info.pages
+                .iter()
+                .map(|p| (p.width, p.height))
+                .collect::<Vec<_>>()
         );
+        assert_eq!(info.page_count, 3);
+        assert_eq!(info.pages.len(), 3);
+        assert!((info.pages[0].width - 595.0).abs() < 0.01);
+        assert!((info.pages[0].height - 842.0).abs() < 0.01);
+        assert!((info.pages[1].width - 612.0).abs() < 0.01);
+        assert!((info.pages[1].height - 792.0).abs() < 0.01);
 
-        assert_eq!(&rendered.png[..4], b"\x89PNG");
-        assert_eq!((rendered.width, rendered.height), (1190, 1684));
-
-        // A second render in the same process must also work (reuses the bound Pdfium).
-        let warm = render_first_page_png(&dll_path, &pdf_path).expect("render again");
+        let first = render_open_page(&open, 0).expect("render page 0");
         println!(
-            "TEST RESULT (2nd render): {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
-            warm.width,
-            warm.height,
-            warm.png.len(),
-            warm.render_ms,
-            warm.total_ms
+            "TEST render_page[0]: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
+            first.width, first.height, first.png.len(), first.render_ms, first.total_ms
         );
-        assert_eq!(&warm.png[..4], b"\x89PNG");
+        assert_eq!(&first.png[..4], b"\x89PNG");
+        assert_eq!((first.width, first.height), (1190, 1684));
 
+        let second = render_open_page(&open, 1).expect("render page 1");
+        println!(
+            "TEST render_page[1]: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
+            second.width, second.height, second.png.len(), second.render_ms, second.total_ms
+        );
+        assert_eq!(&second.png[..4], b"\x89PNG");
+        assert_eq!((second.width, second.height), (1224, 1584));
+
+        // Rendering the same page again reuses the held document.
+        let again = render_open_page(&open, 0).expect("render page 0 again");
+        assert_eq!((again.width, again.height), (1190, 1684));
+        assert!(render_open_page(&open, 3).is_err());
+
+        // A second document in the same process must also open and render.
+        let (open2, info2) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf again");
+        assert_eq!(info2.page_count, 3);
+        let third = render_open_page(&open2, 2).expect("render page 2");
+        assert_eq!(&third.png[..4], b"\x89PNG");
+
+        drop(open);
+        drop(open2);
         let _ = fs::remove_file(&pdf_path);
     }
 }

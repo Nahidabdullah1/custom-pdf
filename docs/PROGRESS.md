@@ -91,3 +91,26 @@
     - Stroke-এর end-এর zoomed crop-এ straight perpendicular flat cut দেখা গেছে, round cap নয়
   - Clear/Undo ও pen-এর streamline 0.65-এর feel user নিজে test করছেন; report লেখার সময় app খোলা রেখে দেওয়া হয়েছে
 - সমস্যা/প্রশ্ন: highlighter ও pen-এর feel নিয়ে user-এর চূড়ান্ত verdict এখনো বাকি; yellow রঙ/আলফা (`#ffe000`, α 0.45) বেশি হালকা/গাঢ় লাগলে tune করা যাবে। (Step 3-এর 150% scaling window size note আগের মতোই আছে)
+
+## Step 7 — All pages, continuous scroll (2026-12-30)
+
+- Status: Done (self-test পাস; user-এর নিজে test করা বাকি)
+- কী করলাম:
+  - Rust-এ stateful document handle: `open_pdf(path)` একবার PDF খুলে `PdfDocument` state-এ রাখে এবং page count + প্রতিটা page-এর width/height (points) ফেরত দেয়; `render_page(index)` আগের মতো 2× scale-এ render করে PNG data URL + render time দেয়। বারবার page render-এ document আবার খোলা হয় না। pdfium.dll process-এ একবারই bind হয় (`OnceLock`), state `Mutex<Option<OpenPdf>>`-এ সুরক্ষিত।
+  - Frontend: সব page উল্লম্বভাবে সাজানো continuous scroll; গাঢ় background, page-এর মাঝে ফাঁক, native scrollbar, wheel, Page Up/Down ও arrow key কাজ করে।
+  - Lazy render: শুধু viewport-এ দেখা page + পরের page; `IntersectionObserver` দিয়ে দেখা page track হয়। Fast scroll-এ মাঝের page render হয় না, একসাথে একটির বেশি render request থাকে না।
+  - Placeholder: render হওয়ার আগে সত্যিকারের aspect ratio-র সাদা page; image এলে layout/size বদলায় না, তাই scroll jump করে না।
+  - Cache: সর্বোচ্চ 20টি rendered page (LRU, বর্তমানে দেখা page বাদ দিয়ে সবচেয়ে পুরোনোটি evict)। Cache-এ থাকা page-এ ফিরলে নতুন render হয় না।
+  - Ink: `src/ink.ts` + `src/PageView.tsx`-এ pen/highlighter vector stroke page coordinate-এ রাখা হয়, page index অনুযায়ী আলাদা; page viewport থেকে বেরোলে canvas unmount হয়, ফিরলে stroke আবার আঁকা হয়। Undo/Clear আগের মতো কাজ করে।
+  - নিচে ডান কোণায় `current / total` page indicator; scroll-এর সাথে update হয়।
+- Test:
+  - `cargo test -- --nocapture`: পাস — 3-page fixture একবার open করে 3 page render, ভিন্ন page size (595×842, 612×792), একই page দুইবার render, range-এর বাইরের index error, একই process-এ দ্বিতীয় document open — সব যাচাই।
+  - `npm run build`: পাস (TypeScript + Vite)।
+  - 60-page synthetic PDF: 60টি page frame তৈরি, initial অবস্থায় page 1 visible + page 2 pre-render, page indicator `1 / 60`; সব frame-এর height একই (962.28 CSS px), placeholder থেকে image হলে height/scroll position বদলায়নি।
+  - জোরে scroll (প্রায় 1.2 সেকেন্ডে 55 page): গড় frame gap 18.4 ms, সর্বোচ্চ 66.7 ms (মাত্র ১ frame 50 ms-এর বেশি), কোনো long task/stall নেই; মাঝের page skip হয়ে শুধু page 48, 55, 56 render হয়েছে, শেষে page 55 দেখা গেছে।
+  - Cache stress: 25 page ঘুরে cache DOM-এ সর্বোচ্চ 20 entry; eviction log-এ পুরোনো page গেছে (49, 57, 58, 56, 54, 55, 1–6); শেষে cache `7..26`। Cache-এ থাকা page 7-এ ফিরে 60 ms-এর মধ্যে image/canvas পাওয়া গেছে এবং target বা পরের page-এর নতুন render call হয়নি।
+  - Ink per page: page 55-এ pen (শুধু কালো pixel) ও page 56-এ highlighter (শুধু হলুদ pixel) আঁকা হয়েছে; page 58-এ scroll করলে canvas unmount, ফিরে এলে page 55-এর 551 ও page 56-এর 5212 sampled ink pixel ঠিক জায়গায় ফিরেছে। Undo শুধু শেষ stroke (page 56) মুছেছে, page 55 অক্ষত; পরের Undo page 55 মুছেছে; Clear সব খালি করেছে।
+  - Input: PageDown +702 px (0.9 viewport), ArrowUp −72 px ×3, wheel +360 px, PageUp −702 px, ArrowDown +72 px — সবই কাজ করেছে; scrollbar drag-এ 0 → 4664 px এবং indicator 6/10 হয়েছে।
+  - আসল বড় PDF: `DOC-20250217-WA0007.pdf` (136 page, 128.4 MB) — open 401.5 ms; 1.2 সেকেন্ডে page 119 পর্যন্ত fast scroll, গড় frame 19 ms, max 66.6 ms, long task/stall নেই; শুধু page 119 ও 120 নতুন render হয়েছে (render ~2.5 s/debug build), বাকি 131 page placeholder থেকেছে। 400% zoom এখনো Step 8-এর কাজ।
+  - নতুন PDF খুললে scrollTop 0, indicator `1 / N`, আগের cache ও stroke পরিষ্কার হয় — যাচাই করা হয়েছে।
+- সমস্যা/প্রশ্ন: debug build-এ scanned page-এর PNG encode ~2.3–2.6 s, তাই থামার পর image আসতে কিছুটা সময় লাগে (placeholder দেখা যায়); release build-এ অনেক কম হবে। user-এর নিজে scroll/feel test করা বাকি।

@@ -1,463 +1,314 @@
-import {
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-  type PointerEvent as ReactPointerEvent,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { getStroke, type StrokeOptions } from "perfect-freehand";
+import { PageView } from "./PageView";
+import type { PdfInfo, RenderedPage } from "./PageView";
+import type { Stroke, Tool } from "./ink";
 import "./App.css";
 
-type RenderedPage = {
-  data_url: string;
-  width: number;
-  height: number;
-  render_ms: number;
-  total_ms: number;
+const MAX_CACHED_PAGES = 20;
+
+type CachedEntry = {
+  data: RenderedPage;
+  lastUsed: number;
 };
 
-type Tool = "pen" | "highlighter";
-
-/** Point in page coordinates, normalized by the displayed page width. */
-type PagePoint = [number, number];
-
-type Stroke = {
-  tool: Tool;
-  points: PagePoint[];
+type HistoryEntry = {
+  pageIndex: number;
+  stroke: Stroke;
 };
 
-const INK_COLOR = "#111111";
-
-// Black ballpoint: ~2.5px effective width. With no real pressure (mouse),
-// perfect-freehand simulates light pressure from velocity so the line
-// thickens slightly on slow strokes and thins on fast ones.
-const PEN_OPTIONS: StrokeOptions = {
-  size: 3.2,
-  thinning: 0.4,
-  smoothing: 0.5,
-  streamline: 0.65,
-  simulatePressure: true,
-  easing: (t) => t,
-  start: { cap: true, taper: 0 },
-  end: { cap: true, taper: 0 },
-  last: true,
+type PdfDocState = {
+  key: number;
+  info: PdfInfo;
 };
-
-// Highlighter: flat yellow chisel, ~18px wide, constant width, flat (butt) ends.
-const HIGHLIGHT_COLOR = "#ffe000";
-const HIGHLIGHT_WIDTH = 18;
-// Target alpha applied once per stroke (via multiply) after flattening the
-// whole stroke in an opaque offscreen buffer.
-const HIGHLIGHT_ALPHA = 0.45;
-
-function getSvgPathFromStroke(points: number[][]): string {
-  if (points.length === 0) return "";
-  const first = points[0];
-  let d = `M ${first[0]} ${first[1]} Q`;
-  for (let i = 0; i < points.length; i++) {
-    const [x0, y0] = points[i];
-    const [x1, y1] = points[(i + 1) % points.length];
-    d += ` ${x0} ${y0} ${(x0 + x1) / 2} ${(y0 + y1) / 2}`;
-  }
-  return `${d} Z`;
-}
-
-function buildPenPath(points: PagePoint[], pageWidthCss: number): Path2D | null {
-  if (points.length === 0 || pageWidthCss <= 0) return null;
-  const scaled = points.map(([nx, ny]) => [nx * pageWidthCss, ny * pageWidthCss]);
-  const outline = getStroke(scaled, PEN_OPTIONS);
-  if (outline.length === 0) return null;
-  return new Path2D(getSvgPathFromStroke(outline));
-}
-
-/**
- * Flat chisel ribbon: constant-width polygon around the polyline, with
- * perpendicular flat ends (no round caps/joins) and miter joins clamped so
- * sharp direction changes cannot spike.
- */
-function buildChiselPath(
-  points: PagePoint[],
-  pageWidthCss: number,
-  widthCss: number,
-): Path2D | null {
-  if (points.length === 0 || pageWidthCss <= 0) return null;
-
-  const xs: number[] = [];
-  const ys: number[] = [];
-  for (const [nx, ny] of points) {
-    const x = nx * pageWidthCss;
-    const y = ny * pageWidthCss;
-    if (xs.length > 0) {
-      const dx = x - xs[xs.length - 1];
-      const dy = y - ys[ys.length - 1];
-      if (dx * dx + dy * dy < 0.01) continue; // skip sub-0.1px duplicates
-    }
-    xs.push(x);
-    ys.push(y);
-  }
-
-  const n = xs.length;
-  if (n === 0) return null;
-
-  const half = widthCss / 2;
-  const path = new Path2D();
-  if (n === 1) {
-    // Single click: a flat 18x18 dab.
-    path.rect(xs[0] - half, ys[0] - half, widthCss, widthCss);
-    return path;
-  }
-
-  const leftX = new Array<number>(n);
-  const leftY = new Array<number>(n);
-  const rightX = new Array<number>(n);
-  const rightY = new Array<number>(n);
-
-  for (let i = 0; i < n; i++) {
-    let dx: number;
-    let dy: number;
-    let miter = 1;
-
-    if (i === 0) {
-      dx = xs[1] - xs[0];
-      dy = ys[1] - ys[0];
-      const len = Math.hypot(dx, dy) || 1;
-      dx /= len;
-      dy /= len;
-    } else if (i === n - 1) {
-      dx = xs[n - 1] - xs[n - 2];
-      dy = ys[n - 1] - ys[n - 2];
-      const len = Math.hypot(dx, dy) || 1;
-      dx /= len;
-      dy /= len;
-    } else {
-      let ax = xs[i] - xs[i - 1];
-      let ay = ys[i] - ys[i - 1];
-      const al = Math.hypot(ax, ay) || 1;
-      ax /= al;
-      ay /= al;
-      let bx = xs[i + 1] - xs[i];
-      let by = ys[i + 1] - ys[i];
-      const bl = Math.hypot(bx, by) || 1;
-      bx /= bl;
-      by /= bl;
-      const sx = ax + bx;
-      const sy = ay + by;
-      const sl = Math.hypot(sx, sy);
-      if (sl < 1e-3) {
-        // Reversal on the same line: keep the incoming direction.
-        dx = ax;
-        dy = ay;
-      } else {
-        dx = sx / sl;
-        dy = sy / sl;
-        const cosHalf = dx * ax + dy * ay; // 1 on a straight run, smaller on bends
-        miter = 1 / Math.max(cosHalf, 0.35);
-      }
-    }
-
-    const nx = -dy;
-    const ny = dx;
-    const ox = nx * half * miter;
-    const oy = ny * half * miter;
-    leftX[i] = xs[i] + ox;
-    leftY[i] = ys[i] + oy;
-    rightX[i] = xs[i] - ox;
-    rightY[i] = ys[i] - oy;
-  }
-
-  path.moveTo(leftX[0], leftY[0]);
-  for (let i = 1; i < n; i++) path.lineTo(leftX[i], leftY[i]);
-  for (let i = n - 1; i >= 0; i--) path.lineTo(rightX[i], rightY[i]);
-  path.closePath();
-  return path;
-}
-
-/**
- * Flatten one highlighter stroke in the opaque scratch buffer, then composite
- * it onto `ctx` once at HIGHLIGHT_ALPHA with multiply. Self-overlap inside the
- * stroke therefore stays flat, while separate strokes multiply/darken.
- */
-function compositeHighlight(
-  ctx: CanvasRenderingContext2D,
-  scratch: HTMLCanvasElement,
-  scratchCtx: CanvasRenderingContext2D,
-  points: PagePoint[],
-  pageWidthCss: number,
-  pageHeightCss: number,
-): void {
-  scratchCtx.clearRect(0, 0, pageWidthCss, pageHeightCss);
-  const path = buildChiselPath(points, pageWidthCss, HIGHLIGHT_WIDTH);
-  if (!path) return;
-  scratchCtx.fillStyle = HIGHLIGHT_COLOR;
-  scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
-
-  ctx.save();
-  // Identity transform so the buffer copies pixel-for-pixel (both are DPR-scaled).
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.globalAlpha = HIGHLIGHT_ALPHA;
-  ctx.globalCompositeOperation = "multiply";
-  ctx.drawImage(scratch, 0, 0);
-  ctx.restore();
-}
-
-function pointFromEvent(
-  ev: { clientX: number; clientY: number },
-  rect: DOMRect,
-): PagePoint {
-  return [(ev.clientX - rect.left) / rect.width, (ev.clientY - rect.top) / rect.width];
-}
 
 function App() {
-  const [page, setPage] = useState<RenderedPage | null>(null);
+  const [doc, setDoc] = useState<PdfDocState | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>("pen");
   const [inkEnabled, setInkEnabled] = useState(true);
+  const [visiblePages, setVisiblePages] = useState<number[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [inkVersion, setInkVersion] = useState(0);
+  const [, setCacheVersion] = useState(0);
 
-  const frameRef = useRef<HTMLDivElement | null>(null);
-  const dryCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const dryCtxRef = useRef<CanvasRenderingContext2D | null>(null);
-  const wetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const pageElsRef = useRef<HTMLElement[]>([]);
+  const observerRef = useRef<IntersectionObserver | null>(null);
+  const intersectingRef = useRef<Set<number>>(new Set());
+  const scrollRafRef = useRef<number | null>(null);
 
-  // Offscreen buffer (not in the DOM) used to flatten highlighter strokes.
-  const scratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const scratchCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  // Rendered page images (LRU, max MAX_CACHED_PAGES). Mutated via ref so adding
+  // a page image only re-renders the one PageView whose data changed.
+  const cacheRef = useRef<Map<number, CachedEntry>>(new Map());
+  const touchSeqRef = useRef(0);
+  const wantedRef = useRef<number[]>([]);
+  const failedPagesRef = useRef<Set<number>>(new Set());
+  const inFlightRef = useRef(false);
+  const openingRef = useRef(false);
+  const docIdRef = useRef(0);
+  const pumpRef = useRef<() => void>(() => {});
 
-  // Canvas size in CSS pixels (the canvas backing store is scaled by DPR).
-  const sizeRef = useRef({ width: 0, height: 0 });
-
-  // Finished strokes and the stroke currently being drawn, in page coordinates.
-  const strokesRef = useRef<Stroke[]>([]);
-  const currentStrokeRef = useRef<Stroke | null>(null);
+  // Ink strokes live on the page as normalized vectors, indexed by 0-based page.
+  const strokesByPageRef = useRef<Map<number, Stroke[]>>(new Map());
+  const historyRef = useRef<HistoryEntry[]>([]);
   const drawingRef = useRef(false);
-  const rafRef = useRef<number | null>(null);
-  const rectRef = useRef<DOMRect | null>(null);
-  const toolRef = useRef<Tool>("pen");
   const inkEnabledRef = useRef(true);
 
-  const clearLayer = useCallback((ctx: CanvasRenderingContext2D | null) => {
-    if (!ctx) return;
-    const { width, height } = sizeRef.current;
-    if (width <= 0 || height <= 0) return;
-    ctx.clearRect(0, 0, width, height);
+  const computeCurrentPage = useCallback(() => {
+    const root = scrollRef.current;
+    const els = pageElsRef.current;
+    if (!root || els.length === 0) return 1;
+    const center = root.scrollTop + root.clientHeight / 2;
+    let lo = 0;
+    let hi = els.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const el = els[mid];
+      if (el.offsetTop + el.offsetHeight < center) lo = mid + 1;
+      else hi = mid;
+    }
+    const index = Number(els[lo].dataset.pageIndex ?? lo);
+    return index + 1;
   }, []);
 
-  // Redraw the dry layer only (finished strokes). Never called while moving the pen.
-  const redrawDry = useCallback(() => {
-    const ctx = dryCtxRef.current;
-    const scratch = scratchCanvasRef.current;
-    const scratchCtx = scratchCtxRef.current;
-    if (!ctx) return;
-    const { width, height } = sizeRef.current;
-    if (width <= 0 || height <= 0) return;
+  const handleScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const next = computeCurrentPage();
+      setCurrentPage((prev) => (prev === next ? prev : next));
+    });
+  }, [computeCurrentPage]);
 
-    ctx.clearRect(0, 0, width, height);
-    for (const stroke of strokesRef.current) {
-      if (stroke.tool === "pen") {
-        const path = buildPenPath(stroke.points, width);
-        if (path) {
-          ctx.fillStyle = INK_COLOR;
-          ctx.fill(path);
-        }
-      } else if (scratch && scratchCtx) {
-        compositeHighlight(ctx, scratch, scratchCtx, stroke.points, width, height);
+  useEffect(
+    () => () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
       }
-    }
+    },
+    [],
+  );
+
+  // One render_page request at a time. Before each request, pick the first
+  // page from the current wanted set (visible pages + the next one), so pages
+  // skipped during fast scrolling are never rendered.
+  const pump = useCallback(() => {
+    if (inFlightRef.current || openingRef.current) return;
+    const generation = docIdRef.current;
+    if (generation === 0) return;
+
+    const cache = cacheRef.current;
+    const failed = failedPagesRef.current;
+    const index = wantedRef.current.find((i) => !cache.has(i) && !failed.has(i));
+    if (index === undefined) return;
+
+    inFlightRef.current = true;
+    invoke<RenderedPage>("render_page", { index })
+      .then((rendered) => {
+        if (docIdRef.current !== generation) return;
+
+        cache.set(index, { data: rendered, lastUsed: ++touchSeqRef.current });
+
+        // Keep at most 20 rendered pages; drop the least-recently-used page
+        // that is not currently wanted.
+        while (cache.size > MAX_CACHED_PAGES) {
+          const wanted = new Set(wantedRef.current);
+          let victimIndex = -1;
+          let victimUsed = Infinity;
+          for (const [i, entry] of cache) {
+            if (!wanted.has(i) && entry.lastUsed < victimUsed) {
+              victimUsed = entry.lastUsed;
+              victimIndex = i;
+            }
+          }
+          if (victimIndex < 0) break;
+          cache.delete(victimIndex);
+          console.log(`page cache: evicted page ${victimIndex + 1}`);
+        }
+
+        setCacheVersion((v) => v + 1);
+      })
+      .catch((err) => {
+        if (docIdRef.current !== generation) return;
+        failed.add(index);
+        console.error(`render_page[${index}] failed:`, err);
+        setError(`Page ${index + 1}: ${String(err)}`);
+      })
+      .finally(() => {
+        inFlightRef.current = false;
+        pumpRef.current();
+      });
   }, []);
 
-  // Redraw the wet layer only (stroke in progress). One call per animation frame.
-  const drawWetFrame = useCallback(() => {
-    rafRef.current = null;
-    const ctx = wetCtxRef.current;
-    if (!ctx) return;
-    const { width, height } = sizeRef.current;
-    if (width <= 0 || height <= 0) return;
-
-    ctx.clearRect(0, 0, width, height);
-    const stroke = currentStrokeRef.current;
-    if (!stroke || stroke.points.length === 0) return;
-
-    if (stroke.tool === "pen") {
-      const path = buildPenPath(stroke.points, width);
-      if (!path) return;
-      ctx.fillStyle = INK_COLOR;
-      ctx.fill(path);
-    } else {
-      const scratch = scratchCanvasRef.current;
-      const scratchCtx = scratchCtxRef.current;
-      if (!scratch || !scratchCtx) return;
-      compositeHighlight(ctx, scratch, scratchCtx, stroke.points, width, height);
-    }
-  }, []);
-
-  const scheduleWetDraw = useCallback(() => {
-    if (rafRef.current !== null) return;
-    rafRef.current = window.requestAnimationFrame(drawWetFrame);
-  }, [drawWetFrame]);
-
-  // Size the canvases (and the offscreen buffer) to the rendered page.
   useEffect(() => {
-    if (!page) return;
-    const frame = frameRef.current;
-    if (!frame) return;
+    pumpRef.current = pump;
+  }, [pump]);
 
-    if (!scratchCanvasRef.current) {
-      scratchCanvasRef.current = document.createElement("canvas");
+  // Current visible pages -> wanted set = visible + the one after the last visible.
+  useEffect(() => {
+    if (!doc) {
+      wantedRef.current = [];
+      return;
     }
 
-    const syncCanvasSize = () => {
-      const rect = frame.getBoundingClientRect();
-      const width = rect.width;
-      const height = rect.height;
-      if (width <= 0 || height <= 0) return;
+    const wanted = [...visiblePages];
+    if (visiblePages.length > 0) {
+      const lastVisible = visiblePages[visiblePages.length - 1];
+      const next = Math.min(doc.info.page_count - 1, lastVisible + 1);
+      if (!wanted.includes(next)) wanted.push(next);
+    }
+    wantedRef.current = wanted;
 
-      const dpr = window.devicePixelRatio || 1;
-      sizeRef.current = { width, height };
-      const pixelWidth = Math.max(1, Math.round(width * dpr));
-      const pixelHeight = Math.max(1, Math.round(height * dpr));
+    for (const index of visiblePages) {
+      const entry = cacheRef.current.get(index);
+      if (entry) entry.lastUsed = ++touchSeqRef.current;
+    }
 
-      const canvases = [dryCanvasRef.current, wetCanvasRef.current, scratchCanvasRef.current];
-      for (const canvas of canvases) {
-        if (!canvas) continue;
-        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-          canvas.width = pixelWidth;
-          canvas.height = pixelHeight;
+    pumpRef.current();
+  }, [doc, visiblePages]);
+
+  // Observe which page frames are on screen (root = the scroll container).
+  useEffect(() => {
+    if (!doc) return;
+    const root = scrollRef.current;
+    const stack = stackRef.current;
+    if (!root || !stack) return;
+
+    const els = Array.from(stack.querySelectorAll<HTMLElement>("[data-page-index]"));
+    pageElsRef.current = els;
+
+    const initialPage = computeCurrentPage();
+    setCurrentPage((prev) => (prev === initialPage ? prev : initialPage));
+
+    intersectingRef.current = new Set();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (observerRef.current !== observer) return;
+        const set = intersectingRef.current;
+        let changed = false;
+        for (const entry of entries) {
+          const target = entry.target as HTMLElement;
+          const index = Number(target.dataset.pageIndex);
+          if (Number.isNaN(index)) continue;
+          if (entry.isIntersecting) {
+            if (!set.has(index)) {
+              set.add(index);
+              changed = true;
+            }
+          } else if (set.has(index)) {
+            set.delete(index);
+            changed = true;
+          }
         }
-        const ctx = canvas.getContext("2d");
-        if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      }
+        if (!changed) return;
+        setVisiblePages(Array.from(set).sort((a, b) => a - b));
+      },
+      { root, threshold: 0.01 },
+    );
+    observerRef.current = observer;
+    for (const el of els) observer.observe(el);
 
-      dryCtxRef.current = dryCanvasRef.current?.getContext("2d") ?? null;
-      wetCtxRef.current = wetCanvasRef.current?.getContext("2d") ?? null;
-      scratchCtxRef.current = scratchCanvasRef.current?.getContext("2d") ?? null;
-      redrawDry();
-      if (!drawingRef.current) clearLayer(wetCtxRef.current);
+    return () => {
+      observer.disconnect();
+      if (observerRef.current === observer) observerRef.current = null;
     };
+  }, [doc, computeCurrentPage]);
 
-    syncCanvasSize();
-    const observer = new ResizeObserver(syncCanvasSize);
-    observer.observe(frame);
-    return () => observer.disconnect();
-  }, [page, redrawDry, clearLayer]);
+  // New document: start at the top of the scroll container.
+  useLayoutEffect(() => {
+    if (!doc) return;
+    pageElsRef.current = [];
+    const root = scrollRef.current;
+    if (root) {
+      root.scrollTop = 0;
+      root.focus({ preventScroll: true });
+    }
+    setCurrentPage(1);
+  }, [doc]);
 
-  // Esc toggles drawing on/off.
+  // Esc toggles drawing on/off; PageUp/PageDown/arrows scroll the viewer.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        const next = !inkEnabledRef.current;
+        inkEnabledRef.current = next;
+        setInkEnabled(next);
+        return;
+      }
+
+      if (e.altKey || e.ctrlKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+      ) {
+        return;
+      }
+
+      const root = scrollRef.current;
+      if (!root) return;
+
+      let delta = 0;
+      switch (e.key) {
+        case "PageDown":
+          delta = root.clientHeight * 0.9;
+          break;
+        case "PageUp":
+          delta = -root.clientHeight * 0.9;
+          break;
+        case "ArrowDown":
+          delta = 72;
+          break;
+        case "ArrowUp":
+          delta = -72;
+          break;
+        default:
+          return;
+      }
       e.preventDefault();
-      const next = !inkEnabledRef.current;
-      inkEnabledRef.current = next;
-      setInkEnabled(next);
+      root.scrollBy({ top: delta, behavior: "auto" });
     };
+
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const handleStrokeCommitted = useCallback((pageIndex: number, stroke: Stroke) => {
+    const list = strokesByPageRef.current.get(pageIndex);
+    if (list) list.push(stroke);
+    else strokesByPageRef.current.set(pageIndex, [stroke]);
+    historyRef.current.push({ pageIndex, stroke });
+  }, []);
+
   function selectTool(next: Tool) {
     if (drawingRef.current) return;
-    toolRef.current = next;
     setTool(next);
-  }
-
-  function handlePointerDown(e: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!inkEnabledRef.current) return;
-    if (e.pointerType === "mouse" && e.button !== 0) return;
-    const canvas = wetCanvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-
-    e.preventDefault();
-    canvas.setPointerCapture(e.pointerId);
-    rectRef.current = rect;
-    currentStrokeRef.current = {
-      tool: toolRef.current,
-      points: [pointFromEvent(e, rect)],
-    };
-    drawingRef.current = true;
-    scheduleWetDraw();
-  }
-
-  function handlePointerMove(e: ReactPointerEvent<HTMLCanvasElement>) {
-    if (!drawingRef.current || !inkEnabledRef.current) return;
-    const rect = rectRef.current;
-    const stroke = currentStrokeRef.current;
-    if (!rect || !stroke) return;
-
-    const native = e.nativeEvent;
-    const coalesced =
-      typeof native.getCoalescedEvents === "function" ? native.getCoalescedEvents() : [];
-    const events = coalesced.length > 0 ? coalesced : [native];
-    const points = stroke.points;
-
-    for (const ev of events) {
-      const point = pointFromEvent(ev, rect);
-      const last = points[points.length - 1];
-      if (!last || last[0] !== point[0] || last[1] !== point[1]) {
-        points.push(point);
-      }
-    }
-
-    scheduleWetDraw();
-  }
-
-  function finishStroke(e: ReactPointerEvent<HTMLCanvasElement>, addFinalPoints: boolean) {
-    if (!drawingRef.current) return;
-
-    const rect = rectRef.current;
-    const stroke = currentStrokeRef.current;
-    if (addFinalPoints && rect && stroke) {
-      const native = e.nativeEvent;
-      const coalesced =
-        typeof native.getCoalescedEvents === "function" ? native.getCoalescedEvents() : [];
-      const events = coalesced.length > 0 ? coalesced : [native];
-      const points = stroke.points;
-      for (const ev of events) {
-        const point = pointFromEvent(ev, rect);
-        const last = points[points.length - 1];
-        if (!last || last[0] !== point[0] || last[1] !== point[1]) {
-          points.push(point);
-        }
-      }
-    }
-
-    drawingRef.current = false;
-    rectRef.current = null;
-
-    const canvas = wetCanvasRef.current;
-    if (canvas && canvas.hasPointerCapture(e.pointerId)) {
-      canvas.releasePointerCapture(e.pointerId);
-    }
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-      rafRef.current = null;
-    }
-
-    currentStrokeRef.current = null;
-    if (stroke && stroke.points.length > 0) {
-      strokesRef.current.push(stroke);
-    }
-
-    clearLayer(wetCtxRef.current);
-    redrawDry();
   }
 
   function handleClear() {
     if (drawingRef.current) return;
-    strokesRef.current = [];
-    clearLayer(wetCtxRef.current);
-    redrawDry();
+    strokesByPageRef.current.clear();
+    historyRef.current = [];
+    setInkVersion((v) => v + 1);
   }
 
   function handleUndo() {
     if (drawingRef.current) return;
-    if (strokesRef.current.length === 0) return;
-    strokesRef.current.pop();
-    clearLayer(wetCtxRef.current);
-    redrawDry();
+    const last = historyRef.current.pop();
+    if (!last) return;
+    const list = strokesByPageRef.current.get(last.pageIndex);
+    if (list) {
+      const at = list.lastIndexOf(last.stroke);
+      if (at >= 0) list.splice(at, 1);
+      if (list.length === 0) strokesByPageRef.current.delete(last.pageIndex);
+    }
+    setInkVersion((v) => v + 1);
   }
 
   async function handleOpenPdf() {
@@ -474,40 +325,42 @@ function App() {
       }
 
       setBusy(true);
-      const rendered = await invoke<RenderedPage>("render_first_page", {
-        path: selected,
-      });
+      openingRef.current = true;
+      try {
+        const info = await invoke<PdfInfo>("open_pdf", { path: selected });
+        console.log(`open_pdf: ${info.page_count} pages`);
 
-      // New page: drop ink from the previous page.
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
+        const nextId = docIdRef.current + 1;
+        docIdRef.current = nextId;
+        wantedRef.current = [];
+        failedPagesRef.current.clear();
+        cacheRef.current.clear();
+        strokesByPageRef.current.clear();
+        historyRef.current = [];
+        drawingRef.current = false;
+
+        setVisiblePages([]);
+        setCurrentPage(1);
+        setCacheVersion((v) => v + 1);
+        setInkVersion((v) => v + 1);
+        setDoc({ key: nextId, info });
+      } finally {
+        openingRef.current = false;
+        setBusy(false);
+        pumpRef.current();
       }
-      drawingRef.current = false;
-      rectRef.current = null;
-      currentStrokeRef.current = null;
-      strokesRef.current = [];
-
-      setPage(rendered);
-      console.log(
-        `render_first_page: ${rendered.render_ms.toFixed(1)} ms (total ${rendered.total_ms.toFixed(1)} ms), ${rendered.width}x${rendered.height}`,
-      );
     } catch (err) {
       setError(String(err));
-    } finally {
-      setBusy(false);
     }
   }
 
+  const pageCount = doc?.info.page_count ?? 0;
+
   return (
     <main className="app">
-      {!page ? (
+      {!doc ? (
         <div className="empty-state">
-          <button
-            className="open-button"
-            onClick={handleOpenPdf}
-            disabled={busy}
-          >
+          <button className="open-button" onClick={handleOpenPdf} disabled={busy}>
             {busy ? "Opening…" : "Open PDF"}
           </button>
           {error && <p className="error">{error}</p>}
@@ -548,34 +401,31 @@ function App() {
               Undo
             </button>
           </div>
+
           <span className="ink-status">
             {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}
           </span>
+          <span className="page-indicator" title="Current page / total pages">
+            {currentPage} / {pageCount}
+          </span>
 
-          <div className="page-stage">
-            <div className="page-frame" ref={frameRef}>
-              <img
-                className="page-image"
-                src={page.data_url}
-                alt="PDF first page"
-                width={page.width}
-                height={page.height}
-                draggable={false}
-              />
-              <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />
-              <canvas
-                ref={wetCanvasRef}
-                className="ink-layer ink-layer--wet"
-                aria-hidden="true"
-                style={{
-                  pointerEvents: inkEnabled ? "auto" : "none",
-                  cursor: inkEnabled ? "crosshair" : "default",
-                }}
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={(e) => finishStroke(e, true)}
-                onPointerCancel={(e) => finishStroke(e, false)}
-              />
+          <div className="viewer" ref={scrollRef} tabIndex={-1} onScroll={handleScroll}>
+            <div className="pages-stack" ref={stackRef}>
+              {doc.info.pages.map((info, index) => (
+                <PageView
+                  key={`${doc.key}-${index}`}
+                  pageIndex={index}
+                  info={info}
+                  rendered={cacheRef.current.get(index)?.data ?? null}
+                  mountCanvas={visiblePages.includes(index)}
+                  tool={tool}
+                  inkEnabled={inkEnabled}
+                  inkVersion={inkVersion}
+                  strokesByPageRef={strokesByPageRef}
+                  drawingRef={drawingRef}
+                  onStrokeCommitted={handleStrokeCommitted}
+                />
+              ))}
             </div>
           </div>
         </>
