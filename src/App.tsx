@@ -1,2414 +1,349 @@
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type PointerEvent as ReactPointerEvent,
-} from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { PageView } from "./PageView";
-import type { FindHighlight, PdfInfo, RenderedPage } from "./PageView";
-import type { Stroke, Tool } from "./ink";
+import { DocViewer } from "./DocViewer";
+import type { PdfInfo } from "./PageView";
 import "./App.css";
 
-const MAX_CACHED_PAGES = 20;
-const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400] as const;
-const MIN_ZOOM = ZOOM_STEPS[0];
-const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
-const ZOOM_RENDER_DEBOUNCE_MS = 220;
-const PAGE_SIDE_PADDING = 48;
-const FIT_VERTICAL_MARGIN = 180;
-const RENDER_AHEAD_PAGES = 2;
-// Two-page view: the gap between the two pages of a row.
-const PAGE_ROW_GAP = 18;
-// Page box jump: leave a little air above the page that is scrolled to.
-const PAGE_VIEW_TOP_MARGIN = 24;
-// Contents pane thumbnails: renders only for pages near the pane viewport,
-// kept in a bounded cache. The preview width is the size the user picks
-// (small/medium/large); widening the pane only adds columns. A card is first
-// shown from a cheap capped-width render, then upgraded in place to a
-// device-pixel-sharp render (cssWidth x devicePixelRatio), so large previews
-// at 150% display scaling stay crisp without slowing the first paint.
-const THUMB_SIZES = { small: 76, medium: 118, large: 232 } as const;
-type ThumbSize = keyof typeof THUMB_SIZES;
-const THUMB_SIZE_LABELS: Record<ThumbSize, string> = {
-  small: "Small",
-  medium: "Medium",
-  large: "Large",
-};
-const THUMB_SIZE_TITLES: Record<ThumbSize, string> = {
-  small: "Small thumbnails",
-  medium: "Medium thumbnails",
-  large: "Large thumbnails (readable text)",
-};
-const THUMB_SIZE_STORAGE_KEY = "cpdf.thumbSize";
-const THUMB_PREVIEW_RENDER_WIDTH = 190;
-const MAX_CACHED_THUMBS = 160;
+// Recent files live in localStorage, which WebView2 keeps in the app's own
+// profile directory, so the list is still there after a restart.
+const RECENTS_STORAGE_KEY = "cpdf.recentFiles";
+const MAX_RECENTS = 12;
 
-function storedThumbSize(): ThumbSize {
-  try {
-    const saved = window.localStorage.getItem(THUMB_SIZE_STORAGE_KEY);
-    if (saved === "small" || saved === "medium" || saved === "large") {
-      return saved;
-    }
-  } catch {
-    // Storage unavailable (private mode etc.): fall back to medium.
-  }
-  return "medium";
-}
-const THUMB_ROOT_MARGIN = "0px";
-// Sidebar width: remembered while the pane is closed; drag the right edge.
-const CONTENTS_DEFAULT_WIDTH = 280;
-const CONTENTS_MIN_WIDTH = 200;
-const CONTENTS_MAX_WIDTH = 560;
-// Smooth Ctrl+wheel / touchpad-pinch zoom. One 100 px wheel notch changes
-// zoom by about 16%; pinch sends many tiny deltas and accumulates smoothly.
-const WHEEL_ZOOM_RATE = 0.0015;
-// A Windows precision-touchpad pinch reaches the page as a long stream of tiny
-// Ctrl+wheel deltas: Chromium fits a whole pinch into 100 px of delta per
-// e-fold of the finger scale (a measured 2x pinch is about 69 px). The wheel
-// rate would make that 1.11x, so pinch-shaped deltas use 1 / 100 instead and
-// the page then follows the fingers, the way Edge zooms.
-const PINCH_ZOOM_RATE = 0.01;
-// Pinch deltas are fractional and only a few pixels each; a mouse wheel sends
-// one integer notch (100 px, or 40 px for a three-line notch).
-const PINCH_MAX_DELTA_PX = 20;
+/** open_pdf returns the page list plus the backend document handle. */
+type OpenedPdf = PdfInfo & { doc_id: number };
 
-type FitMode = "page" | "width" | null;
-
-/** One page per row, or two pages side by side (1-2, 3-4, ...). */
-type PageViewMode = "single" | "two";
-
-type ContentsTab = "contents" | "pages";
-
-type CachedEntry = {
-  data: RenderedPage;
-  lastUsed: number;
-  pageIndex: number;
-  scaleKey: string;
-  scale: number;
-};
-
-type HistoryEntry = {
-  pageIndex: number;
-  stroke: Stroke;
-};
-
-type PdfDocState = {
-  key: number;
+type PdfTab = {
+  tabId: number;
+  path: string;
+  docId: number;
   info: PdfInfo;
 };
 
-type PendingAnchor = {
-  pageIndex: number;
-  /** Anchor a single page frame (zoom), or the whole row (Fit page/width). */
-  box?: "page" | "row";
-  relX: number;
-  relY: number;
-  viewX: number;
-  viewY: number;
-};
-
-type OutlineItem = {
-  title: string;
-  page: number | null;
-  children: OutlineItem[];
-};
-
-type SearchRect = [number, number, number, number];
-
-type SearchMatchResult = {
-  rects: SearchRect[];
-};
-
-type PageSearchResult = {
-  page: number;
-  has_text: boolean;
-  matches: SearchMatchResult[];
-};
-
-type FindMatch = {
-  page: number;
-  rects: SearchRect[];
-};
-
-type FindPhase = "idle" | "searching" | "done";
-
-function OutlineList({
-  items,
-  depth,
-  onSelect,
-}: {
-  items: OutlineItem[];
-  depth: number;
-  onSelect: (page: number) => void;
-}) {
-  return (
-    <>
-      {items.map((item, index) => (
-        <div className="contents-node" key={`${depth}-${index}-${item.title}`}>
-          <button
-            type="button"
-            className="contents-item"
-            style={{ paddingLeft: `${12 + depth * 14}px` }}
-            disabled={item.page === null}
-            title={item.title || "(No title)"}
-            onClick={() => {
-              if (item.page !== null) onSelect(item.page);
-            }}
-          >
-            {item.title || "(No title)"}
-          </button>
-          {item.children.length > 0 && (
-            <OutlineList items={item.children} depth={depth + 1} onSelect={onSelect} />
-          )}
-        </div>
-      ))}
-    </>
-  );
+function fileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
 }
 
-/**
- * One page card in the Contents > Pages tab. The image is rendered lazily by
- * the pane's IntersectionObserver; until then only a page-shaped placeholder
- * is shown, so a 900-page document still opens instantly.
- */
-const PageThumb = memo(function PageThumb({
-  pageIndex,
-  info,
-  rotation,
-  url,
-  active,
-  onSelect,
-}: {
-  pageIndex: number;
-  info: { width: number; height: number };
-  rotation: number;
-  url: string | null;
-  active: boolean;
-  onSelect: (pageIndex: number) => void;
-}) {
-  const label = pageIndex + 1;
-  const width = Math.max(1, info.width);
-  const height = Math.max(1, info.height);
-  const quarterTurn = rotation % 180 !== 0;
-  // The preview box uses the page's displayed (rotated) aspect. For a quarter
-  // turn the unrotated image is made taller than the box, then rotated around
-  // its centre so it exactly fills the box without clipping.
-  const displayWidth = quarterTurn ? height : width;
-  const displayHeight = quarterTurn ? width : height;
-  return (
-    <button
-      type="button"
-      className={`thumb-card${active ? " thumb-card--active" : ""}`}
-      data-thumb-index={pageIndex}
-      aria-current={active ? "page" : undefined}
-      aria-label={`Page ${label}`}
-      title={`Page ${label}`}
-      onClick={() => onSelect(pageIndex)}
-    >
-      <span
-        className="thumb-preview"
-        style={{
-          aspectRatio: `${displayWidth} / ${displayHeight}`,
-        }}
-      >
-        {url ? (
-          <img
-            className="thumb-image"
-            src={url}
-            alt=""
-            loading="lazy"
-            decoding="async"
-            draggable={false}
-            style={{
-              width: quarterTurn ? `${(width / height) * 100}%` : "100%",
-              height: quarterTurn ? `${(height / width) * 100}%` : "100%",
-              transform: `translate(-50%, -50%) rotate(${rotation}deg)`,
-            }}
-          />
-        ) : (
-          <span className="thumb-placeholder" aria-hidden="true" />
-        )}
-      </span>
-      <span className="thumb-number">{label}</span>
-    </button>
-  );
-});
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
+function folderName(path: string): string {
+  const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));
+  return cut > 0 ? path.slice(0, cut) : "";
 }
 
-function deviceScaleForZoom(zoom: number): number {
-  return (zoom / 100) * (window.devicePixelRatio || 1);
+/** Windows paths are case-insensitive and may use either separator. */
+function pathKey(path: string): string {
+  return path.replace(/\//g, "\\").toLowerCase();
 }
 
-function formatScale(scale: number): string {
-  return scale.toFixed(3);
-}
-
-function pageCacheKey(scaleKey: string, pageIndex: number): string {
-  return `${scaleKey}:${pageIndex}`;
-}
-
-/** Binary render_page response: byte 0 is the format code, the rest is image. */
-function imageUrlFromResponse(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const formatCode = bytes[0] ?? 2;
-  const mime =
-    formatCode === 0 ? "image/png" : formatCode === 1 ? "image/jpeg" : "image/webp";
-  const blob = new Blob([bytes.subarray(1)], { type: mime });
-  return URL.createObjectURL(blob);
-}
-
-function nextZoomStep(current: number, direction: 1 | -1): number {
-  if (direction > 0) {
-    return ZOOM_STEPS.find((step) => step > current + 0.01) ?? MAX_ZOOM;
+function readRecents(): string[] {
+  try {
+    const raw = window.localStorage.getItem(RECENTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is string => typeof item === "string").slice(0, MAX_RECENTS);
+  } catch {
+    return [];
   }
-  return [...ZOOM_STEPS].reverse().find((step) => step < current - 0.01) ?? MIN_ZOOM;
 }
 
-/** A page box on screen after rotation: a quarter turn swaps width/height. */
-function displaySize(
-  page: { width: number; height: number },
-  rotation: number,
-): { width: number; height: number } {
-  return rotation % 180 === 0
-    ? { width: page.width, height: page.height }
-    : { width: page.height, height: page.width };
+function writeRecents(paths: string[]): void {
+  try {
+    window.localStorage.setItem(RECENTS_STORAGE_KEY, JSON.stringify(paths));
+  } catch {
+    // Storage unavailable: the list still works for this session.
+  }
 }
 
 function App() {
-  const [doc, setDoc] = useState<PdfDocState | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [tool, setTool] = useState<Tool>("pen");
-  const [inkEnabled, setInkEnabled] = useState(true);
-  const [visiblePages, setVisiblePages] = useState<number[]>([]);
-  const [currentPage, setCurrentPage] = useState(1);
-  const [inkVersion, setInkVersion] = useState(0);
-  const [zoom, setZoom] = useState(100);
-  const [anchorTick, setAnchorTick] = useState(0);
-  const [fitMode, setFitMode] = useState<FitMode>(null);
-  const [renderScale, setRenderScale] = useState(() => deviceScaleForZoom(100));
-  const [rotation, setRotation] = useState(0);
-  const [pageView, setPageView] = useState<PageViewMode>("single");
-  const [toolbarPinned, setToolbarPinned] = useState(false);
-  const [toolbarOpen, setToolbarOpen] = useState(true);
-  const [pageInput, setPageInput] = useState("1");
-  const [, setCacheVersion] = useState(0);
-  const [outline, setOutline] = useState<OutlineItem[]>([]);
-  const [contentsOpen, setContentsOpen] = useState(false);
-  const [contentsTab, setContentsTab] = useState<ContentsTab>("contents");
-  const [contentsWidth, setContentsWidth] = useState(CONTENTS_DEFAULT_WIDTH);
-  const [thumbSize, setThumbSize] = useState<ThumbSize>(storedThumbSize);
-  const [, setThumbVersion] = useState(0);
-  const [findOpen, setFindOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState("");
-  const [findMatches, setFindMatches] = useState<FindMatch[]>([]);
-  const [findCurrent, setFindCurrent] = useState(-1);
-  const [findPhase, setFindPhase] = useState<FindPhase>("idle");
-  const [findNoText, setFindNoText] = useState(false);
-
-  const scrollRef = useRef<HTMLDivElement | null>(null);
-  const stackRef = useRef<HTMLDivElement | null>(null);
-  const pageElsRef = useRef<HTMLElement[]>([]);
-  const observerRef = useRef<IntersectionObserver | null>(null);
-  const intersectingRef = useRef<Set<number>>(new Set());
-  const scrollRafRef = useRef<number | null>(null);
-
-  const zoomRef = useRef(100);
-  const fitModeRef = useRef<FitMode>(null);
-  const renderScaleRef = useRef(renderScale);
-  const rotationRef = useRef(0);
-  const pageViewRef = useRef<PageViewMode>("single");
-  const currentPageRef = useRef(1);
-  const toolbarPinnedRef = useRef(false);
-  const toolbarZoneRef = useRef<HTMLDivElement | null>(null);
-  const pageInputFocusedRef = useRef(false);
-  const zoomTimerRef = useRef<number | null>(null);
-  const zoomSettlingRef = useRef(false);
-  const pendingAnchorRef = useRef<PendingAnchor | null>(null);
-  const wheelAnchorRef = useRef<PendingAnchor | null>(null);
-  const wheelAnchorAtRef = useRef(0);
-  const wheelZoomRef = useRef(0);
-  const wheelRafRef = useRef<number | null>(null);
-
-  // Rendered images are keyed by render scale + page. The cache is shared
-  // across zoom levels but still capped at MAX_CACHED_PAGES entries.
-  const cacheRef = useRef<Map<string, CachedEntry>>(new Map());
-  const touchSeqRef = useRef(0);
-  const wantedRef = useRef<number[]>([]);
-  const failedRef = useRef<Set<string>>(new Set());
-  const inFlightRef = useRef(false);
-  const openingRef = useRef(false);
-  const docIdRef = useRef(0);
-  const pumpRef = useRef<() => void>(() => {});
-
-  // Contents > Pages tab: one small render at a time, only for cards near the
-  // pane viewport. The cache is separate from the page-image cache.
-  const pagesBodyRef = useRef<HTMLDivElement | null>(null);
-  // Widest render so far per page: an upgrade replaces it (revoking the old
-  // URL), and a cache entry is "fresh" when its render width already covers
-  // the pixels on screen (css width x devicePixelRatio, DPR capped at 2).
-  const thumbCacheRef = useRef<
-    Map<number, { url: string; renderWidth: number }>
-  >(new Map());
-  const thumbSizeRef = useRef<ThumbSize>(thumbSize);
-  const thumbVisibleRef = useRef<Set<number>>(new Set());
-  const thumbQueueRef = useRef<number[]>([]);
-  const thumbFailedRef = useRef<Set<string>>(new Set());
-  const thumbInFlightRef = useRef(false);
-  const thumbScrollingRef = useRef(false);
-  const thumbScrollTimerRef = useRef<number | null>(null);
-  const thumbPumpRef = useRef<() => void>(() => {});
-  const paneResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
-
-  // Ink strokes live on the page as normalized vectors, indexed by 0-based page.
-  const strokesByPageRef = useRef<Map<number, Stroke[]>>(new Map());
-  const historyRef = useRef<HistoryEntry[]>([]);
-  const drawingRef = useRef(false);
-  const inkEnabledRef = useRef(true);
-
-  const findInputRef = useRef<HTMLInputElement | null>(null);
-  const findMatchesRef = useRef<FindMatch[]>([]);
-  const findCurrentRef = useRef(-1);
-  const searchGenRef = useRef(0);
-  // Per-open-document knowledge of which pages contain extractable text.
-  const pageHasTextRef = useRef<Map<number, boolean>>(new Map());
-
-  const pageCount = doc?.info.page_count ?? 0;
-
-  // A page can sit inside a row (two-page view), so offsetTop alone is not the
-  // position inside the scrolling stack. Sum the offsets up the tree.
-  const topInStack = useCallback((el: HTMLElement): number => {
-    let top = 0;
-    let node: HTMLElement | null = el;
-    const stack = stackRef.current;
-    while (node && node !== stack) {
-      top += node.offsetTop;
-      node = node.offsetParent as HTMLElement | null;
-    }
-    return top;
-  }, []);
-
-  const computeCurrentPage = useCallback(() => {
-    const root = scrollRef.current;
-    const els = pageElsRef.current;
-    if (!root || els.length === 0) return 1;
-    const center = root.scrollTop + root.clientHeight / 2;
-    let lo = 0;
-    let hi = els.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      const el = els[mid];
-      if (topInStack(el) + el.offsetHeight < center) lo = mid + 1;
-      else hi = mid;
-    }
-    const index = Number(els[lo].dataset.pageIndex ?? lo);
-    return index + 1;
-  }, [topInStack]);
-
-  const handleScroll = useCallback(() => {
-    if (scrollRafRef.current !== null) return;
-    scrollRafRef.current = window.requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      const next = computeCurrentPage();
-      currentPageRef.current = next;
-      setCurrentPage((prev) => (prev === next ? prev : next));
-    });
-  }, [computeCurrentPage]);
-
-  // Scrolling the viewer (never a toolbar button) tucks the toolbar away.
-  const toolbarHasTextFocus = useCallback((): boolean => {
-    const active = document.activeElement as HTMLElement | null;
-    return !!active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
-  }, []);
-
-  const handleViewerScroll = useCallback(() => {
-    handleScroll();
-    if (toolbarPinnedRef.current) return;
-    // Do not yank the toolbar away while the page box is being typed into.
-    if (toolbarHasTextFocus()) return;
-    setToolbarOpen(false);
-  }, [handleScroll, toolbarHasTextFocus]);
-
-  useEffect(
-    () => () => {
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-        scrollRafRef.current = null;
-      }
-    },
-    [],
-  );
-
-  useEffect(
-    () => () => {
-      if (zoomTimerRef.current !== null) {
-        window.clearTimeout(zoomTimerRef.current);
-        zoomTimerRef.current = null;
-      }
-      if (wheelRafRef.current !== null) {
-        cancelAnimationFrame(wheelRafRef.current);
-        wheelRafRef.current = null;
-      }
-    },
-    [],
-  );
-
-  const cancelPendingWheelZoom = useCallback(() => {
-    if (wheelRafRef.current !== null) {
-      cancelAnimationFrame(wheelRafRef.current);
-      wheelRafRef.current = null;
-    }
-    wheelZoomRef.current = 0;
-  }, []);
-
-  // Capture the page point under a screen position before changing zoom.
-  const captureAnchorAt = useCallback(
-    (clientX: number, clientY: number, pageIndex?: number): PendingAnchor | null => {
-      const root = scrollRef.current;
-      const els = pageElsRef.current;
-      if (!root || els.length === 0) return null;
-
-      let el: HTMLElement | null =
-        pageIndex !== undefined ? (els[pageIndex] ?? null) : null;
-      if (!el) {
-        for (const candidate of els) {
-          const rect = candidate.getBoundingClientRect();
-          if (
-            clientX >= rect.left &&
-            clientX <= rect.right &&
-            clientY >= rect.top &&
-            clientY <= rect.bottom
-          ) {
-            el = candidate;
-            break;
-          }
-        }
-      }
-      if (!el) {
-        const centerIndex = Math.min(els.length - 1, computeCurrentPage() - 1);
-        el = els[centerIndex] ?? els[0];
-      }
-      if (!el) return null;
-
-      const rootRect = root.getBoundingClientRect();
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
-
-      return {
-        pageIndex: Number(el.dataset.pageIndex ?? 0),
-        relX: clamp((clientX - rect.left) / rect.width, 0, 1),
-        relY: clamp((clientY - rect.top) / rect.height, 0, 1),
-        viewX: clientX - rootRect.left,
-        viewY: clientY - rootRect.top,
-      };
-    },
-    [computeCurrentPage],
-  );
-
-  const captureViewportCenterAnchor = useCallback(
-    (pageIndex?: number): PendingAnchor | null => {
-      const root = scrollRef.current;
-      if (!root) return null;
-      const rect = root.getBoundingClientRect();
-      return captureAnchorAt(
-        rect.left + root.clientWidth / 2,
-        rect.top + root.clientHeight / 2,
-        pageIndex,
-      );
-    },
-    [captureAnchorAt],
-  );
-
-  // Used by Fit page: after zooming, centre the whole row (both pages in
-  // two-page view) in the viewport, not just one page of the row.
-  const capturePageCenterAnchor = useCallback(
-    (pageIndex: number): PendingAnchor | null => {
-      const root = scrollRef.current;
-      const el = pageElsRef.current[pageIndex];
-      if (!root || !el) return null;
-      const row = (el.closest(".page-row") as HTMLElement | null) ?? el;
-      const rect = row.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
-      return {
-        pageIndex,
-        box: "row",
-        relX: 0.5,
-        relY: 0.5,
-        viewX: root.clientWidth / 2,
-        viewY: root.clientHeight / 2,
-      };
-    },
-    [],
-  );
-
-  // Used by Fit width: keep the whole row horizontally centred while keeping
-  // the reading point at the viewport centre vertically.
-  const captureFitWidthAnchor = useCallback(
-    (pageIndex: number): PendingAnchor | null => {
-      const root = scrollRef.current;
-      const el = pageElsRef.current[pageIndex];
-      if (!root || !el) return null;
-      const row = (el.closest(".page-row") as HTMLElement | null) ?? el;
-      const rect = row.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return null;
-      const rootRect = root.getBoundingClientRect();
-      const viewX = root.clientWidth / 2;
-      const viewY = root.clientHeight / 2;
-      return {
-        pageIndex,
-        box: "row",
-        relX: clamp((rootRect.left + viewX - rect.left) / rect.width, 0, 1),
-        relY: clamp((rootRect.top + viewY - rect.top) / rect.height, 0, 1),
-        viewX,
-        viewY,
-      };
-    },
-    [],
-  );
-
-  // Pages nearest the viewport centre are requested first, regardless of
-  // whether they are above or below the current scroll position.
-  const prioritizeWanted = useCallback(
-    (indices: number[]): number[] => {
-      const root = scrollRef.current;
-      const els = pageElsRef.current;
-      if (!root || els.length === 0) return [...indices].sort((a, b) => a - b);
-      const center = root.scrollTop + root.clientHeight / 2;
-      const distance = (index: number) => {
-        const el = els[index];
-        if (!el) return Number.POSITIVE_INFINITY;
-        return Math.abs(topInStack(el) + el.offsetHeight / 2 - center);
-      };
-      return [...indices].sort((a, b) => {
-        const da = distance(a);
-        const db = distance(b);
-        if (da !== db) return da - db;
-        return a - b;
-      });
-    },
-    [topInStack],
-  );
-
-  // Visible pages plus two pages on each side. pump() re-reads this before
-  // every request, so a fast scroll replaces the old queue instead of growing it.
-  const rebuildWanted = useCallback(() => {
-    const count = pageElsRef.current.length;
-    if (count === 0) {
-      wantedRef.current = [];
-      return;
-    }
-    const visible = Array.from(intersectingRef.current)
-      .filter((index) => index >= 0 && index < count)
-      .sort((a, b) => a - b);
-    const anchor = visible.length
-      ? visible
-      : [Math.min(count - 1, Math.max(0, computeCurrentPage() - 1))];
-    const first = Math.max(0, anchor[0] - RENDER_AHEAD_PAGES);
-    const last = Math.min(count - 1, anchor[anchor.length - 1] + RENDER_AHEAD_PAGES);
-    const wanted: number[] = [];
-    for (let index = first; index <= last; index++) wanted.push(index);
-    wantedRef.current = prioritizeWanted(wanted);
-  }, [computeCurrentPage, prioritizeWanted]);
-
-  const settleZoomRender = useCallback(() => {
-    zoomSettlingRef.current = false;
-    wheelAnchorRef.current = null;
-    wheelAnchorAtRef.current = 0;
-    const scale = deviceScaleForZoom(zoomRef.current);
-    renderScaleRef.current = scale;
-    failedRef.current.clear();
-    setRenderScale(scale);
-    rebuildWanted();
-    pumpRef.current();
-  }, [rebuildWanted]);
-
-  const changeZoom = useCallback(
-    (
-      requestedZoom: number,
-      options?: { fit?: FitMode; anchor?: PendingAnchor | null; immediate?: boolean },
-    ) => {
-      const nextZoom = clamp(requestedZoom, MIN_ZOOM, MAX_ZOOM);
-      const fitWasProvided = options !== undefined && "fit" in options;
-      const nextFit = fitWasProvided ? (options?.fit ?? null) : fitModeRef.current;
-
-      if (fitWasProvided) {
-        fitModeRef.current = nextFit;
-        setFitMode(nextFit);
-      }
-
-      const zoomChanged = Math.abs(nextZoom - zoomRef.current) >= 0.001;
-
-      if (!zoomChanged) {
-        // Fit page/width can be clicked again at the same zoom (for example
-        // after scrolling); still re-apply its anchor to bring the current
-        // row back into view. The layout effect listens to anchorTick.
-        if (options?.anchor) {
-          pendingAnchorRef.current = options.anchor;
-          setAnchorTick((tick) => tick + 1);
-        }
-        return;
-      }
-
-      if (options?.anchor) pendingAnchorRef.current = options.anchor;
-      zoomRef.current = nextZoom;
-      setZoom(nextZoom);
-
-      if (zoomTimerRef.current !== null) {
-        window.clearTimeout(zoomTimerRef.current);
-        zoomTimerRef.current = null;
-      }
-
-      if (options?.immediate) {
-        settleZoomRender();
-        return;
-      }
-
-      zoomSettlingRef.current = true;
-      zoomTimerRef.current = window.setTimeout(() => {
-        zoomTimerRef.current = null;
-        settleZoomRender();
-      }, ZOOM_RENDER_DEBOUNCE_MS);
-    },
-    [settleZoomRender],
-  );
-
-  // One render_page request at a time. Rendering is paused while a zoom
-  // gesture is still settling, so wheel zoom sends only one request at the end.
-  const pump = useCallback(() => {
-    if (inFlightRef.current || openingRef.current || zoomSettlingRef.current) return;
-    const generation = docIdRef.current;
-    if (generation === 0) return;
-
-    rebuildWanted();
-    const cache = cacheRef.current;
-    const failed = failedRef.current;
-    const scale = renderScaleRef.current;
-    const scaleKey = formatScale(scale);
-    const index = wantedRef.current.find((i) => {
-      const key = pageCacheKey(scaleKey, i);
-      return !cache.has(key) && !failed.has(key);
-    });
-    if (index === undefined) return;
-
-    const requestKey = pageCacheKey(scaleKey, index);
-    inFlightRef.current = true;
-    const ipcStart = performance.now();
-    invoke<ArrayBuffer>("render_page", { index, scale, format: "webp" })
-      .then((buffer) => {
-        if (docIdRef.current !== generation) return;
-
-        const rendered: RenderedPage = { url: imageUrlFromResponse(buffer) };
-        console.log(
-          `render_page[${index}] at ${scaleKey}x: ${(performance.now() - ipcStart).toFixed(1)} ms (render+encode+IPC)`,
-        );
-
-        // A fast scroll or a zoom change may have made this request obsolete
-        // while PDFium was rendering it. Drop the result rather than filling
-        // the cache with pages that are no longer near the viewport.
-        rebuildWanted();
-        const currentScaleKey = formatScale(renderScaleRef.current);
-        if (
-          currentScaleKey !== scaleKey ||
-          !wantedRef.current.includes(index)
-        ) {
-          URL.revokeObjectURL(rendered.url);
-          console.log(
-            `render_page[${index}] at ${scaleKey}x dropped (stale, current ${currentScaleKey}x)`,
-          );
-          return;
-        }
-
-        cache.set(requestKey, {
-          data: rendered,
-          lastUsed: ++touchSeqRef.current,
-          pageIndex: index,
-          scaleKey,
-          scale,
-        });
-
-        // Keep at most 20 rendered pages across all zoom levels; drop the
-        // least-recently-used entry that is not wanted at the current scale.
-        while (cache.size > MAX_CACHED_PAGES) {
-          const wantedKeys = new Set(
-            wantedRef.current.map((i) =>
-              pageCacheKey(formatScale(renderScaleRef.current), i),
-            ),
-          );
-          // While a new zoom is still rendering, the visible pages may be
-          // showing their newest old-scale image. Protect that one too so the
-          // temporary scaled image does not blink away.
-          for (const pageIndex of intersectingRef.current) {
-            let newestKey: string | null = null;
-            let newestUsed = -1;
-            for (const [key, entry] of cache) {
-              if (entry.pageIndex === pageIndex && entry.lastUsed > newestUsed) {
-                newestUsed = entry.lastUsed;
-                newestKey = key;
-              }
-            }
-            if (newestKey) wantedKeys.add(newestKey);
-          }
-
-          let victimKey: string | null = null;
-          let victimUsed = Infinity;
-          for (const [key, entry] of cache) {
-            if (!wantedKeys.has(key) && entry.lastUsed < victimUsed) {
-              victimUsed = entry.lastUsed;
-              victimKey = key;
-            }
-          }
-          if (victimKey === null) break;
-          const victim = cache.get(victimKey);
-          cache.delete(victimKey);
-          if (victim) URL.revokeObjectURL(victim.data.url);
-          console.log(
-            `page cache: evicted page ${(victim?.pageIndex ?? 0) + 1} at ${victim?.scaleKey ?? "?"}x`,
-          );
-        }
-
-        setCacheVersion((v) => v + 1);
-      })
-      .catch((err) => {
-        if (docIdRef.current !== generation) return;
-        rebuildWanted();
-        const currentScaleKey = formatScale(renderScaleRef.current);
-        if (
-          currentScaleKey !== scaleKey ||
-          !wantedRef.current.includes(index)
-        ) {
-          return;
-        }
-        failed.add(requestKey);
-        console.error(`render_page[${index}] at ${scaleKey}x failed:`, err);
-        setError(`Page ${index + 1}: ${String(err)}`);
-      })
-      .finally(() => {
-        inFlightRef.current = false;
-        pumpRef.current();
-      });
-  }, [rebuildWanted]);
-
-  useEffect(() => {
-    pumpRef.current = pump;
-  }, [pump]);
-
-  // Visible pages define a +/- RENDER_AHEAD_PAGES window, ordered nearest-first.
-  useEffect(() => {
-    if (!doc) {
-      wantedRef.current = [];
-      return;
-    }
-
-    rebuildWanted();
-
-    const displayScaleKey = formatScale(deviceScaleForZoom(zoomRef.current));
-    for (const index of visiblePages) {
-      const entry =
-        cacheRef.current.get(pageCacheKey(displayScaleKey, index)) ??
-        Array.from(cacheRef.current.values())
-          .filter((candidate) => candidate.pageIndex === index)
-          .sort((a, b) => b.lastUsed - a.lastUsed)[0];
-      if (entry) entry.lastUsed = ++touchSeqRef.current;
-    }
-
-    pumpRef.current();
-  }, [doc, visiblePages, rebuildWanted]);
-
-  // Observe which page frames are on screen (root = the scroll container).
-  useEffect(() => {
-    if (!doc) return;
-    const root = scrollRef.current;
-    const stack = stackRef.current;
-    if (!root || !stack) return;
-
-    const els = Array.from(stack.querySelectorAll<HTMLElement>("[data-page-index]"));
-    pageElsRef.current = els;
-
-    const initialPage = computeCurrentPage();
-    setCurrentPage((prev) => (prev === initialPage ? prev : initialPage));
-
-    intersectingRef.current = new Set();
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (observerRef.current !== observer) return;
-        const set = intersectingRef.current;
-        let changed = false;
-        for (const entry of entries) {
-          const target = entry.target as HTMLElement;
-          const index = Number(target.dataset.pageIndex);
-          if (Number.isNaN(index)) continue;
-          if (entry.isIntersecting) {
-            if (!set.has(index)) {
-              set.add(index);
-              changed = true;
-            }
-          } else if (set.has(index)) {
-            set.delete(index);
-            changed = true;
-          }
-        }
-        if (!changed) return;
-        setVisiblePages(Array.from(set).sort((a, b) => a - b));
-      },
-      { root, threshold: 0.01 },
-    );
-    observerRef.current = observer;
-    for (const el of els) observer.observe(el);
-
-    return () => {
-      observer.disconnect();
-      if (observerRef.current === observer) observerRef.current = null;
-    };
-  }, [doc, pageView, computeCurrentPage]);
-
-  // One thumbnail render at a time. Only cards near the pane viewport are
-  // queued, and a fast scroll replaces the queue instead of growing it.
-  // Each visible card is first served by a cheap capped-width render, then
-  // upgraded in place to a full device-pixel render (css width x DPR).
-  // Device pixels a preview needs: its live on-screen width (so a pane
-  // wider than the chosen column still gets a sharp render) x DPR (capped
-  // at 2), falling back to the chosen size before the card is laid out.
-  const thumbNeededWidth = useCallback((index: number): number => {
-    const el = pagesBodyRef.current?.querySelector<HTMLElement>(
-      `[data-thumb-index="${index}"] .thumb-preview`,
-    );
-    const cssWidth =
-      el && el.clientWidth > 0 ? el.clientWidth : THUMB_SIZES[thumbSizeRef.current];
-    const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
-    return Math.round(cssWidth * dpr);
-  }, []);
-
-  const pumpThumbs = useCallback(() => {
-    if (!doc || thumbInFlightRef.current || thumbScrollingRef.current) return;
-    const generation = docIdRef.current;
-    const index = thumbQueueRef.current.find((candidate) => {
-      if (thumbFailedRef.current.has(`${generation}:${candidate}`)) return false;
-      const cached = thumbCacheRef.current.get(candidate);
-      return !cached || cached.renderWidth < thumbNeededWidth(candidate);
-    });
-    if (index === undefined) return;
-    const info = doc.info.pages[index];
-    if (!info) return;
-
-    const cached = thumbCacheRef.current.get(index);
-    const neededWidth = thumbNeededWidth(index);
-    const preview = !cached;
-    const targetWidth = preview
-      ? Math.min(THUMB_PREVIEW_RENDER_WIDTH, neededWidth)
-      : neededWidth;
-    // render_page scale is relative to the page's size in points: at scale 1
-    // the bitmap is info.width px wide. For a quarter turn the preview shows
-    // the page height across, so cover the widest side.
-    const quarterTurn = rotationRef.current % 180 !== 0;
-    const acrossPt = quarterTurn
-      ? Math.max(info.width, info.height)
-      : info.width;
-    const scale = clamp(targetWidth / Math.max(1, acrossPt), 0.05, 12);
-    thumbInFlightRef.current = true;
-    invoke<ArrayBuffer>("render_page", { index, scale, format: "webp" })
-      .then((buffer) => {
-        if (docIdRef.current !== generation) return;
-        const url = imageUrlFromResponse(buffer);
-        const previous = thumbCacheRef.current.get(index);
-        if (previous) URL.revokeObjectURL(previous.url);
-        thumbCacheRef.current.set(index, { url, renderWidth: targetWidth });
-
-        // Keep the newest thumbnails; never evict one that is on screen.
-        while (thumbCacheRef.current.size > MAX_CACHED_THUMBS) {
-          let victim: number | null = null;
-          for (const key of thumbCacheRef.current.keys()) {
-            if (!thumbVisibleRef.current.has(key)) {
-              victim = key;
-              break;
-            }
-          }
-          if (victim === null) break;
-          const oldEntry = thumbCacheRef.current.get(victim);
-          if (oldEntry) URL.revokeObjectURL(oldEntry.url);
-          thumbCacheRef.current.delete(victim);
-        }
-        setThumbVersion((version) => version + 1);
-        // A fresh preview is followed by its sharp upgrade, right away.
-        if (preview && targetWidth < neededWidth) {
-          thumbPumpRef.current();
-        }
-      })
-      .catch((err) => {
-        if (docIdRef.current !== generation) return;
-        thumbFailedRef.current.add(`${generation}:${index}`);
-        // A failed upgrade keeps the cheap preview on screen.
-        if (!preview) console.error(`thumbnail[${index}] sharp upgrade failed:`, err);
-        else console.error(`thumbnail[${index}] failed:`, err);
-      })
-      .finally(() => {
-        thumbInFlightRef.current = false;
-        thumbPumpRef.current();
-      });
-  }, [doc, thumbNeededWidth]);
-
-  useEffect(() => {
-    thumbPumpRef.current = pumpThumbs;
-  }, [pumpThumbs]);
-
-  // A bigger chosen size (or dragging the pane wider than the grid, moving
-  // to another display) needs sharper renders for what is on screen; the
-  // cached previews stay visible while the sharp versions load. The choice
-  // itself is remembered across restarts.
-  useEffect(() => {
-    thumbSizeRef.current = thumbSize;
-    try {
-      window.localStorage.setItem(THUMB_SIZE_STORAGE_KEY, thumbSize);
-    } catch {
-      // Storage unavailable: the choice still applies to this session.
-    }
-    thumbQueueRef.current = Array.from(thumbVisibleRef.current).sort((a, b) => a - b);
-    setThumbVersion((version) => version + 1);
-    thumbPumpRef.current();
-  }, [thumbSize]);
-
-  // Pane resize / display change: requeue whatever is on screen so previews
-  // that no longer cover their (possibly wider) box get a sharp render.
-  useEffect(() => {
-    if (!contentsOpen || contentsTab !== "pages") return;
-    const wanted = Array.from(thumbVisibleRef.current).sort((a, b) => a - b);
-    const stale = wanted.some((index) => {
-      const cached = thumbCacheRef.current.get(index);
-      return !cached || cached.renderWidth < thumbNeededWidth(index);
-    });
-    if (!stale) return;
-    thumbQueueRef.current = wanted;
-    thumbPumpRef.current();
-  }, [contentsWidth, contentsOpen, contentsTab, thumbNeededWidth]);
-
-  // Render thumbnails only for cards that are actually visible inside the
-  // sidebar's own scroll container.
-  useEffect(() => {
-    if (!doc || !contentsOpen || contentsTab !== "pages") return;
-    const root = pagesBodyRef.current;
-    if (!root) return;
-    const cards = Array.from(
-      root.querySelectorAll<HTMLElement>("[data-thumb-index]"),
-    );
-    thumbVisibleRef.current = new Set();
-    thumbQueueRef.current = [];
-
-    const rebuildQueue = () => {
-      const current = currentPageRef.current - 1;
-      thumbQueueRef.current = Array.from(thumbVisibleRef.current).sort((a, b) => {
-        if (a === current) return -1;
-        if (b === current) return 1;
-        return a - b;
-      });
-      thumbPumpRef.current();
-    };
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        const set = thumbVisibleRef.current;
-        let changed = false;
-        for (const entry of entries) {
-          const target = entry.target as HTMLElement;
-          const index = Number(target.dataset.thumbIndex);
-          if (Number.isNaN(index)) continue;
-          if (entry.isIntersecting) {
-            if (!set.has(index)) {
-              set.add(index);
-              changed = true;
-            }
-          } else if (set.has(index)) {
-            set.delete(index);
-            changed = true;
-          }
-        }
-        if (changed) rebuildQueue();
-      },
-      { root, rootMargin: THUMB_ROOT_MARGIN, threshold: 0.01 },
-    );
-    for (const card of cards) observer.observe(card);
-
-    // While the thumbnail list is moving, only update the queue; start
-    // rendering after the scroll settles. This keeps slow PDFium renders from
-    // competing with the scroll and filling the cache with pages skipped past.
-    const onScroll = () => {
-      thumbScrollingRef.current = true;
-      if (thumbScrollTimerRef.current !== null) {
-        window.clearTimeout(thumbScrollTimerRef.current);
-      }
-      thumbScrollTimerRef.current = window.setTimeout(() => {
-        thumbScrollTimerRef.current = null;
-        thumbScrollingRef.current = false;
-        rebuildQueue();
-      }, 180);
-    };
-    root.addEventListener("scroll", onScroll, { passive: true });
-
-    return () => {
-      observer.disconnect();
-      root.removeEventListener("scroll", onScroll);
-      if (thumbScrollTimerRef.current !== null) {
-        window.clearTimeout(thumbScrollTimerRef.current);
-        thumbScrollTimerRef.current = null;
-      }
-      thumbScrollingRef.current = false;
-      thumbVisibleRef.current = new Set();
-      thumbQueueRef.current = [];
-    };
-  }, [doc, contentsOpen, contentsTab, thumbSize, contentsWidth]);
-
-  // Opening the Pages tab jumps to the thumbnail of the page being read.
-  useLayoutEffect(() => {
-    if (!doc || !contentsOpen || contentsTab !== "pages") return;
-    const root = pagesBodyRef.current;
-    if (!root) return;
-    const card = root.querySelector<HTMLElement>(
-      `[data-thumb-index="${currentPageRef.current - 1}"]`,
-    );
-    if (!card) return;
-    const rootRect = root.getBoundingClientRect();
-    const cardRect = card.getBoundingClientRect();
-    const margin = 10;
-    if (cardRect.top < rootRect.top + margin) {
-      root.scrollTop += cardRect.top - rootRect.top - margin;
-    } else if (cardRect.bottom > rootRect.bottom - margin) {
-      root.scrollTop += cardRect.bottom - rootRect.bottom + margin;
-    }
-  }, [doc, contentsOpen, contentsTab, thumbSize]);
-
-  useEffect(
-    () => () => {
-      for (const entry of thumbCacheRef.current.values()) {
-        URL.revokeObjectURL(entry.url);
-      }
-      thumbCacheRef.current.clear();
-    },
-    [],
-  );
-
-  // Apply a pending zoom anchor after the new page sizes are laid out. This is
-  // what keeps the cursor point (or the page at viewport centre) fixed.
-  useLayoutEffect(() => {
-    const anchor = pendingAnchorRef.current;
-    if (!anchor) return;
-    pendingAnchorRef.current = null;
-
-    const root = scrollRef.current;
-    const stack = stackRef.current;
-    if (!root || !stack) return;
-    const page = stack.querySelector<HTMLElement>(
-      `[data-page-index="${anchor.pageIndex}"]`,
-    );
-    if (!page) return;
-    const target =
-      anchor.box === "row"
-        ? ((page.closest(".page-row") as HTMLElement | null) ?? page)
-        : page;
-
-    // Clear any previous horizontal nudge before measuring the natural,
-    // centred layout.
-    stack.style.transform = "translateX(0px)";
-
-    const rootRect = root.getBoundingClientRect();
-    const targetRect = target.getBoundingClientRect();
-    if (targetRect.width <= 0 || targetRect.height <= 0) return;
-
-    const row = (page.closest(".page-row") as HTMLElement | null) ?? page;
-    const rowWidth = row.getBoundingClientRect().width;
-    const targetTop = targetRect.top - rootRect.top + root.scrollTop;
-    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
-
-    if (rowWidth <= root.clientWidth) {
-      // The whole row fits the viewer: always keep it exactly centred and
-      // leave no horizontal scroll range, even when zooming around the cursor.
-      root.scrollLeft = 0;
-    } else {
-      // The row is wider than the viewer: normal horizontal scrolling keeps
-      // the cursor point anchored, as before.
-      const targetLeft = targetRect.left - rootRect.left + root.scrollLeft;
-      const desiredLeft = anchor.viewX - anchor.relX * targetRect.width;
-      const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
-      root.scrollLeft = clamp(targetLeft - desiredLeft, 0, maxLeft);
-    }
-
-    root.scrollTop = clamp(
-      targetTop + anchor.relY * targetRect.height - anchor.viewY,
+  const [tabs, setTabs] = useState<PdfTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<number | null>(null);
+  const [recents, setRecents] = useState<string[]>(readRecents);
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [opening, setOpening] = useState(0);
+  const [openError, setOpenError] = useState<string | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+
+  // Mirrors of the state that async handlers and the key handler read, so two
+  // quick actions never work from a stale render.
+  const tabsRef = useRef<PdfTab[]>(tabs);
+  tabsRef.current = tabs;
+  const activeTabIdRef = useRef<number | null>(activeTabId);
+  activeTabIdRef.current = activeTabId;
+  const recentsRef = useRef<string[]>(recents);
+  recentsRef.current = recents;
+  const nextTabIdRef = useRef(1);
+  const dialogOpenRef = useRef(false);
+  // key (normalized path) -> tab id, so a file never opens twice even while
+  // its first open is still in flight.
+  const openTabsByPathRef = useRef<Map<string, number>>(new Map());
+  const openingPathsRef = useRef<Set<string>>(new Set());
+
+  const addRecent = useCallback((path: string) => {
+    const key = pathKey(path);
+    const next = [path, ...recentsRef.current.filter((entry) => pathKey(entry) !== key)].slice(
       0,
-      maxTop,
+      MAX_RECENTS,
     );
-    handleScroll();
-  }, [zoom, anchorTick, handleScroll]);
-
-  // New document: start at the top of the scroll container.
-  useLayoutEffect(() => {
-    if (!doc) return;
-    pageElsRef.current = [];
-    const root = scrollRef.current;
-    const stack = stackRef.current;
-    if (stack) stack.style.transform = "translateX(0px)";
-    if (root) {
-      root.scrollTop = 0;
-      root.scrollLeft = 0;
-      root.focus({ preventScroll: true });
-    }
-    currentPageRef.current = 1;
-    setCurrentPage(1);
-  }, [doc]);
-
-  // Rotating the document or switching the page view re-flows every page, so
-  // bring the page that was being read back to the middle of the viewport.
-  const layoutModeRef = useRef({ rotation, pageView });
-  useLayoutEffect(() => {
-    const previous = layoutModeRef.current;
-    const changed = previous.rotation !== rotation || previous.pageView !== pageView;
-    layoutModeRef.current = { rotation, pageView };
-    if (!changed || !doc) return;
-
-    const root = scrollRef.current;
-    const stack = stackRef.current;
-    if (!root || !stack) return;
-    const els = Array.from(stack.querySelectorAll<HTMLElement>("[data-page-index]"));
-    pageElsRef.current = els;
-    if (els.length === 0) return;
-
-    stack.style.transform = "translateX(0px)";
-    const index = Math.min(els.length - 1, Math.max(0, currentPageRef.current - 1));
-    const el = els[index];
-    if (!el) return;
-    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
-    root.scrollTop = clamp(
-      topInStack(el) + el.offsetHeight / 2 - root.clientHeight / 2,
-      0,
-      maxTop,
-    );
-    handleScroll();
-  }, [doc, rotation, pageView, topInStack, handleScroll]);
-
-  const fitZoomFor = useCallback(
-    (mode: FitMode, _pageIndex: number, infoOverride?: PdfInfo): number | null => {
-      if (!mode) return null;
-      const root = scrollRef.current;
-      const info = infoOverride ?? doc?.info;
-      if (!root || !info) return null;
-
-      // Fit the whole document, not only the page that happens to be current:
-      // every page is laid out at one zoom, so using the smallest allowed zoom
-      // across every row means no page can ever overflow the viewer or need a
-      // horizontal scrollbar, even in a mixed-size PDF. A two-page row also
-      // has a fixed CSS gap that does not scale with zoom.
-      const twoPage = pageViewRef.current === "two";
-      const rotationNow = rotationRef.current;
-
-      // Keep a small, equal gap on both sides. On very small windows shrink
-      // the reserved margins too, so the page still fits instead of spilling.
-      const sideSpace = Math.min(PAGE_SIDE_PADDING, root.clientWidth * 0.08);
-      const verticalSpace = Math.min(FIT_VERTICAL_MARGIN, root.clientHeight * 0.35);
-      const availableWidth = Math.max(1, root.clientWidth - sideSpace);
-      const availableHeight = Math.max(1, root.clientHeight - verticalSpace);
-
-      let widthZoom = Number.POSITIVE_INFINITY;
-      let heightZoom = Number.POSITIVE_INFINITY;
-      for (let index = 0; index < info.page_count; index += twoPage ? 2 : 1) {
-        const first = info.pages[index];
-        if (!first || first.width <= 0 || first.height <= 0) continue;
-        const firstBox = displaySize(first, rotationNow);
-        let rowPagesWidth = firstBox.width;
-        let rowHeight = firstBox.height;
-        let rowGap = 0;
-        if (twoPage) {
-          const second = info.pages[index + 1];
-          if (second && second.width > 0 && second.height > 0) {
-            const secondBox = displaySize(second, rotationNow);
-            rowPagesWidth += secondBox.width;
-            rowHeight = Math.max(rowHeight, secondBox.height);
-            rowGap = PAGE_ROW_GAP;
-          }
-        }
-        if (rowPagesWidth <= 0 || rowHeight <= 0) continue;
-        // Page widths scale with zoom; rowGap is a fixed CSS length.
-        widthZoom = Math.min(
-          widthZoom,
-          ((availableWidth - rowGap) / rowPagesWidth) * 100,
-        );
-        heightZoom = Math.min(heightZoom, (availableHeight / rowHeight) * 100);
-      }
-      if (!Number.isFinite(widthZoom) || !Number.isFinite(heightZoom)) return null;
-
-      const raw = mode === "width" ? widthZoom : Math.min(widthZoom, heightZoom);
-      return clamp(raw, MIN_ZOOM, MAX_ZOOM);
-    },
-    [doc],
-  );
-
-  const handleFit = useCallback(
-    (mode: Exclude<FitMode, null>) => {
-      const pageIndex = Math.max(0, computeCurrentPage() - 1);
-      const nextZoom = fitZoomFor(mode, pageIndex);
-      if (nextZoom === null) return;
-      cancelPendingWheelZoom();
-      wheelAnchorRef.current = null;
-      wheelAnchorAtRef.current = 0;
-      const anchor =
-        mode === "page"
-          ? capturePageCenterAnchor(pageIndex)
-          : captureFitWidthAnchor(pageIndex);
-      changeZoom(nextZoom, { fit: mode, anchor });
-    },
-    [
-      changeZoom,
-      cancelPendingWheelZoom,
-      capturePageCenterAnchor,
-      captureFitWidthAnchor,
-      computeCurrentPage,
-      fitZoomFor,
-    ],
-  );
-
-  const stepZoomBy = useCallback(
-    (direction: 1 | -1) => {
-      const next = nextZoomStep(zoomRef.current, direction);
-      if (Math.abs(next - zoomRef.current) < 0.001) return;
-      cancelPendingWheelZoom();
-
-      // Rapid +/- clicks are one gesture, same as a Ctrl+wheel burst.
-      const now = performance.now();
-      if (
-        !wheelAnchorRef.current ||
-        now - wheelAnchorAtRef.current > ZOOM_RENDER_DEBOUNCE_MS + 250
-      ) {
-        wheelAnchorRef.current = captureViewportCenterAnchor();
-      }
-      wheelAnchorAtRef.current = now;
-      const anchor = wheelAnchorRef.current;
-      changeZoom(next, { fit: null, anchor });
-    },
-    [changeZoom, cancelPendingWheelZoom, captureViewportCenterAnchor],
-  );
-
-  // Rotate the whole document by 90 degrees (page view and ink rotate with it).
-  const rotateDocument = useCallback(() => {
-    const next = (rotationRef.current + 90) % 360;
-    rotationRef.current = next;
-    setRotation(next);
+    recentsRef.current = next;
+    setRecents(next);
+    writeRecents(next);
   }, []);
 
-  const togglePageView = useCallback(() => {
-    const next: PageViewMode = pageViewRef.current === "single" ? "two" : "single";
-    pageViewRef.current = next;
-    setPageView(next);
-  }, []);
-
-  const toggleToolbarPin = useCallback(() => {
-    const next = !toolbarPinnedRef.current;
-    toolbarPinnedRef.current = next;
-    setToolbarPinned(next);
-    if (next) setToolbarOpen(true);
-  }, []);
-
-  const handleToolbarPointerLeave = useCallback(() => {
-    if (toolbarPinnedRef.current) return;
-    // Keep the page box from sliding away while it is being typed into.
-    if (toolbarHasTextFocus()) return;
-    setToolbarOpen(false);
-  }, [toolbarHasTextFocus]);
-
-  // Page box: jump to a page number typed by the user.
-  const scrollToPage = useCallback(
-    (page: number) => {
-      const root = scrollRef.current;
-      const els = pageElsRef.current;
-      if (!root || els.length === 0) return;
-      const el = els[clamp(page, 1, els.length) - 1];
-      if (!el) return;
-      const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
-      root.scrollTop = clamp(topInStack(el) - PAGE_VIEW_TOP_MARGIN, 0, maxTop);
-      handleScroll();
-    },
-    [handleScroll, topInStack],
-  );
-
-  // Bring a search match into view. The page surface is rotated around its
-  // centre, so rotate the match's centre offset into frame space first.
-  const scrollToMatch = useCallback(
-    (match: FindMatch) => {
-      const root = scrollRef.current;
-      const el = pageElsRef.current[match.page];
-      if (!root || !el) return;
-      const surface = el.querySelector<HTMLElement>(".page-surface");
-      const rect = match.rects[0];
-      if (!surface || !rect) {
-        scrollToPage(match.page + 1);
+  /** Open a path in its own tab, or bring its existing tab to the front. */
+  const openPath = useCallback(
+    async (path: string) => {
+      const key = pathKey(path);
+      const existingId = openTabsByPathRef.current.get(key);
+      if (existingId !== undefined) {
+        setActiveTabId(existingId);
         return;
       }
+      if (openingPathsRef.current.has(key)) return;
 
-      const surfaceWidth = surface.clientWidth;
-      const surfaceHeight = surface.clientHeight;
-      if (surfaceWidth <= 0 || surfaceHeight <= 0) {
-        scrollToPage(match.page + 1);
-        return;
+      openingPathsRef.current.add(key);
+      setOpening(openingPathsRef.current.size);
+      setOpenError(null);
+      try {
+        const info = await invoke<OpenedPdf>("open_pdf", { path });
+        console.log(`open_pdf: ${info.page_count} pages (document ${info.doc_id})`);
+
+        const tabId = nextTabIdRef.current++;
+        openTabsByPathRef.current.set(key, tabId);
+        setTabs((prev) => [...prev, { tabId, path, docId: info.doc_id, info }]);
+        setActiveTabId(tabId);
+        addRecent(path);
+      } catch (err) {
+        setOpenError(`Could not open ${fileName(path)}: ${String(err)}`);
+      } finally {
+        openingPathsRef.current.delete(key);
+        setOpening(openingPathsRef.current.size);
       }
-      const centerX = rect[0] + rect[2] / 2;
-      const centerY = rect[1] + rect[3] / 2;
-      const dx = (centerX - 0.5) * surfaceWidth;
-      const dy = (centerY - 0.5) * surfaceHeight;
-      const radians = (rotationRef.current * Math.PI) / 180;
-      const rotatedX = dx * Math.cos(radians) - dy * Math.sin(radians);
-      const rotatedY = dx * Math.sin(radians) + dy * Math.cos(radians);
-
-      const rootRect = root.getBoundingClientRect();
-      const frameRect = el.getBoundingClientRect();
-      const pointClientX = frameRect.left + frameRect.width / 2 + rotatedX;
-      const pointClientY = frameRect.top + frameRect.height / 2 + rotatedY;
-
-      const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
-      const desiredY = rootRect.top + root.clientHeight * 0.38;
-      root.scrollTop = clamp(
-        root.scrollTop + (pointClientY - desiredY),
-        0,
-        maxTop,
-      );
-
-      const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
-      const desiredX = rootRect.left + root.clientWidth / 2;
-      root.scrollLeft = clamp(
-        root.scrollLeft + (pointClientX - desiredX),
-        0,
-        maxLeft,
-      );
-      handleScroll();
     },
-    [handleScroll, scrollToPage],
+    [addRecent],
   );
 
-  const commitPageInput = useCallback(() => {
-    const parsed = Number.parseInt(pageInput, 10);
-    const page = clamp(
-      Number.isFinite(parsed) ? parsed : currentPageRef.current,
-      1,
-      Math.max(1, pageCount),
-    );
-    setPageInput(String(page));
-    scrollToPage(page);
-  }, [pageCount, pageInput, scrollToPage]);
+  const closeTab = useCallback((tabId: number) => {
+    const list = tabsRef.current;
+    const index = list.findIndex((tab) => tab.tabId === tabId);
+    if (index < 0) return;
+    const closed = list[index];
 
-  // Keep the page box in step with the page at the middle of the viewport,
-  // unless the user is typing in it.
-  useEffect(() => {
-    if (!pageInputFocusedRef.current) setPageInput(String(currentPage));
-  }, [currentPage]);
+    openTabsByPathRef.current.delete(pathKey(closed.path));
+    const next = list.filter((tab) => tab.tabId !== tabId);
+    tabsRef.current = next;
+    setTabs(next);
+    // Prefer the tab that moved into this slot, otherwise the one before it.
+    setActiveTabId(next.length === 0 ? null : next[Math.min(index, next.length - 1)].tabId);
 
-  const closeFind = useCallback(() => {
-    searchGenRef.current += 1;
-    findMatchesRef.current = [];
-    findCurrentRef.current = -1;
-    setFindOpen(false);
-    setFindQuery("");
-    setFindMatches([]);
-    setFindCurrent(-1);
-    setFindPhase("idle");
-    setFindNoText(false);
-  }, []);
-
-  const handleOpenFind = useCallback(() => {
-    setToolbarOpen(true);
-    setFindOpen(true);
-    window.requestAnimationFrame(() => {
-      const input = findInputRef.current;
-      if (input) {
-        input.focus();
-        input.select();
-      }
+    // Free the document in the backend; a failure here only means the tab is
+    // gone and its memory is released when the app exits.
+    invoke<boolean>("close_pdf", { docId: closed.docId }).catch((err) => {
+      console.error(`close_pdf(${closed.docId}) failed:`, err);
     });
   }, []);
 
-  const stepMatch = useCallback(
-    (delta: 1 | -1) => {
-      const matches = findMatchesRef.current;
-      if (matches.length === 0) return;
-      const current = findCurrentRef.current;
-      const next =
-        current < 0
-          ? delta > 0
-            ? 0
-            : matches.length - 1
-          : (current + delta + matches.length) % matches.length;
-      findCurrentRef.current = next;
-      setFindCurrent(next);
-      scrollToMatch(matches[next]);
-    },
-    [scrollToMatch],
-  );
-
-  // Search runs page by page in the background, yielding between pages so
-  // rendering and UI input stay responsive on large documents. Results from
-  // an older query (or an older document) are discarded.
-  useEffect(() => {
-    const generation = ++searchGenRef.current;
-    const query = findQuery.trim();
-    const pageCountNow = doc?.info.page_count ?? 0;
-
-    if (!doc || !findOpen || query.length === 0 || pageCountNow === 0) {
-      findMatchesRef.current = [];
-      findCurrentRef.current = -1;
-      setFindMatches((prev) => (prev.length === 0 ? prev : []));
-      setFindCurrent(-1);
-      setFindPhase("idle");
-      setFindNoText(false);
-      return;
-    }
-
-    const docGeneration = doc.key;
-    const pageText = pageHasTextRef.current;
-    let allKnownTextless = pageText.size >= pageCountNow;
-    if (allKnownTextless) {
-      for (let index = 0; index < pageCountNow; index++) {
-        if (pageText.get(index) !== false) {
-          allKnownTextless = false;
-          break;
-        }
-      }
-    }
-    if (allKnownTextless) {
-      findMatchesRef.current = [];
-      findCurrentRef.current = -1;
-      setFindMatches([]);
-      setFindCurrent(-1);
-      setFindNoText(true);
-      setFindPhase("done");
-      return;
-    }
-
-    findMatchesRef.current = [];
-    findCurrentRef.current = -1;
-    setFindMatches([]);
-    setFindCurrent(-1);
-    setFindNoText(false);
-    setFindPhase("searching");
-
-    const collected: FindMatch[] = [];
-    let cancelled = false;
-    let firstFound = false;
-    let lastFlush = 0;
-
-    const flush = () => {
-      if (cancelled || searchGenRef.current !== generation) return;
-      const snapshot = collected.slice();
-      findMatchesRef.current = snapshot;
-      setFindMatches(snapshot);
-    };
-
-    // Start at the page the reader is looking at, then continue forward and
-    // wrap around; the first match appears quickly even in the middle of a
-    // large document. All pages are still searched for the total count.
-    const startIndex = clamp(currentPageRef.current - 1, 0, pageCountNow - 1);
-
-    void (async () => {
-      for (let step = 0; step < pageCountNow; step++) {
-        const index = (startIndex + step) % pageCountNow;
-        if (cancelled || searchGenRef.current !== generation) return;
-        if (pageText.get(index) === false) continue;
-
-        let result: PageSearchResult;
-        try {
-          result = await invoke<PageSearchResult>("search_page", { index, query });
-        } catch (err) {
-          if (cancelled || searchGenRef.current !== generation) return;
-          console.error(`search_page[${index}] failed:`, err);
-          continue;
-        }
-        if (
-          cancelled ||
-          searchGenRef.current !== generation ||
-          docIdRef.current !== docGeneration
-        ) {
-          return;
-        }
-
-        pageText.set(index, result.has_text);
-        if (result.matches.length === 0) continue;
-
-        for (const match of result.matches) {
-          collected.push({ page: index, rects: match.rects });
-        }
-        const now = performance.now();
-        if (!firstFound) {
-          firstFound = true;
-          lastFlush = now;
-          findCurrentRef.current = 0;
-          setFindCurrent(0);
-          flush();
-          scrollToMatch(collected[0]);
-        } else if (now - lastFlush >= 100) {
-          lastFlush = now;
-          flush();
-        }
-      }
-      if (
-        cancelled ||
-        searchGenRef.current !== generation ||
-        docIdRef.current !== docGeneration
-      ) {
-        return;
-      }
-
-      if (findMatchesRef.current.length !== collected.length) flush();
-      let hasAnyText = false;
-      for (let index = 0; index < pageCountNow; index++) {
-        if (pageText.get(index) !== false) {
-          hasAnyText = true;
-          break;
-        }
-      }
-      setFindNoText(!hasAnyText);
-      setFindPhase("done");
-      if (collected.length > 0 && findCurrentRef.current < 0) {
-        findCurrentRef.current = 0;
-        setFindCurrent(0);
-        scrollToMatch(collected[0]);
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [doc, findOpen, findQuery, scrollToMatch]);
-
-  const handleOutlineSelect = useCallback(
-    (page: number) => {
-      scrollToPage(page + 1);
-    },
-    [scrollToPage],
-  );
-
-  const toggleContents = useCallback(() => {
-    setContentsOpen((open) => !open);
+  /** Ctrl+Tab: next tab, wrapping around at the end. */
+  const cycleTab = useCallback(() => {
+    const list = tabsRef.current;
+    if (list.length < 2) return;
+    const index = list.findIndex((tab) => tab.tabId === activeTabIdRef.current);
+    const next = list[(index + 1) % list.length];
+    setActiveTabId(next.tabId);
   }, []);
 
-  const handleThumbSelect = useCallback(
-    (pageIndex: number) => {
-      scrollToPage(pageIndex + 1);
-    },
-    [scrollToPage],
-  );
-
-  // Drag the pane's right edge. The pane is an overlay, so this never reflows
-  // the pages; contentsWidth lives in App state, so close/reopen remembers it.
-  const handlePaneResizeStart = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      e.preventDefault();
-      e.stopPropagation();
-      paneResizeRef.current = { startX: e.clientX, startWidth: contentsWidth };
-      e.currentTarget.setPointerCapture(e.pointerId);
-    },
-    [contentsWidth],
-  );
-
-  const handlePaneResizeMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    const drag = paneResizeRef.current;
-    if (!drag) return;
-    const maxWidth = Math.min(
-      CONTENTS_MAX_WIDTH,
-      Math.max(CONTENTS_MIN_WIDTH, window.innerWidth * 0.78),
-    );
-    setContentsWidth(
-      clamp(drag.startWidth + e.clientX - drag.startX, CONTENTS_MIN_WIDTH, maxWidth),
-    );
-  }, []);
-
-  const handlePaneResizeEnd = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
-    paneResizeRef.current = null;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-  }, []);
-
-  // Recalculate Fit page/Fit width whenever the viewer or the page layout
-  // changes (window resize, rotation, page view).
-  useEffect(() => {
-    if (!doc || !fitMode) return;
-    const root = scrollRef.current;
-    if (!root) return;
-
-    let raf = 0;
-    const refit = () => {
-      const mode = fitModeRef.current;
-      if (!mode) return;
-      const pageIndex = Math.max(0, computeCurrentPage() - 1);
-      const nextZoom = fitZoomFor(mode, pageIndex);
-      if (nextZoom === null || Math.abs(nextZoom - zoomRef.current) < 0.01) {
-        return;
-      }
-      const anchor =
-        mode === "page"
-          ? capturePageCenterAnchor(pageIndex)
-          : captureFitWidthAnchor(pageIndex);
-      changeZoom(nextZoom, { fit: mode, anchor });
-    };
-    const observer = new ResizeObserver(() => {
-      if (raf !== 0) cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(() => {
-        raf = 0;
-        refit();
-      });
-    });
-    observer.observe(root);
-
-    if (raf !== 0) cancelAnimationFrame(raf);
-    raf = requestAnimationFrame(() => {
-      raf = 0;
-      refit();
-    });
-
-    return () => {
-      if (raf !== 0) cancelAnimationFrame(raf);
-      observer.disconnect();
-    };
-  }, [
-    doc,
-    fitMode,
-    rotation,
-    pageView,
-    changeZoom,
-    capturePageCenterAnchor,
-    captureFitWidthAnchor,
-    computeCurrentPage,
-    fitZoomFor,
-  ]);
-
-  // Ctrl + wheel zooms smoothly around the cursor. A touchpad pinch arrives on
-  // the same path: Chromium turns it into a stream of small Ctrl+wheel deltas
-  // (and a preventDefault here also stops the browser's own page-scale zoom).
-  // rAF coalescing keeps that stream cheap. Plain wheel keeps native scrolling.
-  useEffect(() => {
-    if (!doc) return;
-    const root = scrollRef.current;
-    if (!root) return;
-
-    const onWheel = (e: WheelEvent) => {
-      if (!e.ctrlKey || e.deltaY === 0) return;
-      e.preventDefault();
-
-      const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1;
-      const isPinch =
-        e.deltaMode === 0 &&
-        (!Number.isInteger(e.deltaY) || Math.abs(e.deltaY) < PINCH_MAX_DELTA_PX);
-      const rate = isPinch ? PINCH_ZOOM_RATE : WHEEL_ZOOM_RATE;
-      // Accumulate how much the zoom should change (in log units), because one
-      // gesture can mix pinch-sized and wheel-sized deltas.
-      wheelZoomRef.current -= e.deltaY * unit * rate;
-
-      // One gesture keeps the page point that was under the cursor when the
-      // first delta arrived.
-      const now = performance.now();
-      if (
-        !wheelAnchorRef.current ||
-        now - wheelAnchorAtRef.current > ZOOM_RENDER_DEBOUNCE_MS + 250
-      ) {
-        wheelAnchorRef.current = captureAnchorAt(e.clientX, e.clientY);
-      }
-      wheelAnchorAtRef.current = now;
-
-      if (wheelRafRef.current !== null) return;
-      wheelRafRef.current = window.requestAnimationFrame(() => {
-        wheelRafRef.current = null;
-        const zoomLog = wheelZoomRef.current;
-        wheelZoomRef.current = 0;
-        if (zoomLog === 0) return;
-
-        const current = zoomRef.current;
-        const factor = Math.exp(zoomLog);
-        const next = clamp(current * factor, MIN_ZOOM, MAX_ZOOM);
-        if (Math.abs(next - current) < 0.001) {
-          wheelAnchorRef.current = null;
-          return;
-        }
-        const anchor = wheelAnchorRef.current;
-        if (!anchor) return;
-        changeZoom(next, { fit: null, anchor });
-      });
-    };
-
-    root.addEventListener("wheel", onWheel, { passive: false });
-    return () => {
-      root.removeEventListener("wheel", onWheel);
-      cancelPendingWheelZoom();
-    };
-  }, [doc, captureAnchorAt, changeZoom, cancelPendingWheelZoom]);
-
-  // Esc closes Find first, otherwise toggles drawing on/off; Ctrl+F opens
-  // Find; Ctrl+0 resets zoom; PageUp/PageDown/arrows scroll the viewer.
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        !e.altKey &&
-        e.key.toLowerCase() === "f"
-      ) {
-        if (!doc) return;
-        e.preventDefault();
-        handleOpenFind();
-        return;
-      }
-
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        !e.altKey &&
-        (e.key === "0" || e.code === "Numpad0")
-      ) {
-        e.preventDefault();
-        cancelPendingWheelZoom();
-        wheelAnchorRef.current = null;
-        wheelAnchorAtRef.current = 0;
-        const anchor = captureViewportCenterAnchor();
-        changeZoom(100, { fit: null, anchor });
-        return;
-      }
-
-      if (e.key === "Escape") {
-        e.preventDefault();
-        if (findOpen) {
-          closeFind();
-          return;
-        }
-        const next = !inkEnabledRef.current;
-        inkEnabledRef.current = next;
-        setInkEnabled(next);
-        return;
-      }
-
-      if (e.altKey || e.ctrlKey || e.metaKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
-      ) {
-        return;
-      }
-
-      const root = scrollRef.current;
-      if (!root) return;
-
-      let delta = 0;
-      switch (e.key) {
-        case "PageDown":
-          delta = root.clientHeight * 0.9;
-          break;
-        case "PageUp":
-          delta = -root.clientHeight * 0.9;
-          break;
-        case "ArrowDown":
-          delta = 72;
-          break;
-        case "ArrowUp":
-          delta = -72;
-          break;
-        default:
-          return;
-      }
-      e.preventDefault();
-      root.scrollBy({ top: delta, behavior: "auto" });
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    cancelPendingWheelZoom,
-    captureViewportCenterAnchor,
-    changeZoom,
-    closeFind,
-    doc,
-    findOpen,
-    handleOpenFind,
-  ]);
-
-  const handleStrokeCommitted = useCallback((pageIndex: number, stroke: Stroke) => {
-    const list = strokesByPageRef.current.get(pageIndex);
-    if (list) list.push(stroke);
-    else strokesByPageRef.current.set(pageIndex, [stroke]);
-    historyRef.current.push({ pageIndex, stroke });
-  }, []);
-
-  function selectTool(next: Tool) {
-    if (drawingRef.current) return;
-    setTool(next);
-  }
-
-  function handleClear() {
-    if (drawingRef.current) return;
-    strokesByPageRef.current.clear();
-    historyRef.current = [];
-    setInkVersion((v) => v + 1);
-  }
-
-  function handleUndo() {
-    if (drawingRef.current) return;
-    const last = historyRef.current.pop();
-    if (!last) return;
-    const list = strokesByPageRef.current.get(last.pageIndex);
-    if (list) {
-      const at = list.lastIndexOf(last.stroke);
-      if (at >= 0) list.splice(at, 1);
-      if (list.length === 0) strokesByPageRef.current.delete(last.pageIndex);
-    }
-    setInkVersion((v) => v + 1);
-  }
-
-  async function handleOpenPdf() {
+  /** File dialog for a new tab (toolbar button and Ctrl+T). */
+  const openPdfDialog = useCallback(async () => {
+    if (dialogOpenRef.current) return;
+    dialogOpenRef.current = true;
+    setDialogOpen(true);
     try {
-      setError(null);
       const selected = await open({
         multiple: false,
         directory: false,
         filters: [{ name: "PDF", extensions: ["pdf"] }],
       });
-
-      if (!selected || Array.isArray(selected)) {
-        return;
-      }
-
-      setBusy(true);
-      openingRef.current = true;
-      try {
-        const info = await invoke<PdfInfo>("open_pdf", { path: selected });
-        console.log(`open_pdf: ${info.page_count} pages`);
-
-        let nextOutline: OutlineItem[] = [];
-        try {
-          nextOutline = await invoke<OutlineItem[]>("get_outline");
-        } catch (outlineErr) {
-          console.error("get_outline failed:", outlineErr);
-        }
-
-        closeFind();
-        setOutline(nextOutline);
-        pageHasTextRef.current = new Map();
-
-        const nextId = docIdRef.current + 1;
-        docIdRef.current = nextId;
-        wantedRef.current = [];
-        failedRef.current.clear();
-        for (const entry of cacheRef.current.values()) {
-          URL.revokeObjectURL(entry.data.url);
-        }
-        cacheRef.current.clear();
-        thumbQueueRef.current = [];
-        thumbVisibleRef.current = new Set();
-        thumbFailedRef.current.clear();
-        for (const entry of thumbCacheRef.current.values()) {
-          URL.revokeObjectURL(entry.url);
-        }
-        thumbCacheRef.current.clear();
-        setThumbVersion((version) => version + 1);
-        strokesByPageRef.current.clear();
-        historyRef.current = [];
-        drawingRef.current = false;
-        pendingAnchorRef.current = null;
-
-        if (zoomTimerRef.current !== null) {
-          window.clearTimeout(zoomTimerRef.current);
-          zoomTimerRef.current = null;
-        }
-        cancelPendingWheelZoom();
-        zoomSettlingRef.current = false;
-        wheelAnchorRef.current = null;
-        wheelAnchorAtRef.current = 0;
-
-        const activeFit = fitModeRef.current;
-        const fitted = activeFit ? fitZoomFor(activeFit, 0, info) : null;
-        const nextZoom = fitted ?? zoomRef.current;
-        zoomRef.current = nextZoom;
-        setZoom(nextZoom);
-        const nextScale = deviceScaleForZoom(nextZoom);
-        renderScaleRef.current = nextScale;
-        setRenderScale(nextScale);
-
-        setVisiblePages([]);
-        currentPageRef.current = 1;
-        setCurrentPage(1);
-        setPageInput("1");
-        setCacheVersion((v) => v + 1);
-        setInkVersion((v) => v + 1);
-        setDoc({ key: nextId, info });
-      } finally {
-        openingRef.current = false;
-        setBusy(false);
-        pumpRef.current();
+      if (typeof selected === "string" && selected.length > 0) {
+        await openPath(selected);
       }
     } catch (err) {
-      setError(String(err));
+      setOpenError(`Could not open the file dialog: ${String(err)}`);
+    } finally {
+      dialogOpenRef.current = false;
+      setDialogOpen(false);
     }
-  }
+  }, [openPath]);
 
-  const visibleSet = new Set(visiblePages);
-  const toolbarVisible = toolbarPinned || toolbarOpen;
+  const handleOpenNew = useCallback(() => {
+    void openPdfDialog();
+  }, [openPdfDialog]);
 
-  // Rows of the scroll stack: one page each, or two pages side by side.
-  const rows = useMemo(() => {
-    const pages = doc?.info.pages ?? [];
-    const result: number[][] = [];
-    if (pageView === "single") {
-      for (let index = 0; index < pages.length; index++) result.push([index]);
-    } else {
-      for (let index = 0; index < pages.length; index += 2) {
-        result.push(index + 1 < pages.length ? [index, index + 1] : [index]);
+  // Ctrl+T opens the file dialog, Ctrl+W closes the current tab, Ctrl+Tab
+  // switches to the next tab.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      if (key === "t") {
+        e.preventDefault();
+        void openPdfDialog();
+        return;
       }
-    }
-    return result;
-  }, [doc, pageView]);
+      if (key === "w") {
+        const active = activeTabIdRef.current;
+        if (active === null) return;
+        e.preventDefault();
+        closeTab(active);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        cycleTab();
+      }
+    };
 
-  const findHighlightsByPage = useMemo(() => {
-    const map = new Map<number, FindHighlight[]>();
-    if (!findOpen) return map;
-    findMatches.forEach((match, index) => {
-      const highlight: FindHighlight = {
-        rects: match.rects,
-        current: index === findCurrent,
-      };
-      const list = map.get(match.page);
-      if (list) list.push(highlight);
-      else map.set(match.page, [highlight]);
-    });
-    return map;
-  }, [findOpen, findMatches, findCurrent]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeTab, cycleTab, openPdfDialog]);
 
-  let findStatusText = "";
-  if (findQuery.trim().length > 0) {
-    if (findNoText) {
-      findStatusText = "no text found";
-    } else if (findPhase === "searching") {
-      findStatusText =
-        findMatches.length > 0
-          ? `${findCurrent + 1} / ${findMatches.length}…`
-          : "Searching…";
-    } else if (findPhase === "done") {
-      findStatusText =
-        findMatches.length > 0
-          ? `${findCurrent + 1} / ${findMatches.length}`
-          : "No matches";
-    }
-  }
+  // Drop PDFs from Explorer onto the window: one tab per file.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
 
-  // Fall back to the newest cached image of the same page while the sharp
-  // image for the new zoom is being rendered. Old images stretch temporarily.
-  const displayScaleKey = formatScale(deviceScaleForZoom(zoom));
-  const latestByPage = new Map<number, CachedEntry>();
-  for (const entry of cacheRef.current.values()) {
-    const previous = latestByPage.get(entry.pageIndex);
-    if (!previous || entry.lastUsed > previous.lastUsed) {
-      latestByPage.set(entry.pageIndex, entry);
-    }
-  }
-  const renderedForPage = (index: number): RenderedPage | null => {
-    const exact = cacheRef.current.get(pageCacheKey(displayScaleKey, index));
-    if (exact) return exact.data;
-    return latestByPage.get(index)?.data ?? null;
-  };
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDropActive(true);
+          return;
+        }
+        if (payload.type === "leave") {
+          setDropActive(false);
+          return;
+        }
+        if (payload.type !== "drop") return;
+
+        setDropActive(false);
+        const pdfs = payload.paths.filter((path) => /\.pdf$/i.test(path));
+        if (pdfs.length === 0) {
+          if (payload.paths.length > 0) {
+            setOpenError("Only PDF files can be opened");
+          }
+          return;
+        }
+        if (pdfs.length < payload.paths.length) {
+          setOpenError("Some dropped files were not PDFs and were skipped");
+        }
+        for (const path of pdfs) void openPath(path);
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch((err) => {
+        console.error("drag-drop listener failed:", err);
+      });
+
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [openPath]);
 
   return (
     <main className="app">
-      {!doc ? (
-        <div className="empty-state">
-          <button className="open-button" onClick={() => handleOpenPdf()} disabled={busy}>
-            {busy ? "Opening…" : "Open PDF"}
-          </button>
-          {error && <p className="error">{error}</p>}
-        </div>
-      ) : (
-        <>
-          {/* Overlay toolbar: it never takes layout space, so showing or hiding
-              it cannot move the pages. */}
-          <div
-            ref={toolbarZoneRef}
-            className={`toolbar-zone${toolbarVisible ? " toolbar-zone--open" : ""}`}
-            onPointerEnter={() => setToolbarOpen(true)}
-            onPointerMove={() => {
-              // Coming back to the top edge after a scroll re-opens it even if
-              // the pointer never left the thin strip.
-              if (!toolbarOpen && !toolbarPinnedRef.current) setToolbarOpen(true);
-            }}
-            onPointerLeave={handleToolbarPointerLeave}
-          >
-            <div
-              className="toolbar"
-              role="toolbar"
-              aria-label="Document toolbar"
-              aria-hidden={!toolbarVisible}
-            >
-              <div className="toolbar-group toolbar-group--left">
-                <button
-                  className="toolbar-button toolbar-button--strong"
-                  onClick={() => handleOpenPdf()}
-                  disabled={busy}
-                  title="Open a PDF"
-                >
-                  {busy ? "Opening…" : "Open PDF"}
-                </button>
-                <button
-                  className="toolbar-button"
-                  aria-pressed={contentsOpen}
-                  onClick={toggleContents}
-                  title="Show document contents"
-                >
-                  Contents
-                </button>
-                <button
-                  className="toolbar-button"
-                  aria-pressed={findOpen}
-                  onClick={handleOpenFind}
-                  title="Find in PDF (Ctrl+F)"
-                >
-                  Find
-                </button>
-              </div>
-
-              <div className="toolbar-group toolbar-group--center">
-                <form
-                  className="page-box"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    commitPageInput();
-                  }}
-                >
-                  <input
-                    className="page-box-input"
-                    value={pageInput}
-                    inputMode="numeric"
-                    aria-label="Current page"
-                    title="Type a page number and press Enter"
-                    onChange={(e) => setPageInput(e.target.value.replace(/[^0-9]/g, ""))}
-                    onFocus={() => {
-                      pageInputFocusedRef.current = true;
-                    }}
-                    onBlur={() => {
-                      pageInputFocusedRef.current = false;
-                      setPageInput(String(currentPageRef.current));
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Escape") {
-                        setPageInput(String(currentPageRef.current));
-                        e.currentTarget.blur();
-                      }
-                    }}
-                  />
-                  <span className="page-box-total">/ {pageCount}</span>
-                </form>
-              </div>
-
-              <div className="toolbar-group toolbar-group--right">
-                <button
-                  className="toolbar-icon"
-                  onClick={() => stepZoomBy(-1)}
-                  disabled={zoom <= MIN_ZOOM}
-                  aria-label="Zoom out"
-                  title="Zoom out"
-                >
-                  −
-                </button>
-                <span className="zoom-value" aria-live="polite" title="Ctrl+0 = 100%">
-                  {Math.round(zoom)}%
-                </span>
-                <button
-                  className="toolbar-icon"
-                  onClick={() => stepZoomBy(1)}
-                  disabled={zoom >= MAX_ZOOM}
-                  aria-label="Zoom in"
-                  title="Zoom in"
-                >
-                  +
-                </button>
-                <button
-                  className="toolbar-button"
-                  aria-pressed={fitMode === "page"}
-                  onClick={() => handleFit("page")}
-                  title="Fit the current page in the window"
-                >
-                  Fit page
-                </button>
-                <button
-                  className="toolbar-button"
-                  aria-pressed={fitMode === "width"}
-                  onClick={() => handleFit("width")}
-                  title="Fit the page width in the window"
-                >
-                  Fit width
-                </button>
-                <span className="toolbar-separator" aria-hidden="true" />
-                <button
-                  className="toolbar-icon"
-                  onClick={rotateDocument}
-                  aria-label="Rotate document 90 degrees"
-                  title="Rotate 90°"
-                >
-                  ⟳
-                </button>
-                <button
-                  className="toolbar-button"
-                  aria-pressed={pageView === "two"}
-                  onClick={togglePageView}
-                  title={
-                    pageView === "two"
-                      ? "Show one page at a time"
-                      : "Show two pages side by side"
-                  }
-                >
-                  {pageView === "two" ? "2 pages" : "1 page"}
-                </button>
-                <button
-                  className="toolbar-button"
-                  aria-pressed={toolbarPinned}
-                  onClick={toggleToolbarPin}
-                  title={toolbarPinned ? "Unpin the toolbar" : "Keep the toolbar visible"}
-                >
-                  {toolbarPinned ? "Pinned" : "Pin"}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {doc && contentsOpen && (
-            <aside
-              className="contents-pane"
-              aria-label="Contents and pages"
-              style={{ width: `${contentsWidth}px` }}
-            >
-              <div className="contents-header">
-                <div className="contents-tabs" role="tablist" aria-label="Sidebar tabs">
-                  <button
-                    type="button"
-                    role="tab"
-                    id="contents-tab-list"
-                    aria-selected={contentsTab === "contents"}
-                    aria-controls="contents-panel"
-                    className={`contents-tab${contentsTab === "contents" ? " contents-tab--active" : ""}`}
-                    onClick={() => setContentsTab("contents")}
-                  >
-                    Contents
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    id="contents-tab-pages"
-                    aria-selected={contentsTab === "pages"}
-                    aria-controls="contents-panel"
-                    className={`contents-tab${contentsTab === "pages" ? " contents-tab--active" : ""}`}
-                    onClick={() => setContentsTab("pages")}
-                  >
-                    Pages
-                  </button>
-                </div>
+      {tabs.length > 0 && (
+        <nav className="tab-bar" role="tablist" aria-label="Open PDFs">
+          {tabs.map((tab) => {
+            const selected = tab.tabId === activeTabId;
+            const name = fileName(tab.path);
+            return (
+              <div key={tab.tabId} className={`tab${selected ? " tab--active" : ""}`}>
                 <button
                   type="button"
-                  className="contents-close"
-                  onClick={() => setContentsOpen(false)}
-                  aria-label="Close sidebar"
-                  title="Close sidebar"
+                  role="tab"
+                  aria-selected={selected}
+                  className="tab-label"
+                  title={tab.path}
+                  onClick={() => setActiveTabId(tab.tabId)}
+                >
+                  {name}
+                </button>
+                <button
+                  type="button"
+                  className="tab-close"
+                  aria-label={`Close ${name}`}
+                  title="Close tab (Ctrl+W)"
+                  onClick={() => closeTab(tab.tabId)}
                 >
                   ×
                 </button>
               </div>
-              <div
-                ref={pagesBodyRef}
-                className={`contents-body${contentsTab === "pages" ? " contents-body--pages" : ""}`}
-                role="tabpanel"
-                id="contents-panel"
-                aria-labelledby={
-                  contentsTab === "contents" ? "contents-tab-list" : "contents-tab-pages"
-                }
-              >
-                {contentsTab === "contents" ? (
-                  outline.length === 0 ? (
-                    <p className="contents-empty">This PDF has no contents</p>
-                  ) : (
-                    <OutlineList items={outline} depth={0} onSelect={handleOutlineSelect} />
-                  )
-                ) : (
-                  <>
-                    <div
-                      className="thumb-size-bar"
-                      role="group"
-                      aria-label="Thumbnail size"
+            );
+          })}
+        </nav>
+      )}
+
+      {tabs.length === 0 ? (
+        <div className="empty-state">
+          <button
+            className="open-button"
+            onClick={handleOpenNew}
+            disabled={opening > 0 || dialogOpen}
+          >
+            {opening > 0 ? "Opening…" : "Open PDF"}
+          </button>
+
+          {recents.length > 0 ? (
+            <section className="recent-list" aria-label="Recent files">
+              <h2 className="recent-title">Recent files</h2>
+              <ul className="recent-items">
+                {recents.map((path) => (
+                  <li key={path}>
+                    <button
+                      type="button"
+                      className="recent-item"
+                      title={path}
+                      onClick={() => void openPath(path)}
                     >
-                      <span className="thumb-size-label">Thumbnail</span>
-                      {(Object.keys(THUMB_SIZES) as ThumbSize[]).map((size) => (
-                        <button
-                          key={size}
-                          type="button"
-                          className={`contents-tab thumb-size-button${thumbSize === size ? " contents-tab--active" : ""}`}
-                          aria-pressed={thumbSize === size}
-                          title={THUMB_SIZE_TITLES[size]}
-                          onClick={() => setThumbSize(size)}
-                        >
-                          {THUMB_SIZE_LABELS[size]}
-                        </button>
-                      ))}
-                    </div>
-                    <div
-                      className="thumb-grid"
-                      style={
-                        {
-                          "--thumb-col-width": `${THUMB_SIZES[thumbSize]}px`,
-                        } as CSSProperties
-                      }
-                    >
-                      {doc.info.pages.map((info, index) => (
-                        <PageThumb
-                          key={index}
-                          pageIndex={index}
-                          info={info}
-                          rotation={rotation}
-                          url={thumbCacheRef.current.get(index)?.url ?? null}
-                          active={currentPage === index + 1}
-                          onSelect={handleThumbSelect}
-                        />
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-              <div
-                className="contents-resize-handle"
-                role="separator"
-                aria-orientation="vertical"
-                aria-label="Resize sidebar"
-                title="Drag to resize"
-                onPointerDown={handlePaneResizeStart}
-                onPointerMove={handlePaneResizeMove}
-                onPointerUp={handlePaneResizeEnd}
-                onPointerCancel={handlePaneResizeEnd}
-                onLostPointerCapture={handlePaneResizeEnd}
-              />
-            </aside>
+                      <span className="recent-name">{fileName(path)}</span>
+                      <span className="recent-dir">{folderName(path)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : (
+            <p className="recent-empty">No recent files yet</p>
           )}
 
-          {doc && findOpen && (
-            <div className="find-bar" role="search" aria-label="Find in PDF">
-              <input
-                ref={findInputRef}
-                className="find-input"
-                value={findQuery}
-                placeholder="Find in PDF"
-                aria-label="Find in PDF"
-                spellCheck={false}
-                onChange={(e) => setFindQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    stepMatch(e.shiftKey ? -1 : 1);
-                  }
-                }}
+          {openError && <p className="error">{openError}</p>}
+        </div>
+      ) : (
+        <>
+          {tabs.map((tab) => (
+            <div
+              key={tab.tabId}
+              className={`tab-panel${tab.tabId === activeTabId ? " tab-panel--active" : ""}`}
+              role="tabpanel"
+              aria-label={fileName(tab.path)}
+            >
+              <DocViewer
+                docId={tab.docId}
+                info={tab.info}
+                active={tab.tabId === activeTabId}
+                onOpenNew={handleOpenNew}
               />
-              <span className="find-status" aria-live="polite">
-                {findStatusText}
-              </span>
-              <button
-                type="button"
-                className="toolbar-icon find-nav"
-                onClick={() => stepMatch(-1)}
-                disabled={findMatches.length === 0}
-                aria-label="Previous match"
-                title="Previous match (Shift+Enter)"
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                className="toolbar-icon find-nav"
-                onClick={() => stepMatch(1)}
-                disabled={findMatches.length === 0}
-                aria-label="Next match"
-                title="Next match (Enter)"
-              >
-                ↓
-              </button>
-              <button
-                type="button"
-                className="toolbar-icon find-close"
-                onClick={closeFind}
-                aria-label="Close find"
-                title="Close (Esc)"
-              >
-                ×
-              </button>
             </div>
-          )}
-
-          {error && <p className="error error--floating">{error}</p>}
-
-          <div className="ink-actions">
-            <button
-              className="ink-button ink-tool"
-              aria-pressed={tool === "pen"}
-              onClick={() => selectTool("pen")}
-              title="Pen"
-            >
-              Pen
-            </button>
-            <button
-              className="ink-button ink-tool"
-              aria-pressed={tool === "highlighter"}
-              onClick={() => selectTool("highlighter")}
-              title="Highlighter"
-            >
-              Highlighter
-            </button>
-            <span className="ink-separator" aria-hidden="true" />
-            <button className="ink-button" onClick={handleClear} title="Clear all strokes">
-              Clear
-            </button>
-            <button className="ink-button" onClick={handleUndo} title="Undo last stroke">
-              Undo
-            </button>
-          </div>
-
-          <span className="ink-status">
-            {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}
-          </span>
-
-          <div className="viewer" ref={scrollRef} tabIndex={-1} onScroll={handleViewerScroll}>
-            <div className="pages-stack" ref={stackRef}>
-              {rows.map((row) => (
-                <div className="page-row" key={`row-${row[0]}`}>
-                  {row.map((index) => {
-                    const info = doc.info.pages[index];
-                    if (!info) return null;
-                    return (
-                      <PageView
-                        key={`${doc.key}-${index}`}
-                        pageIndex={index}
-                        info={info}
-                        widthCss={Math.max(1, (info.width * zoom) / 100)}
-                        rotation={rotation}
-                        rendered={renderedForPage(index)}
-                        mountCanvas={visibleSet.has(index)}
-                        highlights={
-                          visibleSet.has(index)
-                            ? findHighlightsByPage.get(index)
-                            : undefined
-                        }
-                        tool={tool}
-                        inkEnabled={inkEnabled}
-                        inkVersion={inkVersion}
-                        strokesByPageRef={strokesByPageRef}
-                        drawingRef={drawingRef}
-                        onStrokeCommitted={handleStrokeCommitted}
-                      />
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
-          </div>
+          ))}
+          {openError && <p className="error error--floating">{openError}</p>}
         </>
       )}
+
+      {dropActive && <div className="drop-overlay">Drop PDF files to open them</div>}
     </main>
   );
 }

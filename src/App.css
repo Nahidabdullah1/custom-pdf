@@ -1,6 +1,8 @@
 :root {
   color-scheme: dark;
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  /* Height of the browser-style tab strip above the viewer. */
+  --tab-bar-height: 38px;
 }
 
 html,
@@ -35,6 +37,202 @@ body {
   gap: 14px;
   width: 100%;
   height: 100%;
+}
+
+/* Browser-style tab strip: one tab per open PDF. */
+.tab-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 40;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: var(--tab-bar-height);
+  padding: 5px 6px 0;
+  box-sizing: border-box;
+  background-color: #1a1a1a;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.tab-bar::-webkit-scrollbar {
+  height: 0;
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 230px;
+  min-width: 0;
+  border-radius: 6px 6px 0 0;
+  background-color: rgba(255, 255, 255, 0.045);
+}
+
+.tab:hover {
+  background-color: rgba(255, 255, 255, 0.09);
+}
+
+.tab--active {
+  background-color: #2f2f2f;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.tab-label {
+  min-width: 0;
+  max-width: 196px;
+  padding: 0 2px 0 10px;
+  border: none;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.68);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.tab--active .tab-label {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.tab-close {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  margin-right: 3px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.6);
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tab-close:hover {
+  background-color: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.tab-label:focus-visible,
+.tab-close:focus-visible,
+.recent-item:focus-visible {
+  outline: 2px solid #6cb6ff;
+  outline-offset: -2px;
+}
+
+/* One panel per open tab; hidden tabs keep their whole viewer mounted. */
+.tab-panel {
+  display: none;
+  position: absolute;
+  top: var(--tab-bar-height);
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.tab-panel--active {
+  display: block;
+}
+
+/* Recent files on the start screen. */
+.recent-list {
+  display: flex;
+  flex-direction: column;
+  width: min(560px, 80vw);
+  margin-top: 10px;
+  min-height: 0;
+}
+
+.recent-title {
+  margin: 0 0 8px 2px;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.recent-items {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 46vh;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.recent-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 5px;
+  background-color: transparent;
+  color: #e6e6e6;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.recent-item:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.recent-name,
+.recent-dir {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.recent-name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.recent-dir {
+  color: rgba(255, 255, 255, 0.45);
+  font-size: 11.5px;
+}
+
+.recent-empty {
+  margin: 10px 0 0;
+  color: rgba(255, 255, 255, 0.42);
+  font-size: 12.5px;
+}
+
+/* Drop hint while files are dragged over the window. */
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 3px dashed rgba(255, 212, 59, 0.9);
+  background-color: rgba(12, 12, 12, 0.55);
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: 0.2px;
+  pointer-events: none;
 }
 
 .open-button {
@@ -74,7 +272,7 @@ body {
 /* Overlay toolbar: fixed, so hiding it never re-flows the pages. */
 .toolbar-zone {
   position: fixed;
-  top: 0;
+  top: var(--tab-bar-height);
   left: 0;
   right: 0;
   z-index: 30;
@@ -245,7 +443,7 @@ body {
   min-height: 100%;
   /* No horizontal padding: a row that fits the viewer must not create a
      horizontal scrollbar; Fit page/Fit width already leave PAGE_SIDE_PADDING. */
-  padding: 84px 0 108px;
+  padding: calc(84px + var(--tab-bar-height)) 0 108px;
   box-sizing: border-box;
 }
 
@@ -333,7 +531,7 @@ body {
 
 .ink-actions {
   position: fixed;
-  top: 60px;
+  top: calc(60px + var(--tab-bar-height));
   right: 20px;
   z-index: 20;
   display: flex;
@@ -424,7 +622,7 @@ body {
 
 .error--floating {
   position: fixed;
-  top: 60px;
+  top: calc(60px + var(--tab-bar-height));
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
@@ -437,7 +635,7 @@ body {
    the pages or changes the scroll position. */
 .contents-pane {
   position: fixed;
-  top: 44px;
+  top: calc(44px + var(--tab-bar-height));
   left: 0;
   bottom: 0;
   z-index: 26;
@@ -703,7 +901,7 @@ body {
 /* Small floating Find box below the toolbar. */
 .find-bar {
   position: fixed;
-  top: 52px;
+  top: calc(52px + var(--tab-bar-height));
   left: 50%;
   z-index: 29;
   display: flex;

@@ -1,5 +1,7 @@
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -22,6 +24,9 @@ struct PageInfo {
 
 #[derive(Serialize)]
 struct PdfInfo {
+    /// Backend handle for this document. Every open tab keeps its own document
+    /// open, so every render/search/outline call is addressed by this id.
+    doc_id: u64,
     page_count: usize,
     pages: Vec<PageInfo>,
 }
@@ -110,9 +115,59 @@ struct OpenPdf {
     page_count: usize,
 }
 
+// Every open tab owns one document, addressed by a numeric handle. Documents
+// stay loaded until their tab is closed, so switching tabs never reopens a
+// file and page renders keep working for every tab.
 #[derive(Default)]
 struct PdfState {
-    open: Mutex<Option<OpenPdf>>,
+    docs: Mutex<HashMap<u64, OpenPdf>>,
+    next_id: AtomicU64,
+}
+
+impl PdfState {
+    /// Open a document and register it. Opening happens under the same lock as
+    /// rendering, because PDFium is not safe to call from two threads at once:
+    /// dropping several files at a time therefore opens them one by one.
+    fn open_and_insert(
+        &self,
+        dll_path: &Path,
+        pdf_path: &Path,
+    ) -> Result<(u64, PdfInfo), String> {
+        let mut docs = self
+            .docs
+            .lock()
+            .map_err(|_| "PDF state lock poisoned".to_string())?;
+        let (open, mut info) = open_pdf_document(dll_path, pdf_path)?;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        info.doc_id = id;
+        docs.insert(id, open);
+        Ok((id, info))
+    }
+
+    fn close_doc(&self, doc_id: u64) -> Result<bool, String> {
+        let mut docs = self
+            .docs
+            .lock()
+            .map_err(|_| "PDF state lock poisoned".to_string())?;
+        Ok(docs.remove(&doc_id).is_some())
+    }
+
+    /// Run `read` against one open document while no other command touches the
+    /// PDFium documents (PDFium calls are serialized by this lock).
+    fn with_doc<T>(
+        &self,
+        doc_id: u64,
+        read: impl FnOnce(&OpenPdf) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let docs = self
+            .docs
+            .lock()
+            .map_err(|_| "PDF state lock poisoned".to_string())?;
+        let open = docs
+            .get(&doc_id)
+            .ok_or_else(|| format!("Document {doc_id} is not open"))?;
+        read(open)
+    }
 }
 
 fn open_pdf_document(
@@ -157,7 +212,11 @@ fn open_pdf_document(
             document,
             page_count,
         },
-        PdfInfo { page_count, pages },
+        PdfInfo {
+            doc_id: 0,
+            page_count,
+            pages,
+        },
     ))
 }
 
@@ -416,66 +475,50 @@ fn open_pdf(
     path: String,
 ) -> Result<PdfInfo, String> {
     let dll_path = resolve_pdfium_path(&app)?;
-    let (open, info) = open_pdf_document(&dll_path, Path::new(&path))?;
-
-    let mut guard = state
-        .open
-        .lock()
-        .map_err(|_| "PDF state lock poisoned".to_string())?;
-    *guard = Some(open);
-
+    let (_, info) = state.open_and_insert(&dll_path, Path::new(&path))?;
     Ok(info)
 }
 
 #[tauri::command(async)]
-fn get_outline(state: State<'_, PdfState>) -> Result<Vec<OutlineItem>, String> {
-    let guard = state
-        .open
-        .lock()
-        .map_err(|_| "PDF state lock poisoned".to_string())?;
-    let open = guard
-        .as_ref()
-        .ok_or_else(|| "No PDF is open".to_string())?;
-    Ok(read_outline(open))
+fn close_pdf(state: State<'_, PdfState>, doc_id: u64) -> Result<bool, String> {
+    let closed = state.close_doc(doc_id)?;
+    println!("close_pdf: doc={doc_id}, closed={closed}");
+    Ok(closed)
+}
+
+#[tauri::command(async)]
+fn get_outline(state: State<'_, PdfState>, doc_id: u64) -> Result<Vec<OutlineItem>, String> {
+    state.with_doc(doc_id, |open| Ok(read_outline(open)))
 }
 
 #[tauri::command(async)]
 fn search_page(
     state: State<'_, PdfState>,
+    doc_id: u64,
     index: usize,
     query: String,
 ) -> Result<PageSearchResult, String> {
-    let guard = state
-        .open
-        .lock()
-        .map_err(|_| "PDF state lock poisoned".to_string())?;
-    let open = guard
-        .as_ref()
-        .ok_or_else(|| "No PDF is open".to_string())?;
-    search_open_page(open, index, &query)
+    state.with_doc(doc_id, |open| search_open_page(open, index, &query))
 }
 
 #[tauri::command(async)]
 fn render_page(
     state: State<'_, PdfState>,
+    doc_id: u64,
     index: usize,
     scale: f64,
     format: Option<String>,
 ) -> Result<tauri::ipc::Response, String> {
     let format = RenderFormat::from_name(format.as_deref().unwrap_or("webp"))?;
-    let guard = state
-        .open
-        .lock()
-        .map_err(|_| "PDF state lock poisoned".to_string())?;
-    let open = guard
-        .as_ref()
-        .ok_or_else(|| "No PDF is open".to_string())?;
 
-    let rendered = render_open_page(open, index, scale, format)?;
+    let rendered = state.with_doc(doc_id, |open| {
+        render_open_page(open, index, scale, format)
+    })?;
 
     println!(
-        "render_page[{}]: format={}, scale={:.3}, render={:.1} ms, encode={:.1} ms, total={:.1} ms, {}x{}, bytes={}",
+        "render_page[{}]: doc={}, format={}, scale={:.3}, render={:.1} ms, encode={:.1} ms, total={:.1} ms, {}x{}, bytes={}",
         index,
+        doc_id,
         format.name(),
         scale,
         rendered.render_ms,
@@ -535,6 +578,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             open_pdf,
+            close_pdf,
             render_page,
             get_outline,
             search_page
@@ -774,6 +818,79 @@ mod tests {
 
         drop(open);
         let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn keeps_multiple_documents_open_by_id() {
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+        let pdf_a = std::env::temp_dir().join("custom-pdf-step10-a.pdf");
+        let pdf_b = std::env::temp_dir().join("custom-pdf-step10-b.pdf");
+        fs::write(&pdf_a, build_test_pdf(3)).expect("write test pdf a");
+        fs::write(&pdf_b, build_test_pdf_with_outline(3)).expect("write test pdf b");
+
+        let state = PdfState::default();
+
+        let (id_a, _) = state
+            .open_and_insert(&dll_path, &pdf_a)
+            .expect("open a");
+        let (id_b, _) = state
+            .open_and_insert(&dll_path, &pdf_b)
+            .expect("open b");
+        assert_ne!(id_a, id_b);
+        println!("TEST multi-doc: id_a={id_a}, id_b={id_b}");
+
+        // Both documents stay open and render independently by id.
+        let page_a = state
+            .with_doc(id_a, |open| render_open_page(open, 2, 2.0, RenderFormat::Png))
+            .expect("render a page 3");
+        assert_eq!(&page_a.bytes[..4], b"\x89PNG");
+        let page_b = state
+            .with_doc(id_b, |open| {
+                render_open_page(open, 0, 1.0, RenderFormat::WebP)
+            })
+            .expect("render b page 1");
+        assert_eq!(&page_b.bytes[..4], b"RIFF");
+        assert_eq!((page_b.width, page_b.height), (595, 842));
+
+        // Outline and search are addressed by document id too.
+        let outline_b = state
+            .with_doc(id_b, |open| Ok(read_outline(open)))
+            .expect("outline b");
+        assert_eq!(outline_b.len(), 2);
+        let found = state
+            .with_doc(id_b, |open| search_open_page(open, 0, "custom"))
+            .expect("search b");
+        assert_eq!(found.matches.len(), 1);
+        assert!(state
+            .with_doc(id_a, |open| search_open_page(open, 3, "custom"))
+            .is_err());
+
+        // Closing one tab's document must not disturb the other one.
+        assert!(state.close_doc(id_a).expect("close a"));
+        assert!(state
+            .with_doc(id_a, |open| render_open_page(open, 0, 1.0, RenderFormat::Png))
+            .is_err());
+        assert!(!state.close_doc(id_a).expect("close a again"));
+        let again = state
+            .with_doc(id_b, |open| render_open_page(open, 1, 1.5, RenderFormat::WebP))
+            .expect("render b after closing a");
+        assert_eq!(&again.bytes[..4], b"RIFF");
+
+        // A reopened document gets a fresh id instead of reusing a stale one.
+        let (id_c, _) = state
+            .open_and_insert(&dll_path, &pdf_a)
+            .expect("reopen a");
+        assert_ne!(id_c, id_a);
+        assert!(state
+            .with_doc(id_c, |open| render_open_page(open, 0, 1.0, RenderFormat::Png))
+            .is_ok());
+
+        assert!(state.close_doc(id_b).expect("close b"));
+        assert!(state.close_doc(id_c).expect("close c"));
+        let _ = fs::remove_file(&pdf_a);
+        let _ = fs::remove_file(&pdf_b);
     }
 
     #[test]
