@@ -370,9 +370,25 @@ function App() {
 
     const requestKey = pageCacheKey(scaleKey, index);
     inFlightRef.current = true;
-    invoke<RenderedPage>("render_page", { index, scale })
-      .then((rendered) => {
+    const ipcStart = performance.now();
+    invoke<ArrayBuffer>("render_page", { index, scale, format: "webp" })
+      .then((buffer) => {
         if (docIdRef.current !== generation) return;
+
+        // Binary response: byte 0 is the format code, the rest is the image.
+        const bytes = new Uint8Array(buffer);
+        const formatCode = bytes[0] ?? 2;
+        const mime =
+          formatCode === 0
+            ? "image/png"
+            : formatCode === 1
+              ? "image/jpeg"
+              : "image/webp";
+        const blob = new Blob([bytes.subarray(1)], { type: mime });
+        const rendered: RenderedPage = { url: URL.createObjectURL(blob) };
+        console.log(
+          `render_page[${index}] at ${scaleKey}x: ${(performance.now() - ipcStart).toFixed(1)} ms (render+encode+IPC)`,
+        );
 
         // A fast scroll or a zoom change may have made this request obsolete
         // while PDFium was rendering it. Drop the result rather than filling
@@ -383,6 +399,7 @@ function App() {
           currentScaleKey !== scaleKey ||
           !wantedRef.current.includes(index)
         ) {
+          URL.revokeObjectURL(rendered.url);
           console.log(
             `render_page[${index}] at ${scaleKey}x dropped (stale, current ${currentScaleKey}x)`,
           );
@@ -431,6 +448,7 @@ function App() {
           if (victimKey === null) break;
           const victim = cache.get(victimKey);
           cache.delete(victimKey);
+          if (victim) URL.revokeObjectURL(victim.data.url);
           console.log(
             `page cache: evicted page ${(victim?.pageIndex ?? 0) + 1} at ${victim?.scaleKey ?? "?"}x`,
           );
@@ -874,6 +892,9 @@ function App() {
         docIdRef.current = nextId;
         wantedRef.current = [];
         failedRef.current.clear();
+        for (const entry of cacheRef.current.values()) {
+          URL.revokeObjectURL(entry.data.url);
+        }
         cacheRef.current.clear();
         strokesByPageRef.current.clear();
         historyRef.current = [];

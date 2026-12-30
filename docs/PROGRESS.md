@@ -172,3 +172,20 @@
   - Trackpad pinch বাস্তবে আমরা নিজে করতে পারিনি; অনেক ছোট Ctrl+wheel delta দিয়ে simulate করা হয়েছে। Nahid-এর touchpad-এ pinch করে যাচাই করা বাকি।
   - Moderate zoom-এ page পুরো viewport-এ না ধরলে cursor anchor exact রাখতে গিয়ে page viewport-এর বাইরে যেতে পারে, তাই horizontal nudge viewport-এর ভিতরে clamp করা হয়; এতে rare edge-এ cursor point-এ সামান্য horizontal shift হতে পারে।
   - 136-page scanned PDF-এ 400% render debug build-এ ~15 s (PNG encode) — Step 8-এর note এখনো প্রযোজ্য; Gate E-তে render/encode performance-এর কাজ বাকি।
+
+## Step 8.6 — Render speed, binary transport (2026-12-30)
+
+- Status: Done (self-test পাস; Nahid-এর live test বাকি)
+- কী করলাম:
+  - Render/encode/IPC সময়ের ভাগ মাপা: `render_open_page` এখন আলাদা করে `render_ms` (PDFium render), `encode_ms` (image encode) ও `total_ms` মাপে; `profile_a_real_pdf` (ignored) test-এ প্রতিটা format-এর encode/decode সময়, byte size, base64 size ও PSNR-ও মাপা হয়।
+  - দ্রুত encode + format পছন্দ: `image` crate-এ `jpeg` ও `webp` feature যোগ; `RenderFormat` enum (Png/Jpeg/WebP) + `encode_image`। JPEG encoder `Rgba8` support করে না — `image.to_rgb8()` দিয়ে RGB8-এ convert করে bug ঠিক করা হয়েছে (PDFium আগে থেকেই white background-এ composite করে, তাই alpha lossless)।
+  - Binary transport: `render_page` base64 data URL-এর বদলে raw binary `tauri::ipc::Response` ফেরত দেয় — byte 0 = format code, বাকিটা image bytes। Frontend এটাকে `ArrayBuffer` হিসেবে পেয়ে `Blob` → object URL বানিয়ে `<img>`-এ দেখায়; cache থেকে evict বা নতুন PDF খোলার সময় `URL.revokeObjectURL` দিয়ে মুছে দেয়। `base64` dependency বাদ।
+  - Default format `webp` (lossless) — তিন page-ই এটা PNG ও JPEG-এর চেয়ে দ্রুত, ছোট ও lossless।
+- Test:
+  - `cargo test`: 1 passed (PNG/JPEG/WebP magic byte যাচাই সহ); `cargo build`: pass; `npm run build`: pass।
+  - Profile (136-page `DOC-20250217-WA0007.pdf`, 100% zoom = scale 1.5, debug build), page 40/80/120:
+    - render গড় **211.3 ms** (PDFium, অপরিবর্তিত)
+    - PNG encode গড় 1197.9 ms → **WebP lossless গড় 293.1 ms** (≈4.1× দ্রুত); JPEG 469.6 ms (lossy, PSNR ~40)
+    - ফাইল সাইজ গড়: PNG ~0.99 MB → WebP ~0.31 MB; base64-র 33% overhead-ও বাদ (binary)
+    - অর্থাৎ render+encode ≈ 1409 ms → ≈ 504 ms (≈2.8× দ্রুত)। Step 8.5-এর 1603.6 ms গড় fast-scroll latency-র সিংহভাগই ছিল এই PNG encode।
+- সমস্যা/প্রশ্ন: debug build-এও WebP encode ~293 ms লাগে; release build-এ আরও কম হবে (এখনো মাপা হয়নি)। Live scroll latency-র সঠিক নতুন সংখ্যা Nahid-এর test-এ ধরা যাবে (`render_page` log-এ `format=webp`-র render/encode/total)। App খোলা রেখেছি।

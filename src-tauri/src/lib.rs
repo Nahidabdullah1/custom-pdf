@@ -3,7 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::webp::WebPEncoder;
+use image::{DynamicImage, ExtendedColorType, ImageEncoder};
 use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
 use serde::Serialize;
 use tauri::path::BaseDirectory;
@@ -22,20 +24,47 @@ struct PdfInfo {
     pages: Vec<PageInfo>,
 }
 
-#[derive(Serialize)]
-struct RenderedPage {
-    data_url: String,
-    width: u32,
-    height: u32,
-    render_ms: f64,
-    total_ms: f64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderFormat {
+    Png,
+    Jpeg,
+    WebP,
 }
 
-struct RenderedPng {
-    png: Vec<u8>,
+impl RenderFormat {
+    fn from_name(name: &str) -> Result<Self, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "png" => Ok(Self::Png),
+            "jpeg" | "jpg" => Ok(Self::Jpeg),
+            "webp" => Ok(Self::WebP),
+            other => Err(format!("Unsupported image format: {other}")),
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Png => 0,
+            Self::Jpeg => 1,
+            Self::WebP => 2,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+            Self::WebP => "webp",
+        }
+    }
+}
+
+struct RenderedImage {
+    bytes: Vec<u8>,
+    format: RenderFormat,
     width: u32,
     height: u32,
     render_ms: f64,
+    encode_ms: f64,
     total_ms: f64,
 }
 
@@ -109,9 +138,11 @@ fn open_pdf_document(
     ))
 }
 
-fn render_open_page(open: &OpenPdf, index: usize, scale: f64) -> Result<RenderedPng, String> {
-    let total_start = Instant::now();
-
+fn render_page_image(
+    open: &OpenPdf,
+    index: usize,
+    scale: f64,
+) -> Result<(DynamicImage, f64), String> {
     if index >= open.page_count {
         return Err(format!(
             "Page index {index} is out of range (0..{})",
@@ -144,21 +175,71 @@ fn render_open_page(open: &OpenPdf, index: usize, scale: f64) -> Result<Rendered
     let image = bitmap
         .as_image()
         .map_err(|e| format!("Bitmap conversion failed: {e}"))?;
+    Ok((image, render_ms))
+}
+
+fn encode_image(image: &DynamicImage, format: RenderFormat) -> Result<Vec<u8>, String> {
+    let mut bytes: Vec<u8> = Vec::new();
+    match format {
+        RenderFormat::Png => {
+            image
+                .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .map_err(|e| format!("PNG encode failed: {e}"))?;
+        }
+        RenderFormat::Jpeg => {
+            // JPEG has no alpha channel, so encode RGB. PDFium already
+            // composites onto an opaque white background, so dropping the
+            // (fully opaque) alpha is lossless for the visible page.
+            let rgb = image.to_rgb8();
+            JpegEncoder::new_with_quality(&mut bytes, 88)
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    ExtendedColorType::Rgb8,
+                )
+                .map_err(|e| format!("JPEG encode failed: {e}"))?;
+        }
+        RenderFormat::WebP => {
+            let rgba = image
+                .as_rgba8()
+                .ok_or_else(|| "Expected RGBA image for WebP encode".to_string())?;
+            WebPEncoder::new_lossless(&mut bytes)
+                .encode(
+                    rgba.as_raw(),
+                    rgba.width(),
+                    rgba.height(),
+                    ExtendedColorType::Rgba8,
+                )
+                .map_err(|e| format!("WebP encode failed: {e}"))?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn render_open_page(
+    open: &OpenPdf,
+    index: usize,
+    scale: f64,
+    format: RenderFormat,
+) -> Result<RenderedImage, String> {
+    let total_start = Instant::now();
+    let (image, render_ms) = render_page_image(open, index, scale)?;
     let width = image.width();
     let height = image.height();
 
-    let mut png: Vec<u8> = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-        .map_err(|e| format!("PNG encode failed: {e}"))?;
-
+    let encode_start = Instant::now();
+    let bytes = encode_image(&image, format)?;
+    let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
-    Ok(RenderedPng {
-        png,
+    Ok(RenderedImage {
+        bytes,
+        format,
         width,
         height,
         render_ms,
+        encode_ms,
         total_ms,
     })
 }
@@ -207,7 +288,9 @@ fn render_page(
     state: State<'_, PdfState>,
     index: usize,
     scale: f64,
-) -> Result<RenderedPage, String> {
+    format: Option<String>,
+) -> Result<tauri::ipc::Response, String> {
+    let format = RenderFormat::from_name(format.as_deref().unwrap_or("webp"))?;
     let guard = state
         .open
         .lock()
@@ -216,26 +299,27 @@ fn render_page(
         .as_ref()
         .ok_or_else(|| "No PDF is open".to_string())?;
 
-    let rendered = render_open_page(open, index, scale)?;
+    let rendered = render_open_page(open, index, scale, format)?;
 
     println!(
-        "render_page[{}]: scale={:.3}, render={:.1} ms, total={:.1} ms, {}x{}, png={} bytes",
+        "render_page[{}]: format={}, scale={:.3}, render={:.1} ms, encode={:.1} ms, total={:.1} ms, {}x{}, bytes={}",
         index,
+        format.name(),
         scale,
         rendered.render_ms,
+        rendered.encode_ms,
         rendered.total_ms,
         rendered.width,
         rendered.height,
-        rendered.png.len()
+        rendered.bytes.len()
     );
 
-    Ok(RenderedPage {
-        data_url: format!("data:image/png;base64,{}", STANDARD.encode(&rendered.png)),
-        width: rendered.width,
-        height: rendered.height,
-        render_ms: rendered.render_ms,
-        total_ms: rendered.total_ms,
-    })
+    // Raw binary IPC instead of a base64 data URL. Byte 0 is the format code
+    // so the frontend can pick the correct Blob MIME type; the rest is image.
+    let mut body = Vec::with_capacity(1 + rendered.bytes.len());
+    body.push(rendered.format.code());
+    body.extend_from_slice(&rendered.bytes);
+    Ok(tauri::ipc::Response::new(body))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -334,50 +418,158 @@ mod tests {
         assert!((info.pages[1].width - 612.0).abs() < 0.01);
         assert!((info.pages[1].height - 792.0).abs() < 0.01);
 
-        let first = render_open_page(&open, 0, 2.0).expect("render page 0");
+        let first = render_open_page(&open, 0, 2.0, RenderFormat::Png).expect("render page 0");
         println!(
-            "TEST render_page[0]: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
-            first.width, first.height, first.png.len(), first.render_ms, first.total_ms
+            "TEST render_page[0]: {}x{} px, png={} bytes, render={:.1} ms, encode={:.1} ms, total={:.1} ms",
+            first.width, first.height, first.bytes.len(), first.render_ms, first.encode_ms, first.total_ms
         );
-        assert_eq!(&first.png[..4], b"\x89PNG");
+        assert_eq!(&first.bytes[..4], b"\x89PNG");
         assert_eq!((first.width, first.height), (1190, 1684));
 
         // Scale comes from the caller, so zoomed views can be rendered at their
         // true resolution instead of upscaling the 2x bitmap.
-        let actual_size = render_open_page(&open, 0, 1.0).expect("render page 0 at 100%");
+        let actual_size = render_open_page(&open, 0, 1.0, RenderFormat::Png)
+            .expect("render page 0 at 100%");
         println!(
             "TEST render_page[0] @ scale 1.0: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
             actual_size.width,
             actual_size.height,
-            actual_size.png.len(),
+            actual_size.bytes.len(),
             actual_size.render_ms,
             actual_size.total_ms
         );
         assert_eq!((actual_size.width, actual_size.height), (595, 842));
-        assert!(render_open_page(&open, 0, 0.0).is_err());
-        assert!(render_open_page(&open, 0, f64::NAN).is_err());
+        assert!(render_open_page(&open, 0, 0.0, RenderFormat::Png).is_err());
+        assert!(render_open_page(&open, 0, f64::NAN, RenderFormat::Png).is_err());
 
-        let second = render_open_page(&open, 1, 2.0).expect("render page 1");
+        let second = render_open_page(&open, 1, 2.0, RenderFormat::Png).expect("render page 1");
         println!(
             "TEST render_page[1]: {}x{} px, png={} bytes, render={:.1} ms, total={:.1} ms",
-            second.width, second.height, second.png.len(), second.render_ms, second.total_ms
+            second.width, second.height, second.bytes.len(), second.render_ms, second.total_ms
         );
-        assert_eq!(&second.png[..4], b"\x89PNG");
+        assert_eq!(&second.bytes[..4], b"\x89PNG");
         assert_eq!((second.width, second.height), (1224, 1584));
 
+        let jpeg = render_open_page(&open, 0, 2.0, RenderFormat::Jpeg).expect("jpeg page 0");
+        println!(
+            "TEST jpeg: {}x{} px, bytes={}, encode={:.1} ms",
+            jpeg.width, jpeg.height, jpeg.bytes.len(), jpeg.encode_ms
+        );
+        assert_eq!(&jpeg.bytes[..2], b"\xFF\xD8");
+        let webp = render_open_page(&open, 0, 2.0, RenderFormat::WebP).expect("webp page 0");
+        println!(
+            "TEST webp: {}x{} px, bytes={}, encode={:.1} ms",
+            webp.width, webp.height, webp.bytes.len(), webp.encode_ms
+        );
+        assert_eq!(&webp.bytes[..4], b"RIFF");
+        assert_eq!(&webp.bytes[8..12], b"WEBP");
+
         // Rendering the same page again reuses the held document.
-        let again = render_open_page(&open, 0, 2.0).expect("render page 0 again");
+        let again = render_open_page(&open, 0, 2.0, RenderFormat::Png)
+            .expect("render page 0 again");
         assert_eq!((again.width, again.height), (1190, 1684));
-        assert!(render_open_page(&open, 3, 2.0).is_err());
+        assert!(render_open_page(&open, 3, 2.0, RenderFormat::Png).is_err());
 
         // A second document in the same process must also open and render.
         let (open2, info2) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf again");
         assert_eq!(info2.page_count, 3);
-        let third = render_open_page(&open2, 2, 2.0).expect("render page 2");
-        assert_eq!(&third.png[..4], b"\x89PNG");
+        let third = render_open_page(&open2, 2, 2.0, RenderFormat::Png)
+            .expect("render page 2");
+        assert_eq!(&third.bytes[..4], b"\x89PNG");
 
         drop(open);
         drop(open2);
         let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    #[ignore]
+    fn profile_a_real_pdf() {
+        let pdf_path = std::env::var("CUSTOM_PDF_PROFILE_PDF").unwrap_or_else(|_| {
+            r"C:\Users\USER\Downloads\Telegram Desktop\DOC-20250217-WA0007.pdf".to_string()
+        });
+        let pdf_path = PathBuf::from(pdf_path);
+        if !pdf_path.exists() {
+            println!("PROFILE skipped: {} not found", pdf_path.display());
+            return;
+        }
+        let index: usize = std::env::var("CUSTOM_PDF_PROFILE_PAGE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
+        let scale: f64 = std::env::var("CUSTOM_PDF_PROFILE_SCALE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1.5);
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+
+        let (open, info) = open_pdf_document(&dll_path, &pdf_path).expect("open real pdf");
+        println!(
+            "PROFILE pdf={} pages={} page={} scale={}",
+            pdf_path.display(),
+            info.page_count,
+            index + 1,
+            scale
+        );
+
+        let (image, render_ms) = render_page_image(&open, index, scale).expect("render profile page");
+        let original = image.to_rgba8();
+        println!(
+            "PROFILE pdf={} pages={} page={} scale={} render={:.1}ms dims={}x{}",
+            pdf_path.display(),
+            info.page_count,
+            index + 1,
+            scale,
+            render_ms,
+            image.width(),
+            image.height()
+        );
+
+        for format in [RenderFormat::Png, RenderFormat::Jpeg, RenderFormat::WebP] {
+            let encode_start = Instant::now();
+            let bytes = encode_image(&image, format).expect("encode profile format");
+            let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+
+            let decode_start = Instant::now();
+            let image_format = match format {
+                RenderFormat::Png => image::ImageFormat::Png,
+                RenderFormat::Jpeg => image::ImageFormat::Jpeg,
+                RenderFormat::WebP => image::ImageFormat::WebP,
+            };
+            let decoded = image::load_from_memory_with_format(&bytes, image_format)
+                .expect("decode profile format")
+                .to_rgba8();
+            let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+
+            let mut squared_error = 0f64;
+            let mut channels = 0u64;
+            for (a, b) in original.pixels().zip(decoded.pixels()) {
+                for channel in 0..3 {
+                    let diff = f64::from(a[channel]) - f64::from(b[channel]);
+                    squared_error += diff * diff;
+                    channels += 1;
+                }
+            }
+            let mse = squared_error / channels as f64;
+            let psnr = if mse == 0.0 {
+                f64::INFINITY
+            } else {
+                10.0 * (255.0f64 * 255.0 / mse).log10()
+            };
+
+            println!(
+                "PROFILE format={} render={:.1}ms encode={:.1}ms decode={:.1}ms bytes={} base64_chars={} mse={:.4} psnr={:.2}",
+                format.name(),
+                render_ms,
+                encode_ms,
+                decode_ms,
+                bytes.len(),
+                (bytes.len() + 2) / 3 * 4,
+                mse,
+                psnr
+            );
+        }
     }
 }

@@ -27,11 +27,7 @@ export type PdfInfo = {
 };
 
 export type RenderedPage = {
-  data_url: string;
-  width: number;
-  height: number;
-  render_ms: number;
-  total_ms: number;
+  url: string;
 };
 
 type RefLike<T> = { current: T };
@@ -318,7 +314,7 @@ function PageViewComponent({
       {mountCanvas && rendered ? (
         <img
           className="page-image"
-          src={rendered.data_url}
+          src={rendered.url}
           alt={`Page ${pageIndex + 1}`}
           draggable={false}
         />
