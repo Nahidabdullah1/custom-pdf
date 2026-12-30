@@ -324,3 +324,42 @@
   - খুব সাধারণ শব্দে (যেমন ৯৪২-page-এ ৮৩৪টি match) পুরো PDF-এর চূড়ান্ত count পেতে কয়েক সেকেন্ড লাগে; প্রথম match দ্রুত আসে ও box-এ interim count (`…`) দেখায়। ভবিষ্যতে চাইলে PDFium-এর পেছনের thread বা page-group batch দিয়ে আরও দ্রুত করা যায়।
   - Bookmark-এর বাইরের URL action-গুলো এই step-এ handle করা হয়নি — শুধু document-এর ভেতরের page bookmark-এ click কাজ করে; page না থাকলে bookmark disabled দেখায়।
   - Temp debug script/screenshot সব repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। Commit/push-এর পর পরিষ্কার app test-এর জন্য খোলা রাখা হয়েছে।
+
+## Step 9.6 — Fit fix, page thumbnails (2026-12-31)
+
+- Status: Done (self-test সম্পন্ন; Nahid-এর আসল mouse-এ একবার দেখে নেওয়া বাকি)
+- কী করলাম:
+  - **Fit width/Fit page ঠিক করা**:
+    - আগে fit শুধু বর্তমান row-এর মাপ ধরে হিসাব হতো; 942-page PDF-এর মতো mixed page size-এ অন্য row ৮px চওড়া হয়ে side gap কমে যেত। এখন পুরো document-এর সব row-এর জন্য সবচেয়ে ছোট allowable zoom বের করা হয় (দুই-page view-এ ১৮px gap আলাদা, কারণ gap zoom-এর সাথে scale হয় না)। ফলে কোনো page viewer-এর চেয়ে চওড়া/লম্বা হয় না, horizontal scrollbar আসে না।
+    - Fit page-এ সব row-এর সর্বোচ্চ height, Fit width-এ সব row-এর width ধরা হয়; window ছোট হলে side/vertical reserved space-ও ছোট হয়, তাই page কাটে না।
+    - Fit page/Fit width একই zoom-এ আবার চাপলে (যেমন scroll করার পর) anchor আবার apply হয় — বর্তমান row আবার মাঝে/ঠিক জায়গায় আসে; আগে zoom না বদলালে কিছুই হতো না।
+    - Window resize-এ আগের ResizeObserver refit অপরিবর্তিত; rotate/1-2 page switch-এও নতুন করে হিসাব হয়।
+  - **Contents pane-এ দুই tab**:
+    - আগের bookmark তালিকা এখন `Contents` tab; নতুন `Pages` tab-এ প্রতিটা page-এর ছোট preview, নিচে page number।
+    - Page preview-এ click করলে সেই page-এ যায় (page box হালনাগাদ), বর্তমান page-এর preview হলুদ border/নম্বর দিয়ে highlight। Rotation বদলালে preview-ও ঘোরে ও box aspect বদলায়।
+    - Preview render শুধু sidebar-এ দেখা যাওয়া card-গুলোর জন্য (`IntersectionObserver`, rootMargin 0), একবারে একটি ছোট `render_page` (180px width, WebP); সর্বোচ্চ ১৬০টি thumbnail cache, বাইরে গেলে URL revoke; নতুন PDF খুললে সব thumbnail cache পরিষ্কার।
+    - 942-page PDF-এ ৯৪২টি card DOM-এ থাকলেও শুরুর দিকে মাত্র ~৬টি thumbnail render হয়; pane scroll করার সময় thumbnail render ১৮০ms pause হয়, scroll থামলে শুধু দেখা card-গুলো render হয় — তাই scroll আটকায় না।
+    - **Pane resize**: ডান ধারের handle টেনে width 200px–560px (window-এর 78%-এর বেশি নয়) করা যায়; pane বন্ধ করে আবার খুললেও শেষ width মনে থাকে। Pane overlay, তাই resize-এ page layout নড়ে না।
+  - Backend/API নতুন কিছু বাড়ানো হয়নি; thumbnail-এর জন্য আগের `render_page` ছোট scale-এ ব্যবহার করা হয়েছে।
+- Test:
+  - `npm run build`: pass (tsc + vite)। `cargo test`: exit code 0 — 2 passed, 1 ignored।
+  - **15-page landscape `Lecture_4.pdf` (window 1281×780, client 1266×780)**:
+    - Fit width: 127%, page 1218×685.1, দুই পাশে 24/24 px, horizontal overflow নেই; rotate 0/90/180/270, single/two-page সব ক্ষেত্রেই row viewer-এর ভেতরে, কোনো page কাটে না।
+    - Fit page: single 111% (row 1066.7×600, পাশে 99.7/99.7, উপরে/নিচে 84/96), two-page 63% (row 1218×337.5); rotate 90/270-এ 63% (row 337.5×600 single)।
+    - Window 986×663-এ resize: Fit width 95% (row 923 = clientW 971 − 48), কোনো overflow নেই; আবার 1281×780-এ ফিরলে 127% — resize-এ fit আবার হিসাব হয়েছে।
+    - Fit page active অবস্থায় page 8-এ scroll করে আবার Fit page চাপলে row আবার ঠিক মাঝে (top/bottom 90/90)।
+  - **942-page mixed-size `CN Shankar Rao ...pdf` (window 1281×780)**:
+    - Fit width: single 257%, সব ৯৪২টি row-এর মধ্যে সবচেয়ে চওড়া page (page 735) 1218px, দুই পাশে 24/24 px; page 1 একটু সরু (1209.98px, 28.01/28.01); কোনো row viewer-এর চেয়ে চওড়া নয়, horizontal overflow/scrollbar নেই। two-page 127%, ৪৭১ row-এর সর্বোচ্চ 1218px।
+    - Fit page: single 71% (max row 337.9×600), two-page 71% (max row 693.9×600); rotate 90/270-এও সব row viewer-এর ভেতরে। চার rotation ও single/two-page-এ Fit width/Fit page মিলিয়ে সব row-এ left/right/top/bottom কোনো কাটা বা overflow পাওয়া যায়নি।
+    - Window 986×663-এ resize: Fit width (two-page) 95%, max row 923px, overflow নেই; ফিরলে 127%।
+  - **Contents/Pages tab (`Lecture_4.pdf` ও 942-page PDF)**:
+    - Contents tab আগের মতোই ১৫টি bookmark দেখায় এবং bookmark click-এ page jump কাজ করে; 942-page PDF-এ `এই PDF-এ contents নেই` দেখায়। Pages tab-এ ৯৪২টি card।
+    - Pages tab খুলতে ~81 ms (page 1, 280px pane); page 500-এর কাছে খুললে auto-scroll করে বর্তমান page-এর thumbnail দেখায় (~155 ms-এ first paint, active visible)।
+    - 942-page-এ ~41,600px fast pane scroll: সর্বোচ্চ frame gap 18 ms (p95 17.7 ms), scroll চলাকালীন নতুন thumbnail render হয়নি; থামার পর দেখা card-গুলোর মধ্যে ~৬টি নতুন thumbnail render হয়েছে (আগে ৬ → পরে ১২, cache)।
+    - Thumbnail click (page 800): viewer page 800-এ যায়, scrollTop 1,747,115, page top gap ~24px, active preview `800`; viewer scroll করে page 300-এ গেলে active preview `300`-তে বদলায়।
+    - Pane resize: ডান ধার টেনে width বাড়ানো/কমানো যায়; clamp 200px (সর্বনিম্ন) ও 560px (সর্বোচ্চ) যাচাই; 560px-এ বন্ধ করে আবার খুললে 560px-ই থাকে। Rotation 90°-এ thumbnail preview 110×61.54 px, ভেতরের ঘোরানো image-এর bbox 109.99×61.54 px — preview-এর সাথে মেলে।
+  - **অন্য PDF**: Contents/Find/Pen/Highlighter আগের Step 9.5-এর মতোই কাজ করে; এই step-এ tab/F11 যোগ করা হয়নি।
+- সমস্যা/প্রশ্ন:
+  - Thumbnail-এর জন্য আলাদা backend command বানানো হয়নি; একই `render_page` ছোট scale-এ ব্যবহার করা হয়েছে। 942-page scanned PDF-এ PDFium-এর thumbnail render-ও pageপ্রতি ~৭০–৯০ ms (180px হলেও), তাই দেখা thumbnail-গুলো একটার পর একটা ভরে (~৬টিতে ~০.৬–১ সেকেন্ড); pane খোলে সঙ্গে সঙ্গে, scroll আটকায় না। ভবিষ্যতে PDFium-এর batch/thumbnail API দিয়ে আরও দ্রুত করা যাবে।
+  - Fit width/Fit page পুরো document-এর সবচেয়ে বড় row ধরে হিসাব করে; তাই mixed-size PDF-এ ছোট page-এ পাশের ফাঁক সামান্য বেশি হয় (দুই পাশে সমান থাকে), কিন্তু কোনো page কখনো কাটে বা scrollbar আনে না।
+  - Temp debug script/screenshot repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। Commit/push-এর পর পরিষ্কার app test-এর জন্য খোলা রাখা হয়েছে।

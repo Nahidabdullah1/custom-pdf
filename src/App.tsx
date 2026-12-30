@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { PageView } from "./PageView";
@@ -18,6 +27,15 @@ const RENDER_AHEAD_PAGES = 2;
 const PAGE_ROW_GAP = 18;
 // Page box jump: leave a little air above the page that is scrolled to.
 const PAGE_VIEW_TOP_MARGIN = 24;
+// Contents pane thumbnails: small renders, only for pages near the pane
+// viewport, kept in a bounded cache.
+const THUMB_RENDER_WIDTH = 180;
+const MAX_CACHED_THUMBS = 160;
+const THUMB_ROOT_MARGIN = "0px";
+// Sidebar width: remembered while the pane is closed; drag the right edge.
+const CONTENTS_DEFAULT_WIDTH = 280;
+const CONTENTS_MIN_WIDTH = 200;
+const CONTENTS_MAX_WIDTH = 560;
 // Smooth Ctrl+wheel / touchpad-pinch zoom. One 100 px wheel notch changes
 // zoom by about 16%; pinch sends many tiny deltas and accumulates smoothly.
 const WHEEL_ZOOM_RATE = 0.0015;
@@ -35,6 +53,8 @@ type FitMode = "page" | "width" | null;
 
 /** One page per row, or two pages side by side (1-2, 3-4, ...). */
 type PageViewMode = "single" | "two";
+
+type ContentsTab = "contents" | "pages";
 
 type CachedEntry = {
   data: RenderedPage;
@@ -123,6 +143,74 @@ function OutlineList({
   );
 }
 
+/**
+ * One page card in the Contents > Pages tab. The image is rendered lazily by
+ * the pane's IntersectionObserver; until then only a page-shaped placeholder
+ * is shown, so a 900-page document still opens instantly.
+ */
+const PageThumb = memo(function PageThumb({
+  pageIndex,
+  info,
+  rotation,
+  url,
+  active,
+  onSelect,
+}: {
+  pageIndex: number;
+  info: { width: number; height: number };
+  rotation: number;
+  url: string | null;
+  active: boolean;
+  onSelect: (pageIndex: number) => void;
+}) {
+  const label = pageIndex + 1;
+  const width = Math.max(1, info.width);
+  const height = Math.max(1, info.height);
+  const quarterTurn = rotation % 180 !== 0;
+  // The preview box uses the page's displayed (rotated) aspect. For a quarter
+  // turn the unrotated image is made taller than the box, then rotated around
+  // its centre so it exactly fills the box without clipping.
+  const displayWidth = quarterTurn ? height : width;
+  const displayHeight = quarterTurn ? width : height;
+  return (
+    <button
+      type="button"
+      className={`thumb-card${active ? " thumb-card--active" : ""}`}
+      data-thumb-index={pageIndex}
+      aria-current={active ? "page" : undefined}
+      aria-label={`Page ${label}`}
+      title={`Page ${label}`}
+      onClick={() => onSelect(pageIndex)}
+    >
+      <span
+        className="thumb-preview"
+        style={{
+          aspectRatio: `${displayWidth} / ${displayHeight}`,
+        }}
+      >
+        {url ? (
+          <img
+            className="thumb-image"
+            src={url}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+            style={{
+              width: quarterTurn ? `${(width / height) * 100}%` : "100%",
+              height: quarterTurn ? `${(height / width) * 100}%` : "100%",
+              transform: `translate(-50%, -50%) rotate(${rotation}deg)`,
+            }}
+          />
+        ) : (
+          <span className="thumb-placeholder" aria-hidden="true" />
+        )}
+      </span>
+      <span className="thumb-number">{label}</span>
+    </button>
+  );
+});
+
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
@@ -139,22 +227,21 @@ function pageCacheKey(scaleKey: string, pageIndex: number): string {
   return `${scaleKey}:${pageIndex}`;
 }
 
+/** Binary render_page response: byte 0 is the format code, the rest is image. */
+function imageUrlFromResponse(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const formatCode = bytes[0] ?? 2;
+  const mime =
+    formatCode === 0 ? "image/png" : formatCode === 1 ? "image/jpeg" : "image/webp";
+  const blob = new Blob([bytes.subarray(1)], { type: mime });
+  return URL.createObjectURL(blob);
+}
+
 function nextZoomStep(current: number, direction: 1 | -1): number {
   if (direction > 0) {
     return ZOOM_STEPS.find((step) => step > current + 0.01) ?? MAX_ZOOM;
   }
   return [...ZOOM_STEPS].reverse().find((step) => step < current - 0.01) ?? MIN_ZOOM;
-}
-
-/** Page indices that share the row of `pageIndex` in the current page view. */
-function rowIndicesFor(
-  pageIndex: number,
-  mode: PageViewMode,
-  pageCount: number,
-): number[] {
-  if (mode === "single" || pageCount === 0) return [pageIndex];
-  const start = pageIndex - (pageIndex % 2);
-  return start + 1 < pageCount ? [start, start + 1] : [start];
 }
 
 /** A page box on screen after rotation: a quarter turn swaps width/height. */
@@ -177,6 +264,7 @@ function App() {
   const [currentPage, setCurrentPage] = useState(1);
   const [inkVersion, setInkVersion] = useState(0);
   const [zoom, setZoom] = useState(100);
+  const [anchorTick, setAnchorTick] = useState(0);
   const [fitMode, setFitMode] = useState<FitMode>(null);
   const [renderScale, setRenderScale] = useState(() => deviceScaleForZoom(100));
   const [rotation, setRotation] = useState(0);
@@ -187,6 +275,9 @@ function App() {
   const [, setCacheVersion] = useState(0);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
   const [contentsOpen, setContentsOpen] = useState(false);
+  const [contentsTab, setContentsTab] = useState<ContentsTab>("contents");
+  const [contentsWidth, setContentsWidth] = useState(CONTENTS_DEFAULT_WIDTH);
+  const [, setThumbVersion] = useState(0);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findMatches, setFindMatches] = useState<FindMatch[]>([]);
@@ -228,6 +319,19 @@ function App() {
   const openingRef = useRef(false);
   const docIdRef = useRef(0);
   const pumpRef = useRef<() => void>(() => {});
+
+  // Contents > Pages tab: one small render at a time, only for cards near the
+  // pane viewport. The cache is separate from the page-image cache.
+  const pagesBodyRef = useRef<HTMLDivElement | null>(null);
+  const thumbCacheRef = useRef<Map<number, string>>(new Map());
+  const thumbVisibleRef = useRef<Set<number>>(new Set());
+  const thumbQueueRef = useRef<number[]>([]);
+  const thumbFailedRef = useRef<Set<number>>(new Set());
+  const thumbInFlightRef = useRef(false);
+  const thumbScrollingRef = useRef(false);
+  const thumbScrollTimerRef = useRef<number | null>(null);
+  const thumbPumpRef = useRef<() => void>(() => {});
+  const paneResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
 
   // Ink strokes live on the page as normalized vectors, indexed by 0-based page.
   const strokesByPageRef = useRef<Map<number, Stroke[]>>(new Map());
@@ -499,7 +603,6 @@ function App() {
       const nextZoom = clamp(requestedZoom, MIN_ZOOM, MAX_ZOOM);
       const fitWasProvided = options !== undefined && "fit" in options;
       const nextFit = fitWasProvided ? (options?.fit ?? null) : fitModeRef.current;
-      const fitChanged = nextFit !== fitModeRef.current;
 
       if (fitWasProvided) {
         fitModeRef.current = nextFit;
@@ -507,7 +610,17 @@ function App() {
       }
 
       const zoomChanged = Math.abs(nextZoom - zoomRef.current) >= 0.001;
-      if (!zoomChanged && !fitChanged) return;
+
+      if (!zoomChanged) {
+        // Fit page/width can be clicked again at the same zoom (for example
+        // after scrolling); still re-apply its anchor to bring the current
+        // row back into view. The layout effect listens to anchorTick.
+        if (options?.anchor) {
+          pendingAnchorRef.current = options.anchor;
+          setAnchorTick((tick) => tick + 1);
+        }
+        return;
+      }
 
       if (options?.anchor) pendingAnchorRef.current = options.anchor;
       zoomRef.current = nextZoom;
@@ -557,17 +670,7 @@ function App() {
       .then((buffer) => {
         if (docIdRef.current !== generation) return;
 
-        // Binary response: byte 0 is the format code, the rest is the image.
-        const bytes = new Uint8Array(buffer);
-        const formatCode = bytes[0] ?? 2;
-        const mime =
-          formatCode === 0
-            ? "image/png"
-            : formatCode === 1
-              ? "image/jpeg"
-              : "image/webp";
-        const blob = new Blob([bytes.subarray(1)], { type: mime });
-        const rendered: RenderedPage = { url: URL.createObjectURL(blob) };
+        const rendered: RenderedPage = { url: imageUrlFromResponse(buffer) };
         console.log(
           `render_page[${index}] at ${scaleKey}x: ${(performance.now() - ipcStart).toFixed(1)} ms (render+encode+IPC)`,
         );
@@ -731,6 +834,165 @@ function App() {
     };
   }, [doc, pageView, computeCurrentPage]);
 
+  // One small thumbnail render at a time. Only cards near the pane viewport
+  // are queued, and a fast scroll replaces the queue instead of growing it.
+  const pumpThumbs = useCallback(() => {
+    if (!doc || thumbInFlightRef.current || thumbScrollingRef.current) return;
+    const generation = docIdRef.current;
+    const index = thumbQueueRef.current.find(
+      (candidate) =>
+        !thumbCacheRef.current.has(candidate) &&
+        !thumbFailedRef.current.has(candidate),
+    );
+    if (index === undefined) return;
+    const info = doc.info.pages[index];
+    if (!info) return;
+
+    const scale = clamp(THUMB_RENDER_WIDTH / Math.max(1, info.width), 0.05, 12);
+    thumbInFlightRef.current = true;
+    invoke<ArrayBuffer>("render_page", { index, scale, format: "webp" })
+      .then((buffer) => {
+        if (docIdRef.current !== generation) return;
+        const url = imageUrlFromResponse(buffer);
+        const previous = thumbCacheRef.current.get(index);
+        if (previous) URL.revokeObjectURL(previous);
+        thumbCacheRef.current.set(index, url);
+
+        // Keep the newest thumbnails; never evict one that is on screen.
+        while (thumbCacheRef.current.size > MAX_CACHED_THUMBS) {
+          let victim: number | null = null;
+          for (const key of thumbCacheRef.current.keys()) {
+            if (!thumbVisibleRef.current.has(key)) {
+              victim = key;
+              break;
+            }
+          }
+          if (victim === null) break;
+          const oldUrl = thumbCacheRef.current.get(victim);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          thumbCacheRef.current.delete(victim);
+        }
+        setThumbVersion((version) => version + 1);
+      })
+      .catch((err) => {
+        if (docIdRef.current !== generation) return;
+        thumbFailedRef.current.add(index);
+        console.error(`thumbnail[${index}] failed:`, err);
+      })
+      .finally(() => {
+        thumbInFlightRef.current = false;
+        thumbPumpRef.current();
+      });
+  }, [doc]);
+
+  useEffect(() => {
+    thumbPumpRef.current = pumpThumbs;
+  }, [pumpThumbs]);
+
+  // Render thumbnails only for cards that are actually visible inside the
+  // sidebar's own scroll container.
+  useEffect(() => {
+    if (!doc || !contentsOpen || contentsTab !== "pages") return;
+    const root = pagesBodyRef.current;
+    if (!root) return;
+    const cards = Array.from(
+      root.querySelectorAll<HTMLElement>("[data-thumb-index]"),
+    );
+    thumbVisibleRef.current = new Set();
+    thumbQueueRef.current = [];
+
+    const rebuildQueue = () => {
+      const current = currentPageRef.current - 1;
+      thumbQueueRef.current = Array.from(thumbVisibleRef.current).sort((a, b) => {
+        if (a === current) return -1;
+        if (b === current) return 1;
+        return a - b;
+      });
+      thumbPumpRef.current();
+    };
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const set = thumbVisibleRef.current;
+        let changed = false;
+        for (const entry of entries) {
+          const target = entry.target as HTMLElement;
+          const index = Number(target.dataset.thumbIndex);
+          if (Number.isNaN(index)) continue;
+          if (entry.isIntersecting) {
+            if (!set.has(index)) {
+              set.add(index);
+              changed = true;
+            }
+          } else if (set.has(index)) {
+            set.delete(index);
+            changed = true;
+          }
+        }
+        if (changed) rebuildQueue();
+      },
+      { root, rootMargin: THUMB_ROOT_MARGIN, threshold: 0.01 },
+    );
+    for (const card of cards) observer.observe(card);
+
+    // While the thumbnail list is moving, only update the queue; start
+    // rendering after the scroll settles. This keeps slow PDFium renders from
+    // competing with the scroll and filling the cache with pages skipped past.
+    const onScroll = () => {
+      thumbScrollingRef.current = true;
+      if (thumbScrollTimerRef.current !== null) {
+        window.clearTimeout(thumbScrollTimerRef.current);
+      }
+      thumbScrollTimerRef.current = window.setTimeout(() => {
+        thumbScrollTimerRef.current = null;
+        thumbScrollingRef.current = false;
+        rebuildQueue();
+      }, 180);
+    };
+    root.addEventListener("scroll", onScroll, { passive: true });
+
+    return () => {
+      observer.disconnect();
+      root.removeEventListener("scroll", onScroll);
+      if (thumbScrollTimerRef.current !== null) {
+        window.clearTimeout(thumbScrollTimerRef.current);
+        thumbScrollTimerRef.current = null;
+      }
+      thumbScrollingRef.current = false;
+      thumbVisibleRef.current = new Set();
+      thumbQueueRef.current = [];
+    };
+  }, [doc, contentsOpen, contentsTab]);
+
+  // Opening the Pages tab jumps to the thumbnail of the page being read.
+  useLayoutEffect(() => {
+    if (!doc || !contentsOpen || contentsTab !== "pages") return;
+    const root = pagesBodyRef.current;
+    if (!root) return;
+    const card = root.querySelector<HTMLElement>(
+      `[data-thumb-index="${currentPageRef.current - 1}"]`,
+    );
+    if (!card) return;
+    const rootRect = root.getBoundingClientRect();
+    const cardRect = card.getBoundingClientRect();
+    const margin = 10;
+    if (cardRect.top < rootRect.top + margin) {
+      root.scrollTop += cardRect.top - rootRect.top - margin;
+    } else if (cardRect.bottom > rootRect.bottom - margin) {
+      root.scrollTop += cardRect.bottom - rootRect.bottom + margin;
+    }
+  }, [doc, contentsOpen, contentsTab]);
+
+  useEffect(
+    () => () => {
+      for (const url of thumbCacheRef.current.values()) {
+        URL.revokeObjectURL(url);
+      }
+      thumbCacheRef.current.clear();
+    },
+    [],
+  );
+
   // Apply a pending zoom anchor after the new page sizes are laid out. This is
   // what keeps the cursor point (or the page at viewport centre) fixed.
   useLayoutEffect(() => {
@@ -782,7 +1044,7 @@ function App() {
       maxTop,
     );
     handleScroll();
-  }, [zoom, handleScroll]);
+  }, [zoom, anchorTick, handleScroll]);
 
   // New document: start at the top of the scroll container.
   useLayoutEffect(() => {
@@ -830,35 +1092,55 @@ function App() {
   }, [doc, rotation, pageView, topInStack, handleScroll]);
 
   const fitZoomFor = useCallback(
-    (mode: FitMode, pageIndex: number, infoOverride?: PdfInfo): number | null => {
+    (mode: FitMode, _pageIndex: number, infoOverride?: PdfInfo): number | null => {
       if (!mode) return null;
       const root = scrollRef.current;
       const info = infoOverride ?? doc?.info;
       if (!root || !info) return null;
 
-      // Fit the whole row: one page in single view, both pages (plus the gap)
-      // in two-page view, in the sizes they actually occupy after rotation.
-      // Page widths scale with zoom, but the row gap is a fixed CSS gap.
-      const indexPath = rowIndicesFor(pageIndex, pageViewRef.current, info.page_count);
-      let pagesWidth = 0;
-      let rowHeight = 0;
-      let pageCountInRow = 0;
-      for (const index of indexPath) {
-        const page = info.pages[index];
-        if (!page || page.width <= 0 || page.height <= 0) continue;
-        const box = displaySize(page, rotationRef.current);
-        pagesWidth += box.width;
-        rowHeight = Math.max(rowHeight, box.height);
-        pageCountInRow++;
-      }
-      if (pagesWidth <= 0 || rowHeight <= 0) return null;
-      const rowGap = PAGE_ROW_GAP * Math.max(0, pageCountInRow - 1);
+      // Fit the whole document, not only the page that happens to be current:
+      // every page is laid out at one zoom, so using the smallest allowed zoom
+      // across every row means no page can ever overflow the viewer or need a
+      // horizontal scrollbar, even in a mixed-size PDF. A two-page row also
+      // has a fixed CSS gap that does not scale with zoom.
+      const twoPage = pageViewRef.current === "two";
+      const rotationNow = rotationRef.current;
 
-      const availableWidth = Math.max(80, root.clientWidth - PAGE_SIDE_PADDING);
-      const availableHeight = Math.max(80, root.clientHeight - FIT_VERTICAL_MARGIN);
-      const usableWidth = Math.max(1, availableWidth - rowGap);
-      const widthZoom = (usableWidth / pagesWidth) * 100;
-      const heightZoom = (availableHeight / rowHeight) * 100;
+      // Keep a small, equal gap on both sides. On very small windows shrink
+      // the reserved margins too, so the page still fits instead of spilling.
+      const sideSpace = Math.min(PAGE_SIDE_PADDING, root.clientWidth * 0.08);
+      const verticalSpace = Math.min(FIT_VERTICAL_MARGIN, root.clientHeight * 0.35);
+      const availableWidth = Math.max(1, root.clientWidth - sideSpace);
+      const availableHeight = Math.max(1, root.clientHeight - verticalSpace);
+
+      let widthZoom = Number.POSITIVE_INFINITY;
+      let heightZoom = Number.POSITIVE_INFINITY;
+      for (let index = 0; index < info.page_count; index += twoPage ? 2 : 1) {
+        const first = info.pages[index];
+        if (!first || first.width <= 0 || first.height <= 0) continue;
+        const firstBox = displaySize(first, rotationNow);
+        let rowPagesWidth = firstBox.width;
+        let rowHeight = firstBox.height;
+        let rowGap = 0;
+        if (twoPage) {
+          const second = info.pages[index + 1];
+          if (second && second.width > 0 && second.height > 0) {
+            const secondBox = displaySize(second, rotationNow);
+            rowPagesWidth += secondBox.width;
+            rowHeight = Math.max(rowHeight, secondBox.height);
+            rowGap = PAGE_ROW_GAP;
+          }
+        }
+        if (rowPagesWidth <= 0 || rowHeight <= 0) continue;
+        // Page widths scale with zoom; rowGap is a fixed CSS length.
+        widthZoom = Math.min(
+          widthZoom,
+          ((availableWidth - rowGap) / rowPagesWidth) * 100,
+        );
+        heightZoom = Math.min(heightZoom, (availableHeight / rowHeight) * 100);
+      }
+      if (!Number.isFinite(widthZoom) || !Number.isFinite(heightZoom)) return null;
+
       const raw = mode === "width" ? widthZoom : Math.min(widthZoom, heightZoom);
       return clamp(raw, MIN_ZOOM, MAX_ZOOM);
     },
@@ -1209,6 +1491,43 @@ function App() {
     setContentsOpen((open) => !open);
   }, []);
 
+  const handleThumbSelect = useCallback(
+    (pageIndex: number) => {
+      scrollToPage(pageIndex + 1);
+    },
+    [scrollToPage],
+  );
+
+  // Drag the pane's right edge. The pane is an overlay, so this never reflows
+  // the pages; contentsWidth lives in App state, so close/reopen remembers it.
+  const handlePaneResizeStart = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      paneResizeRef.current = { startX: e.clientX, startWidth: contentsWidth };
+      e.currentTarget.setPointerCapture(e.pointerId);
+    },
+    [contentsWidth],
+  );
+
+  const handlePaneResizeMove = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = paneResizeRef.current;
+    if (!drag) return;
+    const maxWidth = Math.min(
+      CONTENTS_MAX_WIDTH,
+      Math.max(CONTENTS_MIN_WIDTH, window.innerWidth * 0.78),
+    );
+    setContentsWidth(
+      clamp(drag.startWidth + e.clientX - drag.startX, CONTENTS_MIN_WIDTH, maxWidth),
+    );
+  }, []);
+
+  const handlePaneResizeEnd = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    paneResizeRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  }, []);
 
   // Recalculate Fit page/Fit width whenever the viewer or the page layout
   // changes (window resize, rotation, page view).
@@ -1479,6 +1798,14 @@ function App() {
           URL.revokeObjectURL(entry.data.url);
         }
         cacheRef.current.clear();
+        thumbQueueRef.current = [];
+        thumbVisibleRef.current = new Set();
+        thumbFailedRef.current.clear();
+        for (const url of thumbCacheRef.current.values()) {
+          URL.revokeObjectURL(url);
+        }
+        thumbCacheRef.current.clear();
+        setThumbVersion((version) => version + 1);
         strokesByPageRef.current.clear();
         historyRef.current = [];
         drawingRef.current = false;
@@ -1503,7 +1830,9 @@ function App() {
         setRenderScale(nextScale);
 
         setVisiblePages([]);
+        currentPageRef.current = 1;
         setCurrentPage(1);
+        setPageInput("1");
         setCacheVersion((v) => v + 1);
         setInkVersion((v) => v + 1);
         setDoc({ key: nextId, info });
@@ -1744,26 +2073,89 @@ function App() {
           </div>
 
           {doc && contentsOpen && (
-            <aside className="contents-pane" aria-label="Contents">
+            <aside
+              className="contents-pane"
+              aria-label="Contents and pages"
+              style={{ width: `${contentsWidth}px` }}
+            >
               <div className="contents-header">
-                <span className="contents-title">Contents</span>
+                <div className="contents-tabs" role="tablist" aria-label="Sidebar tabs">
+                  <button
+                    type="button"
+                    role="tab"
+                    id="contents-tab-list"
+                    aria-selected={contentsTab === "contents"}
+                    aria-controls="contents-panel"
+                    className={`contents-tab${contentsTab === "contents" ? " contents-tab--active" : ""}`}
+                    onClick={() => setContentsTab("contents")}
+                  >
+                    Contents
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    id="contents-tab-pages"
+                    aria-selected={contentsTab === "pages"}
+                    aria-controls="contents-panel"
+                    className={`contents-tab${contentsTab === "pages" ? " contents-tab--active" : ""}`}
+                    onClick={() => setContentsTab("pages")}
+                  >
+                    Pages
+                  </button>
+                </div>
                 <button
                   type="button"
                   className="contents-close"
                   onClick={() => setContentsOpen(false)}
-                  aria-label="Close contents"
-                  title="Close contents"
+                  aria-label="Close sidebar"
+                  title="Close sidebar"
                 >
                   ×
                 </button>
               </div>
-              <div className="contents-body">
-                {outline.length === 0 ? (
-                  <p className="contents-empty">এই PDF-এ contents নেই</p>
+              <div
+                ref={pagesBodyRef}
+                className={`contents-body${contentsTab === "pages" ? " contents-body--pages" : ""}`}
+                role="tabpanel"
+                id="contents-panel"
+                aria-labelledby={
+                  contentsTab === "contents" ? "contents-tab-list" : "contents-tab-pages"
+                }
+              >
+                {contentsTab === "contents" ? (
+                  outline.length === 0 ? (
+                    <p className="contents-empty">এই PDF-এ contents নেই</p>
+                  ) : (
+                    <OutlineList items={outline} depth={0} onSelect={handleOutlineSelect} />
+                  )
                 ) : (
-                  <OutlineList items={outline} depth={0} onSelect={handleOutlineSelect} />
+                  <div className="thumb-grid">
+                    {doc.info.pages.map((info, index) => (
+                      <PageThumb
+                        key={index}
+                        pageIndex={index}
+                        info={info}
+                        rotation={rotation}
+                        url={thumbCacheRef.current.get(index) ?? null}
+                        active={currentPage === index + 1}
+                        onSelect={handleThumbSelect}
+                      />
+                    ))}
+                  </div>
                 )}
               </div>
+              <div
+                className="contents-resize-handle"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize sidebar"
+                title="Drag to resize"
+                onPointerDown={handlePaneResizeStart}
+                onPointerMove={handlePaneResizeMove}
+                onPointerUp={handlePaneResizeEnd}
+                onPointerCancel={handlePaneResizeEnd}
+                onLostPointerCapture={handlePaneResizeEnd}
+              />
             </aside>
           )}
 
