@@ -10,3 +10,4 @@
 8. Report লেখার পর commit করে GitHub-এ push করবে।
 9. Push ব্যর্থ হলে থেমে আমাকে বাংলায় জানাবে, জোর করে force push নয়।
 10. API key/password কখনো commit করবে না।
+11. English-only rule (from 2026-12-31): All app UI text must be English only — no Bangla (or other non-English) strings in the UI. All new repo content (code comments, docs, reports in docs/PROGRESS.md, commit messages) must also be English only. Existing Bangla history in docs is left as-is unless a step explicitly asks to rewrite it.

@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -27,10 +28,39 @@ const RENDER_AHEAD_PAGES = 2;
 const PAGE_ROW_GAP = 18;
 // Page box jump: leave a little air above the page that is scrolled to.
 const PAGE_VIEW_TOP_MARGIN = 24;
-// Contents pane thumbnails: small renders, only for pages near the pane
-// viewport, kept in a bounded cache.
-const THUMB_RENDER_WIDTH = 180;
+// Contents pane thumbnails: renders only for pages near the pane viewport,
+// kept in a bounded cache. The preview width is the size the user picks
+// (small/medium/large); widening the pane only adds columns. A card is first
+// shown from a cheap capped-width render, then upgraded in place to a
+// device-pixel-sharp render (cssWidth x devicePixelRatio), so large previews
+// at 150% display scaling stay crisp without slowing the first paint.
+const THUMB_SIZES = { small: 76, medium: 118, large: 232 } as const;
+type ThumbSize = keyof typeof THUMB_SIZES;
+const THUMB_SIZE_LABELS: Record<ThumbSize, string> = {
+  small: "Small",
+  medium: "Medium",
+  large: "Large",
+};
+const THUMB_SIZE_TITLES: Record<ThumbSize, string> = {
+  small: "Small thumbnails",
+  medium: "Medium thumbnails",
+  large: "Large thumbnails (readable text)",
+};
+const THUMB_SIZE_STORAGE_KEY = "cpdf.thumbSize";
+const THUMB_PREVIEW_RENDER_WIDTH = 190;
 const MAX_CACHED_THUMBS = 160;
+
+function storedThumbSize(): ThumbSize {
+  try {
+    const saved = window.localStorage.getItem(THUMB_SIZE_STORAGE_KEY);
+    if (saved === "small" || saved === "medium" || saved === "large") {
+      return saved;
+    }
+  } catch {
+    // Storage unavailable (private mode etc.): fall back to medium.
+  }
+  return "medium";
+}
 const THUMB_ROOT_MARGIN = "0px";
 // Sidebar width: remembered while the pane is closed; drag the right edge.
 const CONTENTS_DEFAULT_WIDTH = 280;
@@ -127,12 +157,12 @@ function OutlineList({
             className="contents-item"
             style={{ paddingLeft: `${12 + depth * 14}px` }}
             disabled={item.page === null}
-            title={item.title || "(শিরোনাম নেই)"}
+            title={item.title || "(No title)"}
             onClick={() => {
               if (item.page !== null) onSelect(item.page);
             }}
           >
-            {item.title || "(শিরোনাম নেই)"}
+            {item.title || "(No title)"}
           </button>
           {item.children.length > 0 && (
             <OutlineList items={item.children} depth={depth + 1} onSelect={onSelect} />
@@ -277,6 +307,7 @@ function App() {
   const [contentsOpen, setContentsOpen] = useState(false);
   const [contentsTab, setContentsTab] = useState<ContentsTab>("contents");
   const [contentsWidth, setContentsWidth] = useState(CONTENTS_DEFAULT_WIDTH);
+  const [thumbSize, setThumbSize] = useState<ThumbSize>(storedThumbSize);
   const [, setThumbVersion] = useState(0);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -323,10 +354,16 @@ function App() {
   // Contents > Pages tab: one small render at a time, only for cards near the
   // pane viewport. The cache is separate from the page-image cache.
   const pagesBodyRef = useRef<HTMLDivElement | null>(null);
-  const thumbCacheRef = useRef<Map<number, string>>(new Map());
+  // Widest render so far per page: an upgrade replaces it (revoking the old
+  // URL), and a cache entry is "fresh" when its render width already covers
+  // the pixels on screen (css width x devicePixelRatio, DPR capped at 2).
+  const thumbCacheRef = useRef<
+    Map<number, { url: string; renderWidth: number }>
+  >(new Map());
+  const thumbSizeRef = useRef<ThumbSize>(thumbSize);
   const thumbVisibleRef = useRef<Set<number>>(new Set());
   const thumbQueueRef = useRef<number[]>([]);
-  const thumbFailedRef = useRef<Set<number>>(new Set());
+  const thumbFailedRef = useRef<Set<string>>(new Set());
   const thumbInFlightRef = useRef(false);
   const thumbScrollingRef = useRef(false);
   const thumbScrollTimerRef = useRef<number | null>(null);
@@ -834,29 +871,57 @@ function App() {
     };
   }, [doc, pageView, computeCurrentPage]);
 
-  // One small thumbnail render at a time. Only cards near the pane viewport
-  // are queued, and a fast scroll replaces the queue instead of growing it.
+  // One thumbnail render at a time. Only cards near the pane viewport are
+  // queued, and a fast scroll replaces the queue instead of growing it.
+  // Each visible card is first served by a cheap capped-width render, then
+  // upgraded in place to a full device-pixel render (css width x DPR).
+  // Device pixels a preview needs: its live on-screen width (so a pane
+  // wider than the chosen column still gets a sharp render) x DPR (capped
+  // at 2), falling back to the chosen size before the card is laid out.
+  const thumbNeededWidth = useCallback((index: number): number => {
+    const el = pagesBodyRef.current?.querySelector<HTMLElement>(
+      `[data-thumb-index="${index}"] .thumb-preview`,
+    );
+    const cssWidth =
+      el && el.clientWidth > 0 ? el.clientWidth : THUMB_SIZES[thumbSizeRef.current];
+    const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
+    return Math.round(cssWidth * dpr);
+  }, []);
+
   const pumpThumbs = useCallback(() => {
     if (!doc || thumbInFlightRef.current || thumbScrollingRef.current) return;
     const generation = docIdRef.current;
-    const index = thumbQueueRef.current.find(
-      (candidate) =>
-        !thumbCacheRef.current.has(candidate) &&
-        !thumbFailedRef.current.has(candidate),
-    );
+    const index = thumbQueueRef.current.find((candidate) => {
+      if (thumbFailedRef.current.has(`${generation}:${candidate}`)) return false;
+      const cached = thumbCacheRef.current.get(candidate);
+      return !cached || cached.renderWidth < thumbNeededWidth(candidate);
+    });
     if (index === undefined) return;
     const info = doc.info.pages[index];
     if (!info) return;
 
-    const scale = clamp(THUMB_RENDER_WIDTH / Math.max(1, info.width), 0.05, 12);
+    const cached = thumbCacheRef.current.get(index);
+    const neededWidth = thumbNeededWidth(index);
+    const preview = !cached;
+    const targetWidth = preview
+      ? Math.min(THUMB_PREVIEW_RENDER_WIDTH, neededWidth)
+      : neededWidth;
+    // render_page scale is relative to the page's size in points: at scale 1
+    // the bitmap is info.width px wide. For a quarter turn the preview shows
+    // the page height across, so cover the widest side.
+    const quarterTurn = rotationRef.current % 180 !== 0;
+    const acrossPt = quarterTurn
+      ? Math.max(info.width, info.height)
+      : info.width;
+    const scale = clamp(targetWidth / Math.max(1, acrossPt), 0.05, 12);
     thumbInFlightRef.current = true;
     invoke<ArrayBuffer>("render_page", { index, scale, format: "webp" })
       .then((buffer) => {
         if (docIdRef.current !== generation) return;
         const url = imageUrlFromResponse(buffer);
         const previous = thumbCacheRef.current.get(index);
-        if (previous) URL.revokeObjectURL(previous);
-        thumbCacheRef.current.set(index, url);
+        if (previous) URL.revokeObjectURL(previous.url);
+        thumbCacheRef.current.set(index, { url, renderWidth: targetWidth });
 
         // Keep the newest thumbnails; never evict one that is on screen.
         while (thumbCacheRef.current.size > MAX_CACHED_THUMBS) {
@@ -868,26 +933,62 @@ function App() {
             }
           }
           if (victim === null) break;
-          const oldUrl = thumbCacheRef.current.get(victim);
-          if (oldUrl) URL.revokeObjectURL(oldUrl);
+          const oldEntry = thumbCacheRef.current.get(victim);
+          if (oldEntry) URL.revokeObjectURL(oldEntry.url);
           thumbCacheRef.current.delete(victim);
         }
         setThumbVersion((version) => version + 1);
+        // A fresh preview is followed by its sharp upgrade, right away.
+        if (preview && targetWidth < neededWidth) {
+          thumbPumpRef.current();
+        }
       })
       .catch((err) => {
         if (docIdRef.current !== generation) return;
-        thumbFailedRef.current.add(index);
-        console.error(`thumbnail[${index}] failed:`, err);
+        thumbFailedRef.current.add(`${generation}:${index}`);
+        // A failed upgrade keeps the cheap preview on screen.
+        if (!preview) console.error(`thumbnail[${index}] sharp upgrade failed:`, err);
+        else console.error(`thumbnail[${index}] failed:`, err);
       })
       .finally(() => {
         thumbInFlightRef.current = false;
         thumbPumpRef.current();
       });
-  }, [doc]);
+  }, [doc, thumbNeededWidth]);
 
   useEffect(() => {
     thumbPumpRef.current = pumpThumbs;
   }, [pumpThumbs]);
+
+  // A bigger chosen size (or dragging the pane wider than the grid, moving
+  // to another display) needs sharper renders for what is on screen; the
+  // cached previews stay visible while the sharp versions load. The choice
+  // itself is remembered across restarts.
+  useEffect(() => {
+    thumbSizeRef.current = thumbSize;
+    try {
+      window.localStorage.setItem(THUMB_SIZE_STORAGE_KEY, thumbSize);
+    } catch {
+      // Storage unavailable: the choice still applies to this session.
+    }
+    thumbQueueRef.current = Array.from(thumbVisibleRef.current).sort((a, b) => a - b);
+    setThumbVersion((version) => version + 1);
+    thumbPumpRef.current();
+  }, [thumbSize]);
+
+  // Pane resize / display change: requeue whatever is on screen so previews
+  // that no longer cover their (possibly wider) box get a sharp render.
+  useEffect(() => {
+    if (!contentsOpen || contentsTab !== "pages") return;
+    const wanted = Array.from(thumbVisibleRef.current).sort((a, b) => a - b);
+    const stale = wanted.some((index) => {
+      const cached = thumbCacheRef.current.get(index);
+      return !cached || cached.renderWidth < thumbNeededWidth(index);
+    });
+    if (!stale) return;
+    thumbQueueRef.current = wanted;
+    thumbPumpRef.current();
+  }, [contentsWidth, contentsOpen, contentsTab, thumbNeededWidth]);
 
   // Render thumbnails only for cards that are actually visible inside the
   // sidebar's own scroll container.
@@ -962,7 +1063,7 @@ function App() {
       thumbVisibleRef.current = new Set();
       thumbQueueRef.current = [];
     };
-  }, [doc, contentsOpen, contentsTab]);
+  }, [doc, contentsOpen, contentsTab, thumbSize, contentsWidth]);
 
   // Opening the Pages tab jumps to the thumbnail of the page being read.
   useLayoutEffect(() => {
@@ -981,12 +1082,12 @@ function App() {
     } else if (cardRect.bottom > rootRect.bottom - margin) {
       root.scrollTop += cardRect.bottom - rootRect.bottom + margin;
     }
-  }, [doc, contentsOpen, contentsTab]);
+  }, [doc, contentsOpen, contentsTab, thumbSize]);
 
   useEffect(
     () => () => {
-      for (const url of thumbCacheRef.current.values()) {
-        URL.revokeObjectURL(url);
+      for (const entry of thumbCacheRef.current.values()) {
+        URL.revokeObjectURL(entry.url);
       }
       thumbCacheRef.current.clear();
     },
@@ -1801,8 +1902,8 @@ function App() {
         thumbQueueRef.current = [];
         thumbVisibleRef.current = new Set();
         thumbFailedRef.current.clear();
-        for (const url of thumbCacheRef.current.values()) {
-          URL.revokeObjectURL(url);
+        for (const entry of thumbCacheRef.current.values()) {
+          URL.revokeObjectURL(entry.url);
         }
         thumbCacheRef.current.clear();
         setThumbVersion((version) => version + 1);
@@ -1881,17 +1982,17 @@ function App() {
   let findStatusText = "";
   if (findQuery.trim().length > 0) {
     if (findNoText) {
-      findStatusText = "text পাওয়া যায়নি";
+      findStatusText = "no text found";
     } else if (findPhase === "searching") {
       findStatusText =
         findMatches.length > 0
           ? `${findCurrent + 1} / ${findMatches.length}…`
-          : "খুঁজছে…";
+          : "Searching…";
     } else if (findPhase === "done") {
       findStatusText =
         findMatches.length > 0
           ? `${findCurrent + 1} / ${findMatches.length}`
-          : "কোনো match নেই";
+          : "No matches";
     }
   }
 
@@ -2124,24 +2225,52 @@ function App() {
               >
                 {contentsTab === "contents" ? (
                   outline.length === 0 ? (
-                    <p className="contents-empty">এই PDF-এ contents নেই</p>
+                    <p className="contents-empty">This PDF has no contents</p>
                   ) : (
                     <OutlineList items={outline} depth={0} onSelect={handleOutlineSelect} />
                   )
                 ) : (
-                  <div className="thumb-grid">
-                    {doc.info.pages.map((info, index) => (
-                      <PageThumb
-                        key={index}
-                        pageIndex={index}
-                        info={info}
-                        rotation={rotation}
-                        url={thumbCacheRef.current.get(index) ?? null}
-                        active={currentPage === index + 1}
-                        onSelect={handleThumbSelect}
-                      />
-                    ))}
-                  </div>
+                  <>
+                    <div
+                      className="thumb-size-bar"
+                      role="group"
+                      aria-label="Thumbnail size"
+                    >
+                      <span className="thumb-size-label">Thumbnail</span>
+                      {(Object.keys(THUMB_SIZES) as ThumbSize[]).map((size) => (
+                        <button
+                          key={size}
+                          type="button"
+                          className={`contents-tab thumb-size-button${thumbSize === size ? " contents-tab--active" : ""}`}
+                          aria-pressed={thumbSize === size}
+                          title={THUMB_SIZE_TITLES[size]}
+                          onClick={() => setThumbSize(size)}
+                        >
+                          {THUMB_SIZE_LABELS[size]}
+                        </button>
+                      ))}
+                    </div>
+                    <div
+                      className="thumb-grid"
+                      style={
+                        {
+                          "--thumb-col-width": `${THUMB_SIZES[thumbSize]}px`,
+                        } as CSSProperties
+                      }
+                    >
+                      {doc.info.pages.map((info, index) => (
+                        <PageThumb
+                          key={index}
+                          pageIndex={index}
+                          info={info}
+                          rotation={rotation}
+                          url={thumbCacheRef.current.get(index)?.url ?? null}
+                          active={currentPage === index + 1}
+                          onSelect={handleThumbSelect}
+                        />
+                      ))}
+                    </div>
+                  </>
                 )}
               </div>
               <div

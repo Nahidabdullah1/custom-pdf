@@ -549,14 +549,34 @@ body {
   background-color: #6cb6ff;
 }
 
-/* Contents > Pages: small lazy page previews, page number below. */
+/* Contents > Pages: lazy page previews, page number below. The column
+   width is the size the user picked (set inline as --thumb-col-width);
+   widening the pane only adds columns — a column never grows past it. */
 .contents-body--pages {
-  padding: 10px 10px 24px;
+  padding: 6px 10px 24px;
+}
+
+.thumb-size-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.thumb-size-label {
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 12px;
+  margin-right: 4px;
+  white-space: nowrap;
+}
+
+.thumb-size-button {
+  padding: 4px 8px;
 }
 
 .thumb-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  grid-template-columns: repeat(auto-fill, var(--thumb-col-width, 118px));
   gap: 10px;
   align-items: start;
 }
@@ -673,6 +693,7 @@ body {
 .contents-tab:focus-visible,
 .contents-close:focus-visible,
 .thumb-card:focus-visible,
+.thumb-size-button:focus-visible,
 .find-nav:focus-visible,
 .find-close:focus-visible {
   outline: 2px solid #6cb6ff;
