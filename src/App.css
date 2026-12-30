@@ -243,7 +243,9 @@ body {
   width: max-content;
   min-width: 100%;
   min-height: 100%;
-  padding: 84px 24px 108px;
+  /* No horizontal padding: a row that fits the viewer must not create a
+     horizontal scrollbar; Fit page/Fit width already leave PAGE_SIDE_PADDING. */
+  padding: 84px 0 108px;
   box-sizing: border-box;
 }
 

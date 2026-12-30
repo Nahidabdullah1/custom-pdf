@@ -684,26 +684,22 @@ function App() {
     const targetRect = target.getBoundingClientRect();
     if (targetRect.width <= 0 || targetRect.height <= 0) return;
 
-    const targetLeft = targetRect.left - rootRect.left + root.scrollLeft;
+    const row = (page.closest(".page-row") as HTMLElement | null) ?? page;
+    const rowWidth = row.getBoundingClientRect().width;
     const targetTop = targetRect.top - rootRect.top + root.scrollTop;
-    const desiredLeft = anchor.viewX - anchor.relX * targetRect.width;
-    const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
     const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
 
-    if (maxLeft > 0) {
-      // The target is wider than the viewport: normal horizontal scrolling
-      // can keep the anchor point in place.
-      root.scrollLeft = clamp(targetLeft - desiredLeft, 0, maxLeft);
+    if (rowWidth <= root.clientWidth) {
+      // The whole row fits the viewer: always keep it exactly centred and
+      // leave no horizontal scroll range, even when zooming around the cursor.
+      root.scrollLeft = 0;
     } else {
-      // A target narrower than the viewport is centred by flex layout and has
-      // no scroll range. Nudge it sideways (without letting it leave the
-      // viewport) so the anchor point stays in place.
-      const naturalLeft = targetRect.left - rootRect.left;
-      const maxTargetLeft = Math.max(0, root.clientWidth - targetRect.width);
-      const nudge = clamp(desiredLeft, 0, maxTargetLeft) - naturalLeft;
-      if (Math.abs(nudge) > 0.05) {
-        stack.style.transform = `translateX(${nudge}px)`;
-      }
+      // The row is wider than the viewer: normal horizontal scrolling keeps
+      // the cursor point anchored, as before.
+      const targetLeft = targetRect.left - rootRect.left + root.scrollLeft;
+      const desiredLeft = anchor.viewX - anchor.relX * targetRect.width;
+      const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
+      root.scrollLeft = clamp(targetLeft - desiredLeft, 0, maxLeft);
     }
 
     root.scrollTop = clamp(

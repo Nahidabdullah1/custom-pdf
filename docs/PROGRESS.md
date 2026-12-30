@@ -266,3 +266,23 @@
 - সমস্যা/প্রশ্ন:
   - 942-page PDF-টির page-গুলোর মাপ সামান্য ভিন্ন (mixed page size); তাই two-page `Fit width`-এ কিছু row প্রায় ৮px চওড়া হয়ে ছোট অনুভূমিক scrollbar তৈরি করে। এটি rotate-এর bug নয় — Fit width এখন বর্তমান row-এর মাপ ধরে হিসাব করে; rotate-এর কোণে কোনো overlap/clipping নেই। চাইলে আলাদা step-এ পুরো document-এর সবচেয়ে চওড়া page ধরে fit করা যাবে।
   - Temp debug scripts repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। App test-এর জন্য খোলা রেখেছি।
+
+## Step 9 fix — Zoom out-এ auto-centre (2026-12-31)
+
+- Status: Done (self-test সম্পন্ন; Nahid-এর আসল mouse/touchpad-এ দেখে নেওয়া বাকি)
+- কী করলাম:
+  - **আসল সমস্যা**: zoom করার পর anchor হিসাব করার সময় page/row viewport-এর চেয়ে ছোট হলেও horizontal nudge (`translateX`) বা বাঁয়ে/ডানে সরে থাকত; আর `.pages-stack`-এর ২৪px পাশের padding-এর কারণে row window-এ ফিট করলেও horizontal scrollbar আসতে পারত। ফলে zoom out করলে page একদিকে সরে থাকত, দু-আঙুল swipe/Shift+scroll করে মাঝে আনতে হত।
+  - **Fix (`src/App.tsx`)**: zoom-এর পর পুরো row-এর width viewer-এর `clientWidth`-এর চেয়ে ছোট বা সমান হলে এখন `scrollLeft = 0` এবং কোনো horizontal nudge নয় — row সবসময় ঠিক মাঝখানে। row viewer-এর চেয়ে বড় হলেই কেবল আগের মতো cursor-এর জায়গা ধরে horizontal scroll হিসাব হয়। Vertical anchor আগের মতোই থাকে।
+  - **Fix (`src/App.css`)**: `.pages-stack`-এর horizontal padding 0 করা হয়েছে (উপরে/নিচে আগের মতোই 84px/108px)। Fit page/Fit width-এর হিসাব আগের মতোই ৪৮px side space রেখে zoom বের করে, তাই Fit-এর চেহারা বদলায়নি; কিন্তু এখন ফিট করা row কখনো padding-এর কারণে horizontal scrollbar বানায় না।
+- Test:
+  - `npm run build`: pass (tsc + vite)। `cargo test`: exit code 0 — 1 passed, 1 ignored।
+  - তিনটি PDF-এ ৪টি rotation (0/90/180/270°) × single/two-page সব মিলিয়ে যাচাই — সবগুলো pass:
+    - **15-page landscape `Lecture_4.pdf`**, **136-page `DOC-20250217-WA0007.pdf`**, **942-page portrait `CN Shankar Rao ...pdf`**।
+    - প্রতিটি অবস্থায় `Fit page` ও `Fit width`: active mode ঠিক আছে, row viewer-এ ফিট, ঠিক মাঝখানে, `scrollLeft = 0`, কোনো horizontal overflow নেই, `surface` frame-এর ভেতরে ও page overlap নেই।
+    - toolbar `+`/`−` ধাপে ধাপে zoom in ও zoom out: row ফিট হলে প্রতিবারই centered + horizontal scrollbar নেই; row বড় হলে তবেই horizontal scroll range আছে।
+    - আসল `Ctrl+wheel` (cursor anchor) দিয়ে zoom out: row বড় থাকা অবস্থায় cursor-এর page point cursor-এর জায়গাতেই থাকে; zoom out করে row ফিট হওয়ার সাথে সাথেই auto-centered, `scrollLeft = 0`, horizontal scrollbar নেই; আরও zoom out করলেও centered থাকে।
+    - বড় এক ধাক্কায় wheel zoom out, toolbar `−`, এবং wide অবস্থা থেকে fit-এ ফেরা — সব ক্ষেত্রেই centered ও scrollbar নেই। Single ও two-page, rotate করা অবস্থাসহ সব ক্ষেত্রে।
+  - Bonus: 942-page mixed-page-size PDF-এ আগের two-page `Fit width`-এর ~৮px horizontal overflow-ও এখন নেই — সব row viewer-এর ভেতরে centered থাকছে।
+- সমস্যা/প্রশ্ন:
+  - Row viewer-এর চেয়ে বড় হলে zoom-এ cursor anchor আগের মতোই (scroll একদম প্রান্তে থাকলে স্বাভাবিকভাবে clamp হয়)।
+  - Temp test scripts repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। Commit/push-এর পর পরিষ্কার app test-এর জন্য খোলা রাখা হয়েছে।
