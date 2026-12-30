@@ -32,6 +32,12 @@ export type RenderedPage = {
   url: string;
 };
 
+export type FindHighlight = {
+  /** Normalized [x, y, width, height] boxes in unrotated page space. */
+  rects: [number, number, number, number][];
+  current: boolean;
+};
+
 type RefLike<T> = { current: T };
 
 type PageViewProps = {
@@ -43,6 +49,7 @@ type PageViewProps = {
   rotation: number;
   rendered: RenderedPage | null;
   mountCanvas: boolean;
+  highlights?: FindHighlight[];
   tool: Tool;
   inkEnabled: boolean;
   inkVersion: number;
@@ -75,6 +82,7 @@ function PageViewComponent({
   rotation,
   rendered,
   mountCanvas,
+  highlights,
   tool,
   inkEnabled,
   inkVersion,
@@ -348,6 +356,24 @@ function PageViewComponent({
           />
         ) : (
           <div className="page-placeholder" aria-label={`Page ${pageIndex + 1} placeholder`} />
+        )}
+        {highlights && highlights.length > 0 && (
+          <div className="find-highlights" aria-hidden="true">
+            {highlights.map((highlight, matchIndex) =>
+              highlight.rects.map((rect, rectIndex) => (
+                <div
+                  key={`${matchIndex}-${rectIndex}`}
+                  className={`find-highlight${highlight.current ? " find-highlight--current" : ""}`}
+                  style={{
+                    left: `${rect[0] * 100}%`,
+                    top: `${rect[1] * 100}%`,
+                    width: `${rect[2] * 100}%`,
+                    height: `${rect[3] * 100}%`,
+                  }}
+                />
+              )),
+            )}
+          </div>
         )}
         {mountCanvas && (
           <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />

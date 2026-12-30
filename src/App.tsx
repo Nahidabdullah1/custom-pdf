@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { PageView } from "./PageView";
-import type { PdfInfo, RenderedPage } from "./PageView";
+import type { FindHighlight, PdfInfo, RenderedPage } from "./PageView";
 import type { Stroke, Tool } from "./ink";
 import "./App.css";
 
@@ -63,6 +63,65 @@ type PendingAnchor = {
   viewX: number;
   viewY: number;
 };
+
+type OutlineItem = {
+  title: string;
+  page: number | null;
+  children: OutlineItem[];
+};
+
+type SearchRect = [number, number, number, number];
+
+type SearchMatchResult = {
+  rects: SearchRect[];
+};
+
+type PageSearchResult = {
+  page: number;
+  has_text: boolean;
+  matches: SearchMatchResult[];
+};
+
+type FindMatch = {
+  page: number;
+  rects: SearchRect[];
+};
+
+type FindPhase = "idle" | "searching" | "done";
+
+function OutlineList({
+  items,
+  depth,
+  onSelect,
+}: {
+  items: OutlineItem[];
+  depth: number;
+  onSelect: (page: number) => void;
+}) {
+  return (
+    <>
+      {items.map((item, index) => (
+        <div className="contents-node" key={`${depth}-${index}-${item.title}`}>
+          <button
+            type="button"
+            className="contents-item"
+            style={{ paddingLeft: `${12 + depth * 14}px` }}
+            disabled={item.page === null}
+            title={item.title || "(শিরোনাম নেই)"}
+            onClick={() => {
+              if (item.page !== null) onSelect(item.page);
+            }}
+          >
+            {item.title || "(শিরোনাম নেই)"}
+          </button>
+          {item.children.length > 0 && (
+            <OutlineList items={item.children} depth={depth + 1} onSelect={onSelect} />
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -126,6 +185,14 @@ function App() {
   const [toolbarOpen, setToolbarOpen] = useState(true);
   const [pageInput, setPageInput] = useState("1");
   const [, setCacheVersion] = useState(0);
+  const [outline, setOutline] = useState<OutlineItem[]>([]);
+  const [contentsOpen, setContentsOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findMatches, setFindMatches] = useState<FindMatch[]>([]);
+  const [findCurrent, setFindCurrent] = useState(-1);
+  const [findPhase, setFindPhase] = useState<FindPhase>("idle");
+  const [findNoText, setFindNoText] = useState(false);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stackRef = useRef<HTMLDivElement | null>(null);
@@ -167,6 +234,13 @@ function App() {
   const historyRef = useRef<HistoryEntry[]>([]);
   const drawingRef = useRef(false);
   const inkEnabledRef = useRef(true);
+
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+  const findMatchesRef = useRef<FindMatch[]>([]);
+  const findCurrentRef = useRef(-1);
+  const searchGenRef = useRef(0);
+  // Per-open-document knowledge of which pages contain extractable text.
+  const pageHasTextRef = useRef<Map<number, boolean>>(new Map());
 
   const pageCount = doc?.info.page_count ?? 0;
 
@@ -878,6 +952,59 @@ function App() {
     [handleScroll, topInStack],
   );
 
+  // Bring a search match into view. The page surface is rotated around its
+  // centre, so rotate the match's centre offset into frame space first.
+  const scrollToMatch = useCallback(
+    (match: FindMatch) => {
+      const root = scrollRef.current;
+      const el = pageElsRef.current[match.page];
+      if (!root || !el) return;
+      const surface = el.querySelector<HTMLElement>(".page-surface");
+      const rect = match.rects[0];
+      if (!surface || !rect) {
+        scrollToPage(match.page + 1);
+        return;
+      }
+
+      const surfaceWidth = surface.clientWidth;
+      const surfaceHeight = surface.clientHeight;
+      if (surfaceWidth <= 0 || surfaceHeight <= 0) {
+        scrollToPage(match.page + 1);
+        return;
+      }
+      const centerX = rect[0] + rect[2] / 2;
+      const centerY = rect[1] + rect[3] / 2;
+      const dx = (centerX - 0.5) * surfaceWidth;
+      const dy = (centerY - 0.5) * surfaceHeight;
+      const radians = (rotationRef.current * Math.PI) / 180;
+      const rotatedX = dx * Math.cos(radians) - dy * Math.sin(radians);
+      const rotatedY = dx * Math.sin(radians) + dy * Math.cos(radians);
+
+      const rootRect = root.getBoundingClientRect();
+      const frameRect = el.getBoundingClientRect();
+      const pointClientX = frameRect.left + frameRect.width / 2 + rotatedX;
+      const pointClientY = frameRect.top + frameRect.height / 2 + rotatedY;
+
+      const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+      const desiredY = rootRect.top + root.clientHeight * 0.38;
+      root.scrollTop = clamp(
+        root.scrollTop + (pointClientY - desiredY),
+        0,
+        maxTop,
+      );
+
+      const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
+      const desiredX = rootRect.left + root.clientWidth / 2;
+      root.scrollLeft = clamp(
+        root.scrollLeft + (pointClientX - desiredX),
+        0,
+        maxLeft,
+      );
+      handleScroll();
+    },
+    [handleScroll, scrollToPage],
+  );
+
   const commitPageInput = useCallback(() => {
     const parsed = Number.parseInt(pageInput, 10);
     const page = clamp(
@@ -894,6 +1021,193 @@ function App() {
   useEffect(() => {
     if (!pageInputFocusedRef.current) setPageInput(String(currentPage));
   }, [currentPage]);
+
+  const closeFind = useCallback(() => {
+    searchGenRef.current += 1;
+    findMatchesRef.current = [];
+    findCurrentRef.current = -1;
+    setFindOpen(false);
+    setFindQuery("");
+    setFindMatches([]);
+    setFindCurrent(-1);
+    setFindPhase("idle");
+    setFindNoText(false);
+  }, []);
+
+  const handleOpenFind = useCallback(() => {
+    setToolbarOpen(true);
+    setFindOpen(true);
+    window.requestAnimationFrame(() => {
+      const input = findInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    });
+  }, []);
+
+  const stepMatch = useCallback(
+    (delta: 1 | -1) => {
+      const matches = findMatchesRef.current;
+      if (matches.length === 0) return;
+      const current = findCurrentRef.current;
+      const next =
+        current < 0
+          ? delta > 0
+            ? 0
+            : matches.length - 1
+          : (current + delta + matches.length) % matches.length;
+      findCurrentRef.current = next;
+      setFindCurrent(next);
+      scrollToMatch(matches[next]);
+    },
+    [scrollToMatch],
+  );
+
+  // Search runs page by page in the background, yielding between pages so
+  // rendering and UI input stay responsive on large documents. Results from
+  // an older query (or an older document) are discarded.
+  useEffect(() => {
+    const generation = ++searchGenRef.current;
+    const query = findQuery.trim();
+    const pageCountNow = doc?.info.page_count ?? 0;
+
+    if (!doc || !findOpen || query.length === 0 || pageCountNow === 0) {
+      findMatchesRef.current = [];
+      findCurrentRef.current = -1;
+      setFindMatches((prev) => (prev.length === 0 ? prev : []));
+      setFindCurrent(-1);
+      setFindPhase("idle");
+      setFindNoText(false);
+      return;
+    }
+
+    const docGeneration = doc.key;
+    const pageText = pageHasTextRef.current;
+    let allKnownTextless = pageText.size >= pageCountNow;
+    if (allKnownTextless) {
+      for (let index = 0; index < pageCountNow; index++) {
+        if (pageText.get(index) !== false) {
+          allKnownTextless = false;
+          break;
+        }
+      }
+    }
+    if (allKnownTextless) {
+      findMatchesRef.current = [];
+      findCurrentRef.current = -1;
+      setFindMatches([]);
+      setFindCurrent(-1);
+      setFindNoText(true);
+      setFindPhase("done");
+      return;
+    }
+
+    findMatchesRef.current = [];
+    findCurrentRef.current = -1;
+    setFindMatches([]);
+    setFindCurrent(-1);
+    setFindNoText(false);
+    setFindPhase("searching");
+
+    const collected: FindMatch[] = [];
+    let cancelled = false;
+    let firstFound = false;
+    let lastFlush = 0;
+
+    const flush = () => {
+      if (cancelled || searchGenRef.current !== generation) return;
+      const snapshot = collected.slice();
+      findMatchesRef.current = snapshot;
+      setFindMatches(snapshot);
+    };
+
+    // Start at the page the reader is looking at, then continue forward and
+    // wrap around; the first match appears quickly even in the middle of a
+    // large document. All pages are still searched for the total count.
+    const startIndex = clamp(currentPageRef.current - 1, 0, pageCountNow - 1);
+
+    void (async () => {
+      for (let step = 0; step < pageCountNow; step++) {
+        const index = (startIndex + step) % pageCountNow;
+        if (cancelled || searchGenRef.current !== generation) return;
+        if (pageText.get(index) === false) continue;
+
+        let result: PageSearchResult;
+        try {
+          result = await invoke<PageSearchResult>("search_page", { index, query });
+        } catch (err) {
+          if (cancelled || searchGenRef.current !== generation) return;
+          console.error(`search_page[${index}] failed:`, err);
+          continue;
+        }
+        if (
+          cancelled ||
+          searchGenRef.current !== generation ||
+          docIdRef.current !== docGeneration
+        ) {
+          return;
+        }
+
+        pageText.set(index, result.has_text);
+        if (result.matches.length === 0) continue;
+
+        for (const match of result.matches) {
+          collected.push({ page: index, rects: match.rects });
+        }
+        const now = performance.now();
+        if (!firstFound) {
+          firstFound = true;
+          lastFlush = now;
+          findCurrentRef.current = 0;
+          setFindCurrent(0);
+          flush();
+          scrollToMatch(collected[0]);
+        } else if (now - lastFlush >= 100) {
+          lastFlush = now;
+          flush();
+        }
+      }
+      if (
+        cancelled ||
+        searchGenRef.current !== generation ||
+        docIdRef.current !== docGeneration
+      ) {
+        return;
+      }
+
+      if (findMatchesRef.current.length !== collected.length) flush();
+      let hasAnyText = false;
+      for (let index = 0; index < pageCountNow; index++) {
+        if (pageText.get(index) !== false) {
+          hasAnyText = true;
+          break;
+        }
+      }
+      setFindNoText(!hasAnyText);
+      setFindPhase("done");
+      if (collected.length > 0 && findCurrentRef.current < 0) {
+        findCurrentRef.current = 0;
+        setFindCurrent(0);
+        scrollToMatch(collected[0]);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [doc, findOpen, findQuery, scrollToMatch]);
+
+  const handleOutlineSelect = useCallback(
+    (page: number) => {
+      scrollToPage(page + 1);
+    },
+    [scrollToPage],
+  );
+
+  const toggleContents = useCallback(() => {
+    setContentsOpen((open) => !open);
+  }, []);
 
 
   // Recalculate Fit page/Fit width whenever the viewer or the page layout
@@ -1009,10 +1323,21 @@ function App() {
     };
   }, [doc, captureAnchorAt, changeZoom, cancelPendingWheelZoom]);
 
-  // Esc toggles drawing on/off; Ctrl+0 resets zoom; PageUp/PageDown/arrows
-  // scroll the viewer.
+  // Esc closes Find first, otherwise toggles drawing on/off; Ctrl+F opens
+  // Find; Ctrl+0 resets zoom; PageUp/PageDown/arrows scroll the viewer.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "f"
+      ) {
+        if (!doc) return;
+        e.preventDefault();
+        handleOpenFind();
+        return;
+      }
+
       if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
@@ -1029,6 +1354,10 @@ function App() {
 
       if (e.key === "Escape") {
         e.preventDefault();
+        if (findOpen) {
+          closeFind();
+          return;
+        }
         const next = !inkEnabledRef.current;
         inkEnabledRef.current = next;
         setInkEnabled(next);
@@ -1070,7 +1399,15 @@ function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cancelPendingWheelZoom, captureViewportCenterAnchor, changeZoom]);
+  }, [
+    cancelPendingWheelZoom,
+    captureViewportCenterAnchor,
+    changeZoom,
+    closeFind,
+    doc,
+    findOpen,
+    handleOpenFind,
+  ]);
 
   const handleStrokeCommitted = useCallback((pageIndex: number, stroke: Stroke) => {
     const list = strokesByPageRef.current.get(pageIndex);
@@ -1122,6 +1459,17 @@ function App() {
       try {
         const info = await invoke<PdfInfo>("open_pdf", { path: selected });
         console.log(`open_pdf: ${info.page_count} pages`);
+
+        let nextOutline: OutlineItem[] = [];
+        try {
+          nextOutline = await invoke<OutlineItem[]>("get_outline");
+        } catch (outlineErr) {
+          console.error("get_outline failed:", outlineErr);
+        }
+
+        closeFind();
+        setOutline(nextOutline);
+        pageHasTextRef.current = new Map();
 
         const nextId = docIdRef.current + 1;
         docIdRef.current = nextId;
@@ -1186,6 +1534,38 @@ function App() {
     return result;
   }, [doc, pageView]);
 
+  const findHighlightsByPage = useMemo(() => {
+    const map = new Map<number, FindHighlight[]>();
+    if (!findOpen) return map;
+    findMatches.forEach((match, index) => {
+      const highlight: FindHighlight = {
+        rects: match.rects,
+        current: index === findCurrent,
+      };
+      const list = map.get(match.page);
+      if (list) list.push(highlight);
+      else map.set(match.page, [highlight]);
+    });
+    return map;
+  }, [findOpen, findMatches, findCurrent]);
+
+  let findStatusText = "";
+  if (findQuery.trim().length > 0) {
+    if (findNoText) {
+      findStatusText = "text পাওয়া যায়নি";
+    } else if (findPhase === "searching") {
+      findStatusText =
+        findMatches.length > 0
+          ? `${findCurrent + 1} / ${findMatches.length}…`
+          : "খুঁজছে…";
+    } else if (findPhase === "done") {
+      findStatusText =
+        findMatches.length > 0
+          ? `${findCurrent + 1} / ${findMatches.length}`
+          : "কোনো match নেই";
+    }
+  }
+
   // Fall back to the newest cached image of the same page while the sharp
   // image for the new zoom is being rendered. Old images stretch temporarily.
   const displayScaleKey = formatScale(deviceScaleForZoom(zoom));
@@ -1240,6 +1620,22 @@ function App() {
                   title="Open a PDF"
                 >
                   {busy ? "Opening…" : "Open PDF"}
+                </button>
+                <button
+                  className="toolbar-button"
+                  aria-pressed={contentsOpen}
+                  onClick={toggleContents}
+                  title="Show document contents"
+                >
+                  Contents
+                </button>
+                <button
+                  className="toolbar-button"
+                  aria-pressed={findOpen}
+                  onClick={handleOpenFind}
+                  title="Find in PDF (Ctrl+F)"
+                >
+                  Find
                 </button>
               </div>
 
@@ -1347,6 +1743,83 @@ function App() {
             </div>
           </div>
 
+          {doc && contentsOpen && (
+            <aside className="contents-pane" aria-label="Contents">
+              <div className="contents-header">
+                <span className="contents-title">Contents</span>
+                <button
+                  type="button"
+                  className="contents-close"
+                  onClick={() => setContentsOpen(false)}
+                  aria-label="Close contents"
+                  title="Close contents"
+                >
+                  ×
+                </button>
+              </div>
+              <div className="contents-body">
+                {outline.length === 0 ? (
+                  <p className="contents-empty">এই PDF-এ contents নেই</p>
+                ) : (
+                  <OutlineList items={outline} depth={0} onSelect={handleOutlineSelect} />
+                )}
+              </div>
+            </aside>
+          )}
+
+          {doc && findOpen && (
+            <div className="find-bar" role="search" aria-label="Find in PDF">
+              <input
+                ref={findInputRef}
+                className="find-input"
+                value={findQuery}
+                placeholder="Find in PDF"
+                aria-label="Find in PDF"
+                spellCheck={false}
+                onChange={(e) => setFindQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    stepMatch(e.shiftKey ? -1 : 1);
+                  }
+                }}
+              />
+              <span className="find-status" aria-live="polite">
+                {findStatusText}
+              </span>
+              <button
+                type="button"
+                className="toolbar-icon find-nav"
+                onClick={() => stepMatch(-1)}
+                disabled={findMatches.length === 0}
+                aria-label="Previous match"
+                title="Previous match (Shift+Enter)"
+              >
+                ↑
+              </button>
+              <button
+                type="button"
+                className="toolbar-icon find-nav"
+                onClick={() => stepMatch(1)}
+                disabled={findMatches.length === 0}
+                aria-label="Next match"
+                title="Next match (Enter)"
+              >
+                ↓
+              </button>
+              <button
+                type="button"
+                className="toolbar-icon find-close"
+                onClick={closeFind}
+                aria-label="Close find"
+                title="Close (Esc)"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           {error && <p className="error error--floating">{error}</p>}
 
           <div className="ink-actions">
@@ -1395,6 +1868,11 @@ function App() {
                         rotation={rotation}
                         rendered={renderedForPage(index)}
                         mountCanvas={visibleSet.has(index)}
+                        highlights={
+                          visibleSet.has(index)
+                            ? findHighlightsByPage.get(index)
+                            : undefined
+                        }
                         tool={tool}
                         inkEnabled={inkEnabled}
                         inkVersion={inkVersion}

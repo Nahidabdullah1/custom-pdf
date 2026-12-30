@@ -286,3 +286,41 @@
 - সমস্যা/প্রশ্ন:
   - Row viewer-এর চেয়ে বড় হলে zoom-এ cursor anchor আগের মতোই (scroll একদম প্রান্তে থাকলে স্বাভাবিকভাবে clamp হয়)।
   - Temp test scripts repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। Commit/push-এর পর পরিষ্কার app test-এর জন্য খোলা রাখা হয়েছে।
+
+## Step 9.5 — Contents ও Find (2026-12-31)
+
+- Status: Done (self-test সম্পন্ন; Nahid-এর আসল mouse/keyboard-এ একবার দেখে নেওয়া বাকি)
+- কী করলাম:
+  - **Contents (outline/bookmark pane)**:
+    - Backend-এ `get_outline` command যোগ করা হয়েছে — PDF-এর bookmark tree (title, zero-based target page, children) পাঠায়; bookmark-এর `/Dest` বা local-destination action দুটো থেকেই page বের করে, বাইরের/অবৈধ link-এর জন্য page `null` (disabled দেখায়)।
+    - Toolbar-এর বাঁয়ে `Open PDF`-এর পাশে `Contents` button (active হলে হলুদ, `aria-pressed`)। চাপলে বাঁ দিকে fixed overlay pane খোলে — toolbar-এর নিচ থেকে নিচ পর্যন্ত, নিজে scrollable, গভীরতা অনুযায়ী indent করা bookmark তালিকা। উপরে `×` দিয়ে বা আবার toolbar button-এ চেপে বন্ধ করা যায়। Pane overlay বলে page layout/scroll একটুও নড়ে না; bookmark-এ click করলে সেই page-এ scroll করে (pane খোলা থাকে)।
+    - Outline না থাকলে pane-এ লেখা: `এই PDF-এ contents নেই`।
+  - **Find (Ctrl+F / toolbar button)**:
+    - Toolbar-এ `Find` button এবং `Ctrl+F` (Ctrl/Cmd+F) — ছোট floating find box (উপরে মাঝখানে) খোলে, input-এ focus যায়; toolbar auto-hide হলেও input-এ typing-এর সময় লুকায় না।
+    - Backend-এ `search_page(index, query)` command — PDFium text search (case-insensitive) দিয়ে ওই page-এর সব match ও প্রতি match-এর normalized highlight rect (`[x, y, w, h]`, 0..1, CSS top-left ভিত্তিক) দেয়; সাথে page-এ text আছে কি না জানায়।
+    - Frontend এক page করে পেছনে পেছনে খুঁজে (প্রতি page আলাদা async command, PDFium render-এর সাথে interleave হয়), তাই বড় PDF-এও UI আটকায় না। খোঁজা শুরু হয় বর্তমান page থেকে, এরপর সামনে ও শেষে গিয়ে আবার শুরুতে ঘোরে — প্রথম match দ্রুত পাওয়া যায়; পুরো PDF-এর সব page দেখে মোট match সংখ্যা দেখায় (`3 / 24`, খোঁজার সময় `…` সহ interim count)। Query বদলালে/নতুন PDF খুললে পুরোনো scan বাতিল হয়; scanned PDF-এর text-নেই এমন page মনে রাখে যাতে পরের query-তে দ্রুত skip হয়।
+    - Match গুলো page-এ হলুদ highlight, আর বর্তমান match কমলা; বর্তমান match page/scroll-এ দেখা যায় (rotation-সহ হিসাব করা)। `Enter`/নিচের `↓` button → পরের match, `Shift+Enter`/উপরের `↑` button → আগের match; শেষে গিয়ে আবার প্রথমে ঘোরে।
+    - `Esc` (বা `×`) চাপলে Find box বন্ধ ও সব highlight মুছে যায়; Find খোলা থাকলে প্রথম `Esc` শুধু Find বন্ধ করে, drawing on/off toggle করে না — Find বন্ধ থাকলে আগের মতোই `Esc` drawing toggle করে। `Ctrl+F` ছাড়া toolbar-এর `Find` button দিয়েও খোলা যায়।
+    - Scanned/text-না-থাকা PDF-এ `text পাওয়া যায়নি` দেখায়; app আটকায় না বা error দেয় না।
+  - **Highlight layer (`src/PageView.tsx`, `src/App.css`)**: `.page-surface`-এর ভেতরেই image-এর পরে, ink canvas-এর আগে absolute percentage-positioned highlight layer — তাই zoom, rotation (0/90/180/270°), single/two-page সবক্ষেত্রেই highlight নিজে থেকে ঠিক জায়গায় বসে; `pointer-events: none` বলে pen/highlighter আটকায় না।
+  - **Pen/Highlighter**: আগের মতোই অপরিবর্তিত; নতুন layer বা pane কিছুই আটকায় না।
+- Test:
+  - `npm run build`: pass (tsc + vite)। `cargo test`: exit code 0 — 2 passed, 1 ignored (নতুন unit test-এ bookmark tree/sublist, bookmark destination, text search rect, match না থাকা, invalid page index যাচাই হয়)।
+  - **Outline আছে এমন PDF — 15-page `Lecture_4.pdf`**:
+    - `Contents` চাপলে pane খোলে, ১৫টি slide bookmark ঠিক নামসহ দেখা যায়; `Slide 12: Importance of Material Balance Model`-এ click করলে page box `12` ও page 12-এ scroll (scrollTop 6264)। Pane বন্ধ করার পর scrollTop 6264-ই থাকে — page লাফায় না।
+    - Outline তালিকার বাইরের `×` ও toolbar toggle দুটোতেই খোলা/বন্ধ কাজ করে।
+  - **Outline নেই এমন PDF**: 136-page scanned `DOC-20250217-WA0007.pdf` ও 942-page `CN Shankar Rao Principles of Sociology-Atun.pdf` — দুটোতেই pane-এ `এই PDF-এ contents নেই` দেখায়, কোনো bookmark item নেই।
+  - **Find — `Lecture_4.pdf`**:
+    - `Ctrl+F` ও toolbar `Find` দুটোতেই box খোলে/focus যায়; `environment` লিখে ২৪টি match (`1 / 24`); `Enter`/`↓`-এ 1→2→3→…, `Shift+Enter`/`↑`-এ পিছনে ও ১-এর আগে শেষ match-এ wrap, শেষ থেকে `↓`-এ আবার ১-এ wrap — page box ও highlight current ঠিকঠাক বদলায়।
+    - `Importance` search-এ unique match; 0°/90°/270° rotation, 150% zoom ও two-page view-এ screenshot-সহ যাচাই — highlight প্রতিবারই `Importance` লেখার ঠিক উপরে বসেছে, current match কমলা ও বাকি গুলো হলুদ। Zoom/rotation/two-page বদলালেও highlight জায়গা হারায়নি।
+    - `Esc` চাপলে box বন্ধ, highlight 0টি, drawing status আগের মতোই থাকে (`Drawing: on`); Find বন্ধ অবস্থায় পরের `Esc`-এ `Drawing: off` — আগের behavior ঠিক আছে।
+    - `Clear`/`Undo` ও Pen/Highlighter: Find highlight থাকা/না থাকা অবস্থায় Pen ও Highlighter দুটোতেই আঁকা গেছে (canvas-এ painted pixel 2515 → 22241); আগের মতোই কাজ করে।
+  - **Scanned PDF — 136-page `DOC-20250217-WA0007.pdf`**: Find-এ `test` লিখলে অল্প সময়েই `text পাওয়া যায়নি` দেখায়, app স্বাভাবিক থাকে; `Contents`-এ `এই PDF-এ contents নেই`।
+  - **বড় PDF — 942-page `CN Shankar Rao ...pdf`**:
+    - `sociology` লিখে প্রথম highlight/auto-scroll প্রায় ০.১৫ সেকেন্ডে (বর্তমান page থেকে শুরু করে) আসে; পুরো ৯৪২ page ঘুরে ৮৩৪টি match-এর চূড়ান্ত count পেতে প্রায় ২৩ সেকেন্ড লাগে, কিন্তু এর মধ্যে UI ব্যবহারযোগ্য থাকে (৩০ ms পরপর মাপা UI-এর সর্বোচ্চ দেরি ~৬৪ ms) ও interim count আপডেট হয়।
+    - `culture`-এও প্রথম match দেড় সেকেন্ডের মধ্যে; Find চলাকালীন পেছনে page render/scroll স্বাভাবিক ছিল।
+- সমস্যা/প্রশ্ন:
+  - PDFium-এর built-in text search case-insensitive; scanned/image-only PDF-এ OCR নেই, তাই text না থাকলে উপরের message-ই আসে।
+  - খুব সাধারণ শব্দে (যেমন ৯৪২-page-এ ৮৩৪টি match) পুরো PDF-এর চূড়ান্ত count পেতে কয়েক সেকেন্ড লাগে; প্রথম match দ্রুত আসে ও box-এ interim count (`…`) দেখায়। ভবিষ্যতে চাইলে PDFium-এর পেছনের thread বা page-group batch দিয়ে আরও দ্রুত করা যায়।
+  - Bookmark-এর বাইরের URL action-গুলো এই step-এ handle করা হয়নি — শুধু document-এর ভেতরের page bookmark-এ click কাজ করে; page না থাকলে bookmark disabled দেখায়।
+  - Temp debug script/screenshot সব repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। Commit/push-এর পর পরিষ্কার app test-এর জন্য খোলা রাখা হয়েছে।

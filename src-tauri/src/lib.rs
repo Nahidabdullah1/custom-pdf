@@ -6,7 +6,9 @@ use std::time::Instant;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder};
-use pdfium_render::prelude::{PdfDocument, PdfRenderConfig, Pdfium};
+use pdfium_render::prelude::{
+    PdfBookmark, PdfDocument, PdfRenderConfig, PdfSearchOptions, Pdfium,
+};
 use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::Manager;
@@ -22,6 +24,27 @@ struct PageInfo {
 struct PdfInfo {
     page_count: usize,
     pages: Vec<PageInfo>,
+}
+
+#[derive(Debug, Serialize)]
+struct OutlineItem {
+    title: String,
+    /// Zero-based target page, if the bookmark points inside this document.
+    page: Option<usize>,
+    children: Vec<OutlineItem>,
+}
+
+#[derive(Debug, Serialize)]
+struct SearchMatch {
+    /// Normalized [x, y, width, height] highlight boxes, one per text segment.
+    rects: Vec<[f32; 4]>,
+}
+
+#[derive(Serialize)]
+struct PageSearchResult {
+    page: usize,
+    has_text: bool,
+    matches: Vec<SearchMatch>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +271,123 @@ fn render_open_page(
     })
 }
 
+fn bookmark_page_index(bookmark: &PdfBookmark<'_>, page_count: usize) -> Option<usize> {
+    let valid_page = |index: i32| {
+        if index >= 0 && (index as usize) < page_count {
+            Some(index as usize)
+        } else {
+            None
+        }
+    };
+
+    if let Some(destination) = bookmark.destination() {
+        if let Ok(index) = destination.page_index() {
+            if let Some(page) = valid_page(index) {
+                return Some(page);
+            }
+        }
+    }
+
+    if let Some(action) = bookmark.action() {
+        if let Some(local) = action.as_local_destination_action() {
+            if let Ok(destination) = local.destination() {
+                if let Ok(index) = destination.page_index() {
+                    return valid_page(index);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn collect_outline(
+    mut bookmark: Option<PdfBookmark<'_>>,
+    page_count: usize,
+    depth: usize,
+) -> Vec<OutlineItem> {
+    let mut items = Vec::new();
+    if depth > 32 {
+        return items;
+    }
+
+    while let Some(item) = bookmark {
+        let children = collect_outline(item.first_child(), page_count, depth + 1);
+        items.push(OutlineItem {
+            title: item.title().unwrap_or_default(),
+            page: bookmark_page_index(&item, page_count),
+            children,
+        });
+        bookmark = item.next_sibling();
+    }
+    items
+}
+
+fn read_outline(open: &OpenPdf) -> Vec<OutlineItem> {
+    collect_outline(open.document.bookmarks().root(), open.page_count, 0)
+}
+
+fn search_open_page(
+    open: &OpenPdf,
+    index: usize,
+    query: &str,
+) -> Result<PageSearchResult, String> {
+    if index >= open.page_count {
+        return Err(format!(
+            "Page index {index} is out of range (0..{})",
+            open.page_count
+        ));
+    }
+
+    let page = open
+        .document
+        .pages()
+        .get(index as i32)
+        .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
+    let text = page
+        .text()
+        .map_err(|e| format!("Could not read text on page {}: {e}", index + 1))?;
+    let has_text = text.len() > 0;
+
+    let mut matches = Vec::new();
+    let query = query.trim();
+    if has_text && !query.is_empty() {
+        let options = PdfSearchOptions::new();
+        let search = text
+            .search(query, &options)
+            .map_err(|e| format!("Could not search page {}: {e}", index + 1))?;
+        let page_width = page.width().value.max(1.0);
+        let page_height = page.height().value.max(1.0);
+
+        while let Some(segments) = search.find_next() {
+            let mut rects = Vec::new();
+            for segment in segments.iter() {
+                let bounds = segment.bounds();
+                let left = (bounds.left().value / page_width).clamp(0.0, 1.0);
+                let right = (bounds.right().value / page_width).clamp(0.0, 1.0);
+                // PDF user space has its origin at the bottom-left; CSS uses the
+                // top-left, so flip the vertical axis while normalizing.
+                let top = (1.0 - bounds.top().value / page_height).clamp(0.0, 1.0);
+                let bottom = (1.0 - bounds.bottom().value / page_height).clamp(0.0, 1.0);
+                let width = right - left;
+                let height = bottom - top;
+                if width > 0.0005 && height > 0.0005 {
+                    rects.push([left, top, width, height]);
+                }
+            }
+            if !rects.is_empty() {
+                matches.push(SearchMatch { rects });
+            }
+        }
+    }
+
+    Ok(PageSearchResult {
+        page: index,
+        has_text,
+        matches,
+    })
+}
+
 fn resolve_pdfium_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Ok(resource) = app
         .path()
@@ -285,6 +425,34 @@ fn open_pdf(
     *guard = Some(open);
 
     Ok(info)
+}
+
+#[tauri::command(async)]
+fn get_outline(state: State<'_, PdfState>) -> Result<Vec<OutlineItem>, String> {
+    let guard = state
+        .open
+        .lock()
+        .map_err(|_| "PDF state lock poisoned".to_string())?;
+    let open = guard
+        .as_ref()
+        .ok_or_else(|| "No PDF is open".to_string())?;
+    Ok(read_outline(open))
+}
+
+#[tauri::command(async)]
+fn search_page(
+    state: State<'_, PdfState>,
+    index: usize,
+    query: String,
+) -> Result<PageSearchResult, String> {
+    let guard = state
+        .open
+        .lock()
+        .map_err(|_| "PDF state lock poisoned".to_string())?;
+    let open = guard
+        .as_ref()
+        .ok_or_else(|| "No PDF is open".to_string())?;
+    search_open_page(open, index, &query)
 }
 
 #[tauri::command(async)]
@@ -365,7 +533,12 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![open_pdf, render_page])
+        .invoke_handler(tauri::generate_handler![
+            open_pdf,
+            render_page,
+            get_outline,
+            search_page
+        ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
@@ -376,11 +549,26 @@ mod tests {
     use std::fs;
 
     fn build_test_pdf(page_count: usize) -> Vec<u8> {
+        build_test_pdf_inner(page_count, false)
+    }
+
+    fn build_test_pdf_with_outline(page_count: usize) -> Vec<u8> {
+        build_test_pdf_inner(page_count, true)
+    }
+
+    fn build_test_pdf_inner(page_count: usize, with_outline: bool) -> Vec<u8> {
         let pages_obj_id = 2;
         let font_obj_id = 3 + page_count * 2;
+        let outlines_root_id = font_obj_id + 1;
 
         let mut objects: Vec<String> = Vec::new();
-        objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+        if with_outline {
+            objects.push(format!(
+                "<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_root_id} 0 R >>"
+            ));
+        } else {
+            objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+        }
 
         let kids: String = (0..page_count)
             .map(|index| format!("{} 0 R", 3 + index * 2))
@@ -408,6 +596,24 @@ mod tests {
             ));
         }
         objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+
+        if with_outline {
+            let item1 = outlines_root_id + 1;
+            let item2 = outlines_root_id + 2;
+            let item3 = outlines_root_id + 3;
+            objects.push(format!(
+                "<< /Type /Outlines /First {item1} 0 R /Last {item3} 0 R /Count 3 >>"
+            ));
+            objects.push(format!(
+                "<< /Title (Chapter 1) /Parent {outlines_root_id} 0 R /Dest [3 0 R /Fit] /First {item2} 0 R /Last {item2} 0 R /Count 1 /Next {item3} 0 R >>"
+            ));
+            objects.push(format!(
+                "<< /Title (Section 1.1) /Parent {item1} 0 R /Dest [5 0 R /Fit] >>"
+            ));
+            objects.push(format!(
+                "<< /Title (Chapter 2) /Parent {outlines_root_id} 0 R /Dest [7 0 R /Fit] /Prev {item1} 0 R >>"
+            ));
+        }
 
         let mut pdf = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
@@ -450,6 +656,7 @@ mod tests {
         );
         assert_eq!(info.page_count, 3);
         assert_eq!(info.pages.len(), 3);
+        assert!(read_outline(&open).is_empty());
         assert!((info.pages[0].width - 595.0).abs() < 0.01);
         assert!((info.pages[0].height - 842.0).abs() < 0.01);
         assert!((info.pages[1].width - 612.0).abs() < 0.01);
@@ -516,6 +723,56 @@ mod tests {
 
         drop(open);
         drop(open2);
+        let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn reads_outline_and_searches_text() {
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+        let pdf_path = std::env::temp_dir().join("custom-pdf-step95-test.pdf");
+        fs::write(&pdf_path, build_test_pdf_with_outline(3)).expect("write test pdf");
+
+        let (open, _) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf with outline");
+        let outline = read_outline(&open);
+        println!(
+            "TEST outline: {}",
+            serde_json::to_string(&outline).unwrap_or_default()
+        );
+        assert_eq!(outline.len(), 2);
+        assert_eq!(outline[0].title, "Chapter 1");
+        assert_eq!(outline[0].page, Some(0));
+        assert_eq!(outline[0].children.len(), 1);
+        assert_eq!(outline[0].children[0].title, "Section 1.1");
+        assert_eq!(outline[0].children[0].page, Some(1));
+        assert_eq!(outline[1].title, "Chapter 2");
+        assert_eq!(outline[1].page, Some(2));
+
+        let page0 = search_open_page(&open, 0, "custom").expect("search page 0");
+        println!(
+            "TEST search page 0: has_text={} matches={} rects={:?}",
+            page0.has_text, page0.matches.len(), page0.matches
+        );
+        assert!(page0.has_text);
+        assert_eq!(page0.matches.len(), 1);
+        assert!(!page0.matches[0].rects.is_empty());
+        for rect in &page0.matches[0].rects {
+            assert!(rect[0] >= 0.0 && rect[0] <= 1.0);
+            assert!(rect[1] >= 0.0 && rect[1] <= 1.0);
+            assert!(rect[2] > 0.0 && rect[3] > 0.0);
+        }
+
+        let page1 = search_open_page(&open, 1, "page 2").expect("search page 1");
+        assert_eq!(page1.matches.len(), 1);
+        assert!(page1.has_text);
+
+        let none = search_open_page(&open, 0, "zzzz").expect("search no match");
+        assert!(none.has_text);
+        assert!(none.matches.is_empty());
+        assert!(search_open_page(&open, 3, "custom").is_err());
+
+        drop(open);
         let _ = fs::remove_file(&pdf_path);
     }
 
