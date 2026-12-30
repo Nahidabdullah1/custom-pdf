@@ -13,6 +13,10 @@ const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
 const ZOOM_RENDER_DEBOUNCE_MS = 220;
 const PAGE_SIDE_PADDING = 48;
 const FIT_VERTICAL_MARGIN = 180;
+const RENDER_AHEAD_PAGES = 2;
+// Smooth Ctrl+wheel / touchpad-pinch zoom. One 100 px wheel notch changes
+// zoom by about 16%; pinch sends many tiny deltas and accumulates smoothly.
+const WHEEL_ZOOM_RATE = 0.0015;
 
 type FitMode = "page" | "width" | null;
 
@@ -94,6 +98,8 @@ function App() {
   const pendingAnchorRef = useRef<PendingAnchor | null>(null);
   const wheelAnchorRef = useRef<PendingAnchor | null>(null);
   const wheelAnchorAtRef = useRef(0);
+  const wheelDeltaRef = useRef(0);
+  const wheelRafRef = useRef<number | null>(null);
 
   // Rendered images are keyed by render scale + page. The cache is shared
   // across zoom levels but still capped at MAX_CACHED_PAGES entries.
@@ -154,9 +160,21 @@ function App() {
         window.clearTimeout(zoomTimerRef.current);
         zoomTimerRef.current = null;
       }
+      if (wheelRafRef.current !== null) {
+        cancelAnimationFrame(wheelRafRef.current);
+        wheelRafRef.current = null;
+      }
     },
     [],
   );
+
+  const cancelPendingWheelZoom = useCallback(() => {
+    if (wheelRafRef.current !== null) {
+      cancelAnimationFrame(wheelRafRef.current);
+      wheelRafRef.current = null;
+    }
+    wheelDeltaRef.current = 0;
+  }, []);
 
   // Capture the page point under a screen position before changing zoom.
   const captureAnchorAt = useCallback(
@@ -235,6 +253,50 @@ function App() {
     [],
   );
 
+  // Pages nearest the viewport centre are requested first, regardless of
+  // whether they are above or below the current scroll position.
+  const prioritizeWanted = useCallback(
+    (indices: number[]): number[] => {
+      const root = scrollRef.current;
+      const els = pageElsRef.current;
+      if (!root || els.length === 0) return [...indices].sort((a, b) => a - b);
+      const center = root.scrollTop + root.clientHeight / 2;
+      const distance = (index: number) => {
+        const el = els[index];
+        if (!el) return Number.POSITIVE_INFINITY;
+        return Math.abs(el.offsetTop + el.offsetHeight / 2 - center);
+      };
+      return [...indices].sort((a, b) => {
+        const da = distance(a);
+        const db = distance(b);
+        if (da !== db) return da - db;
+        return a - b;
+      });
+    },
+    [],
+  );
+
+  // Visible pages plus two pages on each side. pump() re-reads this before
+  // every request, so a fast scroll replaces the old queue instead of growing it.
+  const rebuildWanted = useCallback(() => {
+    const count = pageElsRef.current.length;
+    if (count === 0) {
+      wantedRef.current = [];
+      return;
+    }
+    const visible = Array.from(intersectingRef.current)
+      .filter((index) => index >= 0 && index < count)
+      .sort((a, b) => a - b);
+    const anchor = visible.length
+      ? visible
+      : [Math.min(count - 1, Math.max(0, computeCurrentPage() - 1))];
+    const first = Math.max(0, anchor[0] - RENDER_AHEAD_PAGES);
+    const last = Math.min(count - 1, anchor[anchor.length - 1] + RENDER_AHEAD_PAGES);
+    const wanted: number[] = [];
+    for (let index = first; index <= last; index++) wanted.push(index);
+    wantedRef.current = prioritizeWanted(wanted);
+  }, [computeCurrentPage, prioritizeWanted]);
+
   const settleZoomRender = useCallback(() => {
     zoomSettlingRef.current = false;
     wheelAnchorRef.current = null;
@@ -243,8 +305,9 @@ function App() {
     renderScaleRef.current = scale;
     failedRef.current.clear();
     setRenderScale(scale);
+    rebuildWanted();
     pumpRef.current();
-  }, []);
+  }, [rebuildWanted]);
 
   const changeZoom = useCallback(
     (
@@ -294,6 +357,7 @@ function App() {
     const generation = docIdRef.current;
     if (generation === 0) return;
 
+    rebuildWanted();
     const cache = cacheRef.current;
     const failed = failedRef.current;
     const scale = renderScaleRef.current;
@@ -309,6 +373,21 @@ function App() {
     invoke<RenderedPage>("render_page", { index, scale })
       .then((rendered) => {
         if (docIdRef.current !== generation) return;
+
+        // A fast scroll or a zoom change may have made this request obsolete
+        // while PDFium was rendering it. Drop the result rather than filling
+        // the cache with pages that are no longer near the viewport.
+        rebuildWanted();
+        const currentScaleKey = formatScale(renderScaleRef.current);
+        if (
+          currentScaleKey !== scaleKey ||
+          !wantedRef.current.includes(index)
+        ) {
+          console.log(
+            `render_page[${index}] at ${scaleKey}x dropped (stale, current ${currentScaleKey}x)`,
+          );
+          return;
+        }
 
         cache.set(requestKey, {
           data: rendered,
@@ -361,6 +440,14 @@ function App() {
       })
       .catch((err) => {
         if (docIdRef.current !== generation) return;
+        rebuildWanted();
+        const currentScaleKey = formatScale(renderScaleRef.current);
+        if (
+          currentScaleKey !== scaleKey ||
+          !wantedRef.current.includes(index)
+        ) {
+          return;
+        }
         failed.add(requestKey);
         console.error(`render_page[${index}] at ${scaleKey}x failed:`, err);
         setError(`Page ${index + 1}: ${String(err)}`);
@@ -369,26 +456,20 @@ function App() {
         inFlightRef.current = false;
         pumpRef.current();
       });
-  }, []);
+  }, [rebuildWanted]);
 
   useEffect(() => {
     pumpRef.current = pump;
   }, [pump]);
 
-  // Current visible pages -> wanted set = visible + the one after the last visible.
+  // Visible pages define a +/- RENDER_AHEAD_PAGES window, ordered nearest-first.
   useEffect(() => {
     if (!doc) {
       wantedRef.current = [];
       return;
     }
 
-    const wanted = [...visiblePages];
-    if (visiblePages.length > 0) {
-      const lastVisible = visiblePages[visiblePages.length - 1];
-      const next = Math.min(doc.info.page_count - 1, lastVisible + 1);
-      if (!wanted.includes(next)) wanted.push(next);
-    }
-    wantedRef.current = wanted;
+    rebuildWanted();
 
     const displayScaleKey = formatScale(deviceScaleForZoom(zoomRef.current));
     for (const index of visiblePages) {
@@ -401,7 +482,7 @@ function App() {
     }
 
     pumpRef.current();
-  }, [doc, visiblePages]);
+  }, [doc, visiblePages, rebuildWanted]);
 
   // Observe which page frames are on screen (root = the scroll container).
   useEffect(() => {
@@ -465,20 +546,36 @@ function App() {
     );
     if (!page) return;
 
+    // Clear any previous horizontal nudge before measuring the natural,
+    // centred layout.
+    stack.style.transform = "translateX(0px)";
+
     const rootRect = root.getBoundingClientRect();
     const pageRect = page.getBoundingClientRect();
     if (pageRect.width <= 0 || pageRect.height <= 0) return;
 
     const pageLeft = pageRect.left - rootRect.left + root.scrollLeft;
     const pageTop = pageRect.top - rootRect.top + root.scrollTop;
+    const desiredPageLeft = anchor.viewX - anchor.relX * pageRect.width;
     const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
     const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
 
-    root.scrollLeft = clamp(
-      pageLeft + anchor.relX * pageRect.width - anchor.viewX,
-      0,
-      maxLeft,
-    );
+    if (maxLeft > 0) {
+      // The page is wider than the viewport: normal horizontal scrolling can
+      // keep the cursor anchored.
+      root.scrollLeft = clamp(pageLeft - desiredPageLeft, 0, maxLeft);
+    } else {
+      // A page narrower than the viewport is centred by flex layout and has no
+      // scroll range. Nudge it sideways (without letting it leave the viewport)
+      // so the cursor-point zoom still stays under the cursor.
+      const naturalLeft = pageRect.left - rootRect.left;
+      const maxPageLeft = Math.max(0, root.clientWidth - pageRect.width);
+      const nudge = clamp(desiredPageLeft, 0, maxPageLeft) - naturalLeft;
+      if (Math.abs(nudge) > 0.05) {
+        stack.style.transform = `translateX(${nudge}px)`;
+      }
+    }
+
     root.scrollTop = clamp(
       pageTop + anchor.relY * pageRect.height - anchor.viewY,
       0,
@@ -492,6 +589,8 @@ function App() {
     if (!doc) return;
     pageElsRef.current = [];
     const root = scrollRef.current;
+    const stack = stackRef.current;
+    if (stack) stack.style.transform = "translateX(0px)";
     if (root) {
       root.scrollTop = 0;
       root.scrollLeft = 0;
@@ -524,6 +623,7 @@ function App() {
       const pageIndex = Math.max(0, computeCurrentPage() - 1);
       const nextZoom = fitZoomFor(mode, pageIndex);
       if (nextZoom === null) return;
+      cancelPendingWheelZoom();
       wheelAnchorRef.current = null;
       wheelAnchorAtRef.current = 0;
       const anchor =
@@ -534,6 +634,7 @@ function App() {
     },
     [
       changeZoom,
+      cancelPendingWheelZoom,
       capturePageCenterAnchor,
       captureViewportCenterAnchor,
       computeCurrentPage,
@@ -545,8 +646,9 @@ function App() {
     (direction: 1 | -1) => {
       const next = nextZoomStep(zoomRef.current, direction);
       if (Math.abs(next - zoomRef.current) < 0.001) return;
+      cancelPendingWheelZoom();
 
-      // Rapid +/− clicks are one gesture, same as a Ctrl+wheel burst.
+      // Rapid +/- clicks are one gesture, same as a Ctrl+wheel burst.
       const now = performance.now();
       if (
         !wheelAnchorRef.current ||
@@ -558,7 +660,7 @@ function App() {
       const anchor = wheelAnchorRef.current;
       changeZoom(next, { fit: null, anchor });
     },
-    [changeZoom, captureViewportCenterAnchor],
+    [changeZoom, cancelPendingWheelZoom, captureViewportCenterAnchor],
   );
 
   // Recalculate Fit page/Fit width whenever the viewer changes size.
@@ -601,7 +703,9 @@ function App() {
     fitZoomFor,
   ]);
 
-  // Ctrl + wheel zooms around the cursor. Plain wheel keeps native scrolling.
+  // Ctrl + wheel zooms smoothly around the cursor. Touchpad pinch arrives as a
+  // stream of small Ctrl+wheel deltas; rAF coalescing keeps that stream cheap.
+  // Plain wheel keeps native scrolling.
   useEffect(() => {
     if (!doc) return;
     const root = scrollRef.current;
@@ -610,13 +714,12 @@ function App() {
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey || e.deltaY === 0) return;
       e.preventDefault();
-      const direction: 1 | -1 = e.deltaY < 0 ? 1 : -1;
-      const next = nextZoomStep(zoomRef.current, direction);
-      if (Math.abs(next - zoomRef.current) < 0.001) return;
 
-      // A burst of wheel notches is one gesture: remember the page point that
-      // was under the cursor when it started, so intermediate layout changes
-      // cannot make the anchor drift.
+      const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1;
+      wheelDeltaRef.current += e.deltaY * unit;
+
+      // One gesture keeps the page point that was under the cursor when the
+      // first delta arrived.
       const now = performance.now();
       if (
         !wheelAnchorRef.current ||
@@ -625,14 +728,33 @@ function App() {
         wheelAnchorRef.current = captureAnchorAt(e.clientX, e.clientY);
       }
       wheelAnchorAtRef.current = now;
-      const anchor = wheelAnchorRef.current;
-      if (!anchor) return;
-      changeZoom(next, { fit: null, anchor });
+
+      if (wheelRafRef.current !== null) return;
+      wheelRafRef.current = window.requestAnimationFrame(() => {
+        wheelRafRef.current = null;
+        const delta = wheelDeltaRef.current;
+        wheelDeltaRef.current = 0;
+        if (delta === 0) return;
+
+        const current = zoomRef.current;
+        const factor = Math.exp(-delta * WHEEL_ZOOM_RATE);
+        const next = clamp(current * factor, MIN_ZOOM, MAX_ZOOM);
+        if (Math.abs(next - current) < 0.001) {
+          wheelAnchorRef.current = null;
+          return;
+        }
+        const anchor = wheelAnchorRef.current;
+        if (!anchor) return;
+        changeZoom(next, { fit: null, anchor });
+      });
     };
 
     root.addEventListener("wheel", onWheel, { passive: false });
-    return () => root.removeEventListener("wheel", onWheel);
-  }, [doc, captureAnchorAt, changeZoom]);
+    return () => {
+      root.removeEventListener("wheel", onWheel);
+      cancelPendingWheelZoom();
+    };
+  }, [doc, captureAnchorAt, changeZoom, cancelPendingWheelZoom]);
 
   // Esc toggles drawing on/off; Ctrl+0 resets zoom; PageUp/PageDown/arrows
   // scroll the viewer.
@@ -644,6 +766,7 @@ function App() {
         (e.key === "0" || e.code === "Numpad0")
       ) {
         e.preventDefault();
+        cancelPendingWheelZoom();
         wheelAnchorRef.current = null;
         wheelAnchorAtRef.current = 0;
         const anchor = captureViewportCenterAnchor();
@@ -694,7 +817,7 @@ function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [captureViewportCenterAnchor, changeZoom]);
+  }, [cancelPendingWheelZoom, captureViewportCenterAnchor, changeZoom]);
 
   const handleStrokeCommitted = useCallback((pageIndex: number, stroke: Stroke) => {
     const list = strokesByPageRef.current.get(pageIndex);
@@ -761,6 +884,7 @@ function App() {
           window.clearTimeout(zoomTimerRef.current);
           zoomTimerRef.current = null;
         }
+        cancelPendingWheelZoom();
         zoomSettlingRef.current = false;
         wheelAnchorRef.current = null;
         wheelAnchorAtRef.current = 0;

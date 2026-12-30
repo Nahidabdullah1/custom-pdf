@@ -141,3 +141,34 @@
   - Zoom cache আলাদা: 100%-এর image natural 1272×918, 200%-এ 2544×1836; Ctrl+0 করলে 100%-এর cached image সঙ্গে সঙ্গে ফিরেছে, নতুন render লাগেনি। 20-entry cap অপরিবর্তিত, key এখন scale+page।
   - App এখন 136-page PDF খুলে রাখা হয়েছে, যাতে user নিজে Ctrl+wheel, 400%, fit ও আঁকা test করতে পারেন।
 - সমস্যা/প্রশ্ন: 136-page scanned PDF-এ debug build-এ 400% render করতে ~15 s লাগে (PNG encode-এর কারণে); ততক্ষণ পুরোনো image scaled দেখা যায়। release build-এ সময় অনেক কম হবে বলে আশা করা হচ্ছে, তবে release build এখনো মাপা হয়নি। user-এর নিজে 136-page PDF-এ 400% ও Ctrl+wheel test করা বাকি।
+
+## Step 8.5 — Smooth zoom, pinch, render-ahead (2026-12-30)
+
+- Status: Done (self-test পাস; Nahid-এর touchpad pinch ও feel test বাকি)
+- কী করলাম:
+  - Ctrl+wheel এখন ধাপে ধাপে লাফায় না। প্রতি event-এর `deltaY` জমিয়ে exponential zoom হয়: `newZoom = zoom × exp(−deltaY × 0.0015)`, 25–400%-এ clamp। `deltaMode` line/page হলে pixel-এ normalize করা হয়। ফলে শতাংশ যেকোনো সংখ্যা হতে পারে (test-এ 120%, 139%, 116% দেখা গেছে)।
+  - Touchpad pinch সাধারণত ছোট ছোট Ctrl+wheel event পাঠায়; wheel events গুলো `requestAnimationFrame`-এ coalesce করা হয়, তাই এক frame-এ জমা delta একবারে apply হয়। Zoom বদলানোর সময় render হয় না; শেষ event-এর 220 ms পরে একবার render হয়।
+  - `+`/`−` বাটন আগের ধাপেই আছে (25, 50, ... 400); `Ctrl+0` আগের মতো 100%-এ ফেরে। Fit page/Fit width আগের মতোই।
+  - Cursor anchor wheel gesture-এর প্রথম event-এ ধরা হয়; gesture শেষে ছাড়া হয়। Page viewport-এর চেয়ে সরু হলে exact cursor anchor-এর জন্য viewport-এর ভিতরে রেখে horizontal nudge ব্যবহার করা হয়; page বড় হলে scrollLeft দিয়ে anchor করা হয়।
+  - Render-ahead: দেখা page-এর আগের ২টি ও পরের ২টি page wanted set-এ যোগ হয় (`RENDER_AHEAD_PAGES = 2`)। প্রথম render-এ top-এ page 1–2 দেখা গেলে 3–4 আগেভাগে render হয়।
+  - Priority: প্রতিবার render-এর আগে wanted page-গুলো viewport centre থেকে দূরত্ব অনুযায়ী sort হয়; সবচেয়ে কাছের page আগে render request পায়। একসাথে একটির বেশি render request থাকে না, তাই queue জমে না।
+  - Stale cancel: render শেষে page + scale এখনো wanted কি না আবার যাচাই হয়; পুরোনো scale বা পেছনে পড়ে যাওয়া page-এর ফল cache-এ ঢোকানো হয় না—drop করা হয়। পরের request সবসময় নতুন wanted list থেকে নেওয়া হয়।
+  - Image format PNG-ই আছে; binary IPC বা দুই ধাপের render যোগ করা হয়নি।
+- Test:
+  - `npm run build`: পাস; `cargo test -- --nocapture`: পাস (Rust render path অপরিবর্তিত)।
+  - Smooth zoom: 30টি ছোট event (প্রতিটি `deltaY = −4`, 8 ms gap) → 100% → 120%; একটি wheel notch (`−100`) → 120% → 139%; 30টি ছোট `+3` event → 139% → 122%; 100টি `deltaY = −1` event → 100% → 116%। শতাংশ step list-এর বাইরে, অর্থাৎ continuous।
+  - Cursor anchor (প্রথম ছোট gesture): cursor-এর page coordinate `relX 0.26145 → 0.26145`, `relY 0.45107 → 0.45140` (page-এর ভিতরে থাকা point ধরে আছে)।
+  - `+`/`−` যাচাই: 100 → 125 → 150 → 125 → 100%; `Ctrl+0` → 100%।
+  - Debounce: প্রথম 30-event gesture-এ intermediate scale render হয়নি; শুধু থামার পরে final scale 1.796-এ render হয়েছে। পরের gesture-এর final scale 2.086।
+  - Render-ahead: page 50-এ centre করে থামার পরে render order ছিল page 50 (target) → 51 → 49 → 52 → 48; অর্থাৎ target আগে, তারপর ±2 window। Top-এ page 1–2 দেখা অবস্থায় page 3–4 render হয়েছে।
+  - Stale drop log উদাহরণ: `render_page[2] at 1.796x dropped (stale, current 2.086x)`, `render_page[1] at 2.086x dropped (stale, current 1.823x)`। দ্রুত scroll-এ পুরোনো page-এর result cache-এ ঢোকেনি।
+  - 136-page `DOC-20250217-WA0007.pdf`-এ fast-scroll latency (page screen-এ আসার পর লেখা দেখা পর্যন্ত; scroll শেষ → image complete + 2 frame):
+    - ঠিক করার আগে (Step 8 code): page 120 = 2669.5 ms, page 80 = 2699.9 ms, page 40 = 2658.3 ms; গড় 2675.9 ms।
+    - ঠিক করার পরে (Step 8.5): page 120 = 1584.8 ms, page 80 = 1566.6 ms, page 40 = 1659.5 ms; গড় 1603.6 ms।
+    - উন্নতি: গড়ে 1072.3 ms দ্রুত, প্রায় 40.1%। আগে target-এর আগে পাশের page render হচ্ছিল; এখন target page প্রথম render হয়।
+  - Measurement-এ scroll ছিল ~900 ms দ্রুত scroll; debug build, 100% zoom, 136-page 128.4 MB PDF। এই সংখ্যা Gate E-তে baseline হিসেবে ব্যবহার করা যাবে।
+- সমস্যা/প্রশ্ন:
+  - PDFium-এর চলমান একটি render জোর করে abort করা যায় না (synchronous native call)। তাই app-level stale result বাতিল করা হয় এবং নতুন stale request queue-তে বসে না; কিন্তু একটি পুরোনো in-flight render শেষ হতে ~1 s সময় নিতে পারে, যা after-latency-র বড় অংশ।
+  - Trackpad pinch বাস্তবে আমরা নিজে করতে পারিনি; অনেক ছোট Ctrl+wheel delta দিয়ে simulate করা হয়েছে। Nahid-এর touchpad-এ pinch করে যাচাই করা বাকি।
+  - Moderate zoom-এ page পুরো viewport-এ না ধরলে cursor anchor exact রাখতে গিয়ে page viewport-এর বাইরে যেতে পারে, তাই horizontal nudge viewport-এর ভিতরে clamp করা হয়; এতে rare edge-এ cursor point-এ সামান্য horizontal shift হতে পারে।
+  - 136-page scanned PDF-এ 400% render debug build-এ ~15 s (PNG encode) — Step 8-এর note এখনো প্রযোজ্য; Gate E-তে render/encode performance-এর কাজ বাকি।
