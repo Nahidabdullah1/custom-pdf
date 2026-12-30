@@ -17,6 +17,15 @@ const RENDER_AHEAD_PAGES = 2;
 // Smooth Ctrl+wheel / touchpad-pinch zoom. One 100 px wheel notch changes
 // zoom by about 16%; pinch sends many tiny deltas and accumulates smoothly.
 const WHEEL_ZOOM_RATE = 0.0015;
+// A Windows precision-touchpad pinch reaches the page as a long stream of tiny
+// Ctrl+wheel deltas: Chromium fits a whole pinch into 100 px of delta per
+// e-fold of the finger scale (a measured 2x pinch is about 69 px). The wheel
+// rate would make that 1.11x, so pinch-shaped deltas use 1 / 100 instead and
+// the page then follows the fingers, the way Edge zooms.
+const PINCH_ZOOM_RATE = 0.01;
+// Pinch deltas are fractional and only a few pixels each; a mouse wheel sends
+// one integer notch (100 px, or 40 px for a three-line notch).
+const PINCH_MAX_DELTA_PX = 20;
 
 type FitMode = "page" | "width" | null;
 
@@ -98,7 +107,7 @@ function App() {
   const pendingAnchorRef = useRef<PendingAnchor | null>(null);
   const wheelAnchorRef = useRef<PendingAnchor | null>(null);
   const wheelAnchorAtRef = useRef(0);
-  const wheelDeltaRef = useRef(0);
+  const wheelZoomRef = useRef(0);
   const wheelRafRef = useRef<number | null>(null);
 
   // Rendered images are keyed by render scale + page. The cache is shared
@@ -173,7 +182,7 @@ function App() {
       cancelAnimationFrame(wheelRafRef.current);
       wheelRafRef.current = null;
     }
-    wheelDeltaRef.current = 0;
+    wheelZoomRef.current = 0;
   }, []);
 
   // Capture the page point under a screen position before changing zoom.
@@ -721,9 +730,10 @@ function App() {
     fitZoomFor,
   ]);
 
-  // Ctrl + wheel zooms smoothly around the cursor. Touchpad pinch arrives as a
-  // stream of small Ctrl+wheel deltas; rAF coalescing keeps that stream cheap.
-  // Plain wheel keeps native scrolling.
+  // Ctrl + wheel zooms smoothly around the cursor. A touchpad pinch arrives on
+  // the same path: Chromium turns it into a stream of small Ctrl+wheel deltas
+  // (and a preventDefault here also stops the browser's own page-scale zoom).
+  // rAF coalescing keeps that stream cheap. Plain wheel keeps native scrolling.
   useEffect(() => {
     if (!doc) return;
     const root = scrollRef.current;
@@ -734,7 +744,13 @@ function App() {
       e.preventDefault();
 
       const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1;
-      wheelDeltaRef.current += e.deltaY * unit;
+      const isPinch =
+        e.deltaMode === 0 &&
+        (!Number.isInteger(e.deltaY) || Math.abs(e.deltaY) < PINCH_MAX_DELTA_PX);
+      const rate = isPinch ? PINCH_ZOOM_RATE : WHEEL_ZOOM_RATE;
+      // Accumulate how much the zoom should change (in log units), because one
+      // gesture can mix pinch-sized and wheel-sized deltas.
+      wheelZoomRef.current -= e.deltaY * unit * rate;
 
       // One gesture keeps the page point that was under the cursor when the
       // first delta arrived.
@@ -750,12 +766,12 @@ function App() {
       if (wheelRafRef.current !== null) return;
       wheelRafRef.current = window.requestAnimationFrame(() => {
         wheelRafRef.current = null;
-        const delta = wheelDeltaRef.current;
-        wheelDeltaRef.current = 0;
-        if (delta === 0) return;
+        const zoomLog = wheelZoomRef.current;
+        wheelZoomRef.current = 0;
+        if (zoomLog === 0) return;
 
         const current = zoomRef.current;
-        const factor = Math.exp(-delta * WHEEL_ZOOM_RATE);
+        const factor = Math.exp(zoomLog);
         const next = clamp(current * factor, MIN_ZOOM, MAX_ZOOM);
         if (Math.abs(next - current) < 0.001) {
           wheelAnchorRef.current = null;

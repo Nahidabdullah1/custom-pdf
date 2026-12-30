@@ -189,3 +189,32 @@
     - ফাইল সাইজ গড়: PNG ~0.99 MB → WebP ~0.31 MB; base64-র 33% overhead-ও বাদ (binary)
     - অর্থাৎ render+encode ≈ 1409 ms → ≈ 504 ms (≈2.8× দ্রুত)। Step 8.5-এর 1603.6 ms গড় fast-scroll latency-র সিংহভাগই ছিল এই PNG encode।
 - সমস্যা/প্রশ্ন: debug build-এও WebP encode ~293 ms লাগে; release build-এ আরও কম হবে (এখনো মাপা হয়নি)। Live scroll latency-র সঠিক নতুন সংখ্যা Nahid-এর test-এ ধরা যাবে (`render_page` log-এ `format=webp`-র render/encode/total)। App খোলা রেখেছি।
+
+## Step 8.7 — Touchpad pinch zoom (2026-12-30)
+
+- Status: Done (self-test পাস; Nahid-এর নিজে pinch করে live test বাকি)
+- কী করলাম:
+  - প্রথমে খুঁজে বের করা হয়েছে pinch-এর সময় app আসলে কী পায়। সাময়িকভাবে WebView2 remote debugging (`--remote-debugging-port`) দিয়ে page-এ temporary log বসিয়ে Chromium-এর synthetic touchpad pinch চালিয়ে মাপা হয়েছে:
+    - আগের build-এ pinch-এ **কোনো event-ই আসত না** — wheel (ctrlKey সহ বা ছাড়া), gesturestart/gesturechange, touch/pointer কিছুই নয়; `visualViewport.scale`-ও বদলাত না।
+    - কারণ: `wry` WebView2-তে `SetIsPinchZoomEnabled(zoom_hotkeys_enabled)` সেট করে, আর `zoomHotkeysEnabled` default false — তাই pinch gesture-টাই বন্ধ ছিল। Chromium-এর নিজের test (`content/browser/renderer_host/input/touchpad_pinch_browsertest.cc`) বলছে touchpad pinch page-এ **cancelable ctrl+wheel** হিসেবে আসে, আর `preventDefault()` করলে browser-এর page-scale zoom হয় না।
+    - pinch চালু করার পর মাপা: প্রতি pinch-এ 12–32টা `wheel` event, সবগুলোই `ctrlKey=true`, `deltaMode=0`, `cancelable=true`; `visualViewport.scale` 1-ই থাকে (WebView2 নিজে zoom করে না, app-ই zoom করে)।
+  - Fix ১ (Rust): `src-tauri/src/lib.rs`-এ `enable_webview2_pinch()` — setup-এ `with_webview` দিয়ে `ICoreWebView2Settings5::SetIsPinchZoomEnabled(true)`। শুধু pinch চালু হয়েছে; zoom control/`Ctrl+=` hotkey বন্ধই আছে, তাই পুরো UI zoom হবে না। নতুন direct dependency `webview2-com 0.39` ও `windows-core 0.62` (দুটোই আগে থেকেই Cargo.lock-এ transitive ছিল)।
+  - Fix ২ (frontend, `src/App.tsx`): pinch-এর delta-দের জন্য আলাদা rate। মাপা গেছে Chromium একটা পুরো pinch-কে ঠিক **100 px delta প্রতি e-fold finger scale**-এ প্যাক করে (1.5x pinch = 40.55 px, 2x = 69.31 px, 0.75x = 28.77 px — তিনটাতেই ভাগফল 100.0)। পুরোনো wheel rate (0.0015) দিয়ে 2x pinch শুধু 1.11x হতো। এখন `PINCH_ZOOM_RATE = 0.01` — finger আর page একসাথে নড়ে (Edge-এর মতো); mouse-এর Ctrl+wheel notch আগের `WHEEL_ZOOM_RATE`-এই আছে (এক notch = 1.16x)।
+  - Pinch চেনা: `deltaMode === 0` এবং (`deltaY` ভগ্নাংশ অথবা `|deltaY| < 20 px`) — mouse wheel সবসময় integer (100 বা 40) পাঠায়। এক gesture-এ দুই রকম delta মিশতে পারে, তাই এখন zoom-accumulator (`wheelZoomRef`) log-zoom এককে জমা করে। Cursor anchor, rAF coalescing ও 220 ms render debounce আগের মতোই অপরিবর্তিত।
+  - Temporary debug log/debug hook (`window.__cpdfDebug`, `handleOpenPdf(path)`) সব সরিয়ে ফেলা হয়েছে; code-এ কোনো debug logging নেই।
+- Test:
+  - `npm run build`: pass (tsc + vite, 22 modules)।
+  - `cargo test`: exit code 0 — 1 passed, 1 ignored (আগের মতোই)।
+  - Live (dev build, WebView2 159.0.4402.78, 15-page `Lecture_4.pdf`, window 1280×800 @150% scaling), pinch cursor (640, 390):
+    - pinch 1.5x → 100%→150% (page width x1.500); pinch 2x → x2.000; pinch 0.6x → x0.600। প্রতিবারই `visualViewport.scale` 1.0 → WebView2-এর নিজের zoom হয়নি।
+    - Cursor anchor: 1.5x pinch-এ page point `relX 0.50799 → 0.50787`, `relY 0.56667 → 0.56626`; 2x pinch-এ `relX 0.51048 → 0.51042`, `relY` অপরিবর্তিত — cursor-এর নিচের point জায়গাতেই থাকে।
+    - 0.6x (zoom out) শেষে anchor মেলে না (`relY 0.578 → 0.944`): 60%-এ page viewport-এর চেয়ে ছোট হয়ে যায়, scroll range 0 — তাই anchor রাখা সম্ভব নয় (Step 8.5-এর note-এর মতোই একই সীমা)।
+    - Mouse Ctrl+wheel অপরিবর্তিত: 3 notch in = x1.568, 2 notch out = x0.741, anchor স্থির (`relY 0.94444 → 0.94465`)।
+    - Clamp: পরপর pinch-in → 400% (max), pinch-out → 25% (min); `Ctrl+0` → 100%।
+    - আগের build-এ একই synthetic touchpad pinch দিয়ে 0 event, zoom অপরিবর্তিত — অর্থাৎ fix-এর আগে-পরে পার্থক্য প্রমাণিত।
+- সমস্যা/প্রশ্ন:
+  - Touchpad নিজে ছুঁয়ে test করা সম্ভব নয়, তাই Chromium-এর synthetic touchpad pinch (আসল pinch-এর মতোই cancelable ctrl+wheel stream) দিয়ে যাচাই করা হয়েছে; Nahid একবার নিজে pinch করে দেখলেই চূড়ান্ত।
+  - Pinch-এর rate ইচ্ছাকৃতভাবে Ctrl+wheel-এর চেয়ে বেশি (finger-এর সাথে 1:1) — Ctrl+wheel নিজে বদলায়নি।
+  - ছোট ঝুঁকি: `Ctrl` ধরে touchpad-এ two-finger scroll করলে ওই ভগ্নাংশ delta-গুলোও pinch হিসেবে ধরা হবে, ফলে zoom দ্রুত হবে।
+  - Commit-এ আগের uncommitted দুটি Rust fix-ও গেছে (grayscale/Luma page → RGB8 convert, WebP encode-এ `to_rgba8()`); সেগুলো এই step-এর কাজ নয়, working tree-তে আগেই ছিল, তাই বাদ দেওয়া হয়নি।
+  - App খোলা রেখেছি test-এর জন্য।

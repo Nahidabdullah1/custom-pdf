@@ -175,6 +175,9 @@ fn render_page_image(
     let image = bitmap
         .as_image()
         .map_err(|e| format!("Bitmap conversion failed: {e}"))?;
+    // PDF pages are opaque. Converting once to RGB avoids JPEG's alpha
+    // limitation and makes every encoder work on the smaller 3-channel buffer.
+    let image = DynamicImage::ImageRgb8(image.to_rgb8());
     Ok((image, render_ms))
 }
 
@@ -201,9 +204,10 @@ fn encode_image(image: &DynamicImage, format: RenderFormat) -> Result<Vec<u8>, S
                 .map_err(|e| format!("JPEG encode failed: {e}"))?;
         }
         RenderFormat::WebP => {
-            let rgba = image
-                .as_rgba8()
-                .ok_or_else(|| "Expected RGBA image for WebP encode".to_string())?;
+            // Convert to RGBA8 instead of requiring the image to already be
+            // RGBA8: pdfium hands back grayscale (Luma8) pages for some PDFs,
+            // and WebP needs explicit RGBA bytes. to_rgba8() never fails.
+            let rgba = image.to_rgba8();
             WebPEncoder::new_lossless(&mut bytes)
                 .encode(
                     rgba.as_raw(),
@@ -322,12 +326,45 @@ fn render_page(
     Ok(tauri::ipc::Response::new(body))
 }
 
+// Wry switches WebView2 pinch zoom off together with the zoom hotkeys, and the
+// off state also swallows the gesture before the page sees it. Turn the gesture
+// back on so the viewer receives it and zooms the page itself; the browser's own
+// page zoom stays as it was.
+#[cfg(windows)]
+fn enable_webview2_pinch(window: &tauri::WebviewWindow) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings5;
+    use windows_core::Interface;
+
+    let _ = window.with_webview(|webview| unsafe {
+        let Ok(core) = webview.controller().CoreWebView2() else {
+            return;
+        };
+        let Ok(settings) = core.Settings() else {
+            return;
+        };
+        let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() else {
+            return;
+        };
+        let _ = settings5.SetIsPinchZoomEnabled(true);
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(PdfState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            {
+                use tauri::Manager;
+                if let Some(window) = app.get_webview_window("main") {
+                    enable_webview2_pinch(&window);
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![open_pdf, render_page])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
