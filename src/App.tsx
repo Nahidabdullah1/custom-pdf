@@ -56,6 +56,8 @@ type PdfDocState = {
 
 type PendingAnchor = {
   pageIndex: number;
+  /** Anchor a single page frame (zoom), or the whole row (Fit page/width). */
+  box?: "page" | "row";
   relX: number;
   relY: number;
   viewX: number;
@@ -312,20 +314,48 @@ function App() {
     [captureAnchorAt],
   );
 
-  // Used by Fit page: after zooming, centre the whole page in the viewport.
+  // Used by Fit page: after zooming, centre the whole row (both pages in
+  // two-page view) in the viewport, not just one page of the row.
   const capturePageCenterAnchor = useCallback(
     (pageIndex: number): PendingAnchor | null => {
       const root = scrollRef.current;
       const el = pageElsRef.current[pageIndex];
       if (!root || !el) return null;
-      const rect = el.getBoundingClientRect();
+      const row = (el.closest(".page-row") as HTMLElement | null) ?? el;
+      const rect = row.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return null;
       return {
         pageIndex,
+        box: "row",
         relX: 0.5,
         relY: 0.5,
         viewX: root.clientWidth / 2,
         viewY: root.clientHeight / 2,
+      };
+    },
+    [],
+  );
+
+  // Used by Fit width: keep the whole row horizontally centred while keeping
+  // the reading point at the viewport centre vertically.
+  const captureFitWidthAnchor = useCallback(
+    (pageIndex: number): PendingAnchor | null => {
+      const root = scrollRef.current;
+      const el = pageElsRef.current[pageIndex];
+      if (!root || !el) return null;
+      const row = (el.closest(".page-row") as HTMLElement | null) ?? el;
+      const rect = row.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const rootRect = root.getBoundingClientRect();
+      const viewX = root.clientWidth / 2;
+      const viewY = root.clientHeight / 2;
+      return {
+        pageIndex,
+        box: "row",
+        relX: clamp((rootRect.left + viewX - rect.left) / rect.width, 0, 1),
+        relY: clamp((rootRect.top + viewY - rect.top) / rect.height, 0, 1),
+        viewX,
+        viewY,
       };
     },
     [],
@@ -641,39 +671,43 @@ function App() {
       `[data-page-index="${anchor.pageIndex}"]`,
     );
     if (!page) return;
+    const target =
+      anchor.box === "row"
+        ? ((page.closest(".page-row") as HTMLElement | null) ?? page)
+        : page;
 
     // Clear any previous horizontal nudge before measuring the natural,
     // centred layout.
     stack.style.transform = "translateX(0px)";
 
     const rootRect = root.getBoundingClientRect();
-    const pageRect = page.getBoundingClientRect();
-    if (pageRect.width <= 0 || pageRect.height <= 0) return;
+    const targetRect = target.getBoundingClientRect();
+    if (targetRect.width <= 0 || targetRect.height <= 0) return;
 
-    const pageLeft = pageRect.left - rootRect.left + root.scrollLeft;
-    const pageTop = pageRect.top - rootRect.top + root.scrollTop;
-    const desiredPageLeft = anchor.viewX - anchor.relX * pageRect.width;
+    const targetLeft = targetRect.left - rootRect.left + root.scrollLeft;
+    const targetTop = targetRect.top - rootRect.top + root.scrollTop;
+    const desiredLeft = anchor.viewX - anchor.relX * targetRect.width;
     const maxLeft = Math.max(0, root.scrollWidth - root.clientWidth);
     const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
 
     if (maxLeft > 0) {
-      // The page is wider than the viewport: normal horizontal scrolling can
-      // keep the cursor anchored.
-      root.scrollLeft = clamp(pageLeft - desiredPageLeft, 0, maxLeft);
+      // The target is wider than the viewport: normal horizontal scrolling
+      // can keep the anchor point in place.
+      root.scrollLeft = clamp(targetLeft - desiredLeft, 0, maxLeft);
     } else {
-      // A page narrower than the viewport is centred by flex layout and has no
-      // scroll range. Nudge it sideways (without letting it leave the viewport)
-      // so the cursor-point zoom still stays under the cursor.
-      const naturalLeft = pageRect.left - rootRect.left;
-      const maxPageLeft = Math.max(0, root.clientWidth - pageRect.width);
-      const nudge = clamp(desiredPageLeft, 0, maxPageLeft) - naturalLeft;
+      // A target narrower than the viewport is centred by flex layout and has
+      // no scroll range. Nudge it sideways (without letting it leave the
+      // viewport) so the anchor point stays in place.
+      const naturalLeft = targetRect.left - rootRect.left;
+      const maxTargetLeft = Math.max(0, root.clientWidth - targetRect.width);
+      const nudge = clamp(desiredLeft, 0, maxTargetLeft) - naturalLeft;
       if (Math.abs(nudge) > 0.05) {
         stack.style.transform = `translateX(${nudge}px)`;
       }
     }
 
     root.scrollTop = clamp(
-      pageTop + anchor.relY * pageRect.height - anchor.viewY,
+      targetTop + anchor.relY * targetRect.height - anchor.viewY,
       0,
       maxTop,
     );
@@ -734,22 +768,26 @@ function App() {
 
       // Fit the whole row: one page in single view, both pages (plus the gap)
       // in two-page view, in the sizes they actually occupy after rotation.
+      // Page widths scale with zoom, but the row gap is a fixed CSS gap.
       const indexPath = rowIndicesFor(pageIndex, pageViewRef.current, info.page_count);
-      let rowWidth = 0;
+      let pagesWidth = 0;
       let rowHeight = 0;
+      let pageCountInRow = 0;
       for (const index of indexPath) {
         const page = info.pages[index];
         if (!page || page.width <= 0 || page.height <= 0) continue;
         const box = displaySize(page, rotationRef.current);
-        rowWidth += box.width;
+        pagesWidth += box.width;
         rowHeight = Math.max(rowHeight, box.height);
+        pageCountInRow++;
       }
-      if (rowWidth <= 0 || rowHeight <= 0) return null;
-      rowWidth += PAGE_ROW_GAP * (indexPath.length - 1);
+      if (pagesWidth <= 0 || rowHeight <= 0) return null;
+      const rowGap = PAGE_ROW_GAP * Math.max(0, pageCountInRow - 1);
 
       const availableWidth = Math.max(80, root.clientWidth - PAGE_SIDE_PADDING);
       const availableHeight = Math.max(80, root.clientHeight - FIT_VERTICAL_MARGIN);
-      const widthZoom = (availableWidth / rowWidth) * 100;
+      const usableWidth = Math.max(1, availableWidth - rowGap);
+      const widthZoom = (usableWidth / pagesWidth) * 100;
       const heightZoom = (availableHeight / rowHeight) * 100;
       const raw = mode === "width" ? widthZoom : Math.min(widthZoom, heightZoom);
       return clamp(raw, MIN_ZOOM, MAX_ZOOM);
@@ -768,14 +806,14 @@ function App() {
       const anchor =
         mode === "page"
           ? capturePageCenterAnchor(pageIndex)
-          : captureViewportCenterAnchor(pageIndex);
+          : captureFitWidthAnchor(pageIndex);
       changeZoom(nextZoom, { fit: mode, anchor });
     },
     [
       changeZoom,
       cancelPendingWheelZoom,
       capturePageCenterAnchor,
-      captureViewportCenterAnchor,
+      captureFitWidthAnchor,
       computeCurrentPage,
       fitZoomFor,
     ],
@@ -881,7 +919,7 @@ function App() {
       const anchor =
         mode === "page"
           ? capturePageCenterAnchor(pageIndex)
-          : captureViewportCenterAnchor(pageIndex);
+          : captureFitWidthAnchor(pageIndex);
       changeZoom(nextZoom, { fit: mode, anchor });
     };
     const observer = new ResizeObserver(() => {
@@ -910,7 +948,7 @@ function App() {
     pageView,
     changeZoom,
     capturePageCenterAnchor,
-    captureViewportCenterAnchor,
+    captureFitWidthAnchor,
     computeCurrentPage,
     fitZoomFor,
   ]);

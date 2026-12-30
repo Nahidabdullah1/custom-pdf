@@ -270,8 +270,8 @@ body {
    ink coordinates, pointer mapping and rendering all stay in page space. */
 .page-surface {
   position: absolute;
-  inset: 0;
-  margin: auto;
+  top: 50%;
+  left: 50%;
   transform-origin: 50% 50%;
   transform-style: preserve-3d;
   background-color: #ffffff;

@@ -332,7 +332,11 @@ function PageViewComponent({
         style={{
           width: `${Math.max(1, widthCss)}px`,
           height: `${Math.max(1, pageHeightCss)}px`,
-          transform: `rotate(${rotation}deg)`,
+          // Centre the unrotated surface on the frame, then rotate around its
+          // own centre. After a quarter turn its bounding box is exactly the
+          // frame's swapped width/height, so it cannot spill into the gap or
+          // overlap a neighbouring page.
+          transform: `translate(-50%, -50%) rotate(${rotation}deg)`,
         }}
       >
         {mountCanvas && rendered ? (

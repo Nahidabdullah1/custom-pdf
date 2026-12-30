@@ -248,3 +248,21 @@
   - Toolbar scroll ছাড়াও mouse সরে গেলে লুকায় (Edge-এর মতো); চাইলে শুধু scroll-এ সীমিত করা যায়।
   - সময়গুলো debug build-এর; scroll-এ দেরি এখনো WebP encode-এর জন্য (Gate E-তে মাপা হবে)।
   - App খোলা রেখেছি test-এর জন্য।
+
+## Step 9 fix — Two-page view-তে rotate (2026-12-31)
+
+- Status: Done (self-test সম্পন্ন; Nahid-এর আসল mouse-এ একবার দেখে নেওয়া বাকি)
+- কী করলাম:
+  - **আসল সমস্যা**: `.page-surface` ছিল `inset: 0; margin: auto` আর transform ছিল শুধু `rotate(...)`। 90°/270° ঘুরলে surface-এর ঘোরানো আকার frame-এর চেয়ে এক দিকে বড় হয়ে যেত, তখন `margin: auto` শূন্য হয়ে যেত — surface কেন্দ্র থেকে সরে গিয়ে পাশের page-এর উপর ঢুকে পড়ত (landscape slide PDF-এ 90°-এ ২১০ px সরে যাচ্ছিল)।
+  - **Fix (`src/App.css`, `src/PageView.tsx`)**: surface এখন `top: 50%; left: 50%` centroid-এ থাকে এবং transform `translate(-50%, -50%) rotate(...)`। ফলে যেকোনো কোণে surface-এর bounding box হুবহু frame-এর swapped width/height-এ থাকে; কোনো overlap বা clipping হয় না। Ink mapping আগের মতোই rotation-সচেতন।
+  - **Fit-এর হিসাব (`src/App.tsx`)**: Fit page/Fit width এখন পুরো row (দুই page-এ ১৮px gap-সহ) ধরে zoom হিসাব করে; Fit page-এ row viewport-এর মাঝে থাকে এবং Fit width-এ row অনুভূমিকভাবে মাঝে থাকে। আগে gap-এর জন্য বাড়তি জায়গা বাদ যেত, আর Fit page শুধু একটি page-কে কেন্দ্র করে row-টাকে বাঁয়ে/ডানে সরিয়ে দিত।
+- Test:
+  - `npm run build`: pass (tsc + vite)। `cargo test`: exit code 0 — 1 passed, 1 ignored।
+  - তিনটি PDF-এ 0/90/180/270° × single/two-page যাচাই (`surface` rect == frame rect, frame-এর বাইরে নেই, page-দের মধ্যে overlap নেই, gap 18px, row width = pages+gap, row height = বড় page):
+    - 15-page landscape `Lecture_4.pdf`: Fit page ও 100% zoom-এ সব rotation-এ ০ error (আগে 90°-এ ২১০px সরে যেত)।
+    - 942-page portrait `CN Shankar Rao Principles of Sociology-Atun.pdf`: 100% zoom-এ 471 row / 942 frame, চার কোণে ০ error।
+    - 136-page `DOC-20250217-WA0007.pdf`: সব rotation-এ Fit page ও Fit width-এ ০ error।
+  - Pen/highlighter/undo: 0°-এ আঁকা highlighter সব rotation ও দুই view-তেই একই page point-এ থাকে; প্রতি rotation-এ নতুন pen stroke সঠিক জায়গায় পড়ে (two-page-এ দ্বিতীয় page-এও); Undo শুধু নতুন stroke মুছে দেয়; wet layer clear হয়। Mouse wheel scroll, zoom in ও Fit page-এ ফেরা কাজ করে।
+- সমস্যা/প্রশ্ন:
+  - 942-page PDF-টির page-গুলোর মাপ সামান্য ভিন্ন (mixed page size); তাই two-page `Fit width`-এ কিছু row প্রায় ৮px চওড়া হয়ে ছোট অনুভূমিক scrollbar তৈরি করে। এটি rotate-এর bug নয় — Fit width এখন বর্তমান row-এর মাপ ধরে হিসাব করে; rotate-এর কোণে কোনো overlap/clipping নেই। চাইলে আলাদা step-এ পুরো document-এর সবচেয়ে চওড়া page ধরে fit করা যাবে।
+  - Temp debug scripts repo-র বাইরে ছিল, সরানো হয়েছে; code-এ কোনো debug hook/log নেই। App test-এর জন্য খোলা রেখেছি।
