@@ -208,7 +208,44 @@ export function compositeHighlight(
 
 export function pointFromEvent(
   ev: { clientX: number; clientY: number },
-  rect: DOMRect,
+  mapping: PageMapping,
 ): PagePoint {
-  return [(ev.clientX - rect.left) / rect.width, (ev.clientY - rect.top) / rect.width];
+  const dx = ev.clientX - mapping.centerX;
+  const dy = ev.clientY - mapping.centerY;
+  // Undo the page rotation, then move to the page's own top-left corner. The
+  // page surface keeps its unrotated size, so ink stays in page coordinates.
+  const localX = dx * mapping.cos + dy * mapping.sin + mapping.width / 2;
+  const localY = -dx * mapping.sin + dy * mapping.cos + mapping.height / 2;
+  return [localX / mapping.width, localY / mapping.width];
+}
+
+/** Screen geometry of one page, so a rotated page can map pointers back. */
+export type PageMapping = {
+  /** Centre of the page surface, in client (screen) coordinates. */
+  centerX: number;
+  centerY: number;
+  /** Unrotated page surface size in CSS pixels. */
+  width: number;
+  height: number;
+  cos: number;
+  sin: number;
+};
+
+export function mappingFor(
+  surface: HTMLElement,
+  rotationDeg: number,
+): PageMapping | null {
+  const rect = surface.getBoundingClientRect();
+  const width = surface.clientWidth;
+  const height = surface.clientHeight;
+  if (width <= 0 || height <= 0 || rect.width <= 0 || rect.height <= 0) return null;
+  const rad = (rotationDeg * Math.PI) / 180;
+  return {
+    centerX: rect.left + rect.width / 2,
+    centerY: rect.top + rect.height / 2,
+    width,
+    height,
+    cos: Math.cos(rad),
+    sin: Math.sin(rad),
+  };
 }

@@ -218,3 +218,33 @@
   - ছোট ঝুঁকি: `Ctrl` ধরে touchpad-এ two-finger scroll করলে ওই ভগ্নাংশ delta-গুলোও pinch হিসেবে ধরা হবে, ফলে zoom দ্রুত হবে।
   - Commit-এ আগের uncommitted দুটি Rust fix-ও গেছে (grayscale/Luma page → RGB8 convert, WebP encode-এ `to_rgba8()`); সেগুলো এই step-এর কাজ নয়, working tree-তে আগেই ছিল, তাই বাদ দেওয়া হয়নি।
   - App খোলা রেখেছি test-এর জন্য।
+
+## Step 9 — Top toolbar, page box, rotate, page view (2026-12-31)
+
+- Status: Done (self-test পাস; Nahid-এর নিজে দেখে test বাকি)
+- কী করলাম:
+  - **উপরের toolbar (overlay, Edge-এর মতো)**: বামে `Open PDF`; মাঝে page box — `current / total`, সংখ্যা লিখে Enter দিলে সেই page-এ যায় (সীমার বাইরে লিখলে clamp, Esc-এ বাতিল, focus গেলে আবার current page দেখায়); ডানে `−`, `%`, `+`, `Fit page`, `Fit width`, separator, `⟳` (rotate), `1 page / 2 pages`, `Pin`। নিচের ডানদিকের পুরোনো zoom control ও page indicator সরানো হয়েছে (`App.css`-এও বাদ)। Pen/Highlighter/Clear/Undo একই জায়গায় (top-right) আছে, শুধু toolbar-এর নিচে (top: 60px) নামানো হয়েছে যাতে 겹িয়ে না যায়।
+  - **Toolbar auto-hide**: toolbar এখন `position: fixed` overlay — layout-এ জায়গা নেয় না, তাই লুকালে/আসলে page নড়ে না; viewer scroll করলে লুকিয়ে যায়, mouse উপরে (top strip) নিলে/নাড়ালে ফিরে আসে, `Pin` করলে সবসময় দেখা যায়; page box-এ টাইপ করার সময় লুকায় না (focus guard)। `pages-stack`-এর top padding 84px > toolbar 44px, তাই toolbar কোনো page-কে ঢাকে না।
+  - **Rotate**: document 0/90/180/270 — প্রতিবার চাপে আরও 90°। page-এর ভেতরের অংশ (image + ink canvas) একটা আলাদা "page surface"-এ থাকে যেটা CSS-এ ঘোরে; বাইরের frame-এর width/height বদলে যায়। তাই ink pointer→page coordinate mapping ঘোরার বিপরীতে হিসাব করে (`src/ink.ts`: `mappingFor` + `pointFromEvent`), stroke page coordinate-এ অপরিবর্তিত থাকে এবং page-এর সাথে ঘোরে। Rotate-এর পর fit mode থাকলে নতুন আকারে আবার fit হয় এবং পড়ার page viewport-এর মাঝে থাকে।
+  - **Page view**: single বা two-page (1-2, 3-4, ... পাশাপাশি row)। page box, zoom, pen, scroll সবই কাজ করে; `Fit page`/`Fit width` এখন পুরো row (দুই page + 18px gap) ধরে হিসাব করে।
+  - **টেস্টে ধরা পড়া bug fix**: page view বদলালে page-গুলো নতুন row-তে remount হয় — তখন `pageElsRef` ও `IntersectionObserver` পুরোনো element ধরে থাকত; ফলে দুই-page view-তে দ্বিতীয় page render হতো না, pen-ও কাজ করত না। এখন observer `pageView` বদলালে আবার subscribe করে এবং rotation/page-view layout effect নিজেই element list নতুন করে নেয়। এছাড়া toolbar button-এ focus থেকে গেলে scroll-এ toolbar লুকাত না — focus guard এখন শুধু text input (page box)-এর জন্য।
+- Test:
+  - `npm run build`: pass (tsc + vite)। `cargo test`: exit code 0 — 1 passed, 1 ignored।
+  - **942-page `CN Shankar Rao Principles of Sociology-Atun.pdf`**:
+    - toolbar-এ left/centre/right তিন group ✔, page box `1 / 942`, পুরোনো নিচের controls সরানো ✔
+    - page box: 500 লিখে Enter → page 500, page-এর top 23.6 px (24-এ align); `999999` → clamp হয়ে 942
+    - toolbar `+ + −` → 125 → 150 → 125; `Fit page` 71.0% (page 336x598, viewport 778), `Fit width` 247.1% (page width 1169 / viewer 1217); Ctrl+wheel আগের মতোই zoom করে, Ctrl+0 → 100%
+    - two-page: 942 page → 471 row, দুই page একই top-এ পাশাপাশি, দুটোই render, zoom-এর পরও পাশাপাশি; দুই-page-এ pen দ্বিতীয় page-এ ঠিকভাবে আঁকে
+    - rotate 90°: page box 471.0x841.8 → 841.8x471.0; surface নিজের grid-এ (841.8x471.0); highlighter stroke-এর bbox ঘোরার আগে-পরে হুবহু এক `[0.2, 0.3577, 0.4548, 0.4851]`; 90→180→270→0 সবই ঠিক
+    - auto-hide: hover-এ আসে; PageDown-এ scroll হলে লুকায়; আবার hover-এ ফেরে — scrollTop 356 → 356, page top -272 → -272 (page লাফায়নি); Pin করলে scroll-এও থাকে, unpin করলে আবার লুকায়
+    - সময় (debug build, 100%): page box jump-এ layout 2 ms, প্রথম image 577–609 ms, total 735–815 ms (page 400/801); wheel ×10-এ scroll থামার পর center page-এর image ~1.0 s; two-page row-এর দুই page ~1.1 s; rotate-এ state update 32 ms
+  - **136-page `DOC-20250217-WA0007.pdf` (128 MB)**: একই toolbar/page box (68-এ jump, 136-এ clamp), Fit page 97.7%, Fit width 137.8%; two-page 68 row, দুই page render; rotate-এ 848.2x611.9 → 611.9x848.2, stroke bbox অপরিবর্তিত; auto-hide-এ page লাফায় না
+  - **Rotate-এর pixel প্রমাণ** (136-page PDF, screenshot): একবার আঁকা highlighter stroke 0/90/180/270° — চারটাতেই একই page point-এ yellow pixel পাওয়া গেছে (30 px ব্যাসার্ধে 2965/2961/2966/2967 px); page surface আর ink canvas-এর rect হুবহু এক (দুটোই ঘোরে)
+  - **শেষ build (temporary debug hook সরানোর পর)**: reload-এ `__cpdfDebug` নেই; আসল toolbar/dialog দিয়ে PDF খুলে — toolbar + page box (page 9-এ top 24), rotate 540x960 → 960x540, ink canvas == surface rect, চারবার ঘুরে আবার 540x960, 15 page-এ two-page 8 row, scroll-এ toolbar লুকায়, Pin-এ থাকে
+- সমস্যা/প্রশ্ন:
+  - Two-page জোড়া 1-2, 3-4… (Edge-এর "cover page আলাদা" অপশনটা করা হয়নি — চাইলে পরে)।
+  - Rotate শুধু দেখার জন্য; PDF-এ লেখা হয় না (এই step-এ চাওয়া হয়নি)।
+  - Fit mode চালু থাকলে rotate করলে zoom আবার fit হয়, তাই page box-এর আকার সামান্য বদলায় — এটাই প্রত্যাশিত।
+  - Toolbar scroll ছাড়াও mouse সরে গেলে লুকায় (Edge-এর মতো); চাইলে শুধু scroll-এ সীমিত করা যায়।
+  - সময়গুলো debug build-এর; scroll-এ দেরি এখনো WebP encode-এর জন্য (Gate E-তে মাপা হবে)।
+  - App খোলা রেখেছি test-এর জন্য।

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { PageView } from "./PageView";
@@ -14,6 +14,10 @@ const ZOOM_RENDER_DEBOUNCE_MS = 220;
 const PAGE_SIDE_PADDING = 48;
 const FIT_VERTICAL_MARGIN = 180;
 const RENDER_AHEAD_PAGES = 2;
+// Two-page view: the gap between the two pages of a row.
+const PAGE_ROW_GAP = 18;
+// Page box jump: leave a little air above the page that is scrolled to.
+const PAGE_VIEW_TOP_MARGIN = 24;
 // Smooth Ctrl+wheel / touchpad-pinch zoom. One 100 px wheel notch changes
 // zoom by about 16%; pinch sends many tiny deltas and accumulates smoothly.
 const WHEEL_ZOOM_RATE = 0.0015;
@@ -28,6 +32,9 @@ const PINCH_ZOOM_RATE = 0.01;
 const PINCH_MAX_DELTA_PX = 20;
 
 type FitMode = "page" | "width" | null;
+
+/** One page per row, or two pages side by side (1-2, 3-4, ...). */
+type PageViewMode = "single" | "two";
 
 type CachedEntry = {
   data: RenderedPage;
@@ -78,6 +85,27 @@ function nextZoomStep(current: number, direction: 1 | -1): number {
   return [...ZOOM_STEPS].reverse().find((step) => step < current - 0.01) ?? MIN_ZOOM;
 }
 
+/** Page indices that share the row of `pageIndex` in the current page view. */
+function rowIndicesFor(
+  pageIndex: number,
+  mode: PageViewMode,
+  pageCount: number,
+): number[] {
+  if (mode === "single" || pageCount === 0) return [pageIndex];
+  const start = pageIndex - (pageIndex % 2);
+  return start + 1 < pageCount ? [start, start + 1] : [start];
+}
+
+/** A page box on screen after rotation: a quarter turn swaps width/height. */
+function displaySize(
+  page: { width: number; height: number },
+  rotation: number,
+): { width: number; height: number } {
+  return rotation % 180 === 0
+    ? { width: page.width, height: page.height }
+    : { width: page.height, height: page.width };
+}
+
 function App() {
   const [doc, setDoc] = useState<PdfDocState | null>(null);
   const [busy, setBusy] = useState(false);
@@ -90,6 +118,11 @@ function App() {
   const [zoom, setZoom] = useState(100);
   const [fitMode, setFitMode] = useState<FitMode>(null);
   const [renderScale, setRenderScale] = useState(() => deviceScaleForZoom(100));
+  const [rotation, setRotation] = useState(0);
+  const [pageView, setPageView] = useState<PageViewMode>("single");
+  const [toolbarPinned, setToolbarPinned] = useState(false);
+  const [toolbarOpen, setToolbarOpen] = useState(true);
+  const [pageInput, setPageInput] = useState("1");
   const [, setCacheVersion] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -102,6 +135,12 @@ function App() {
   const zoomRef = useRef(100);
   const fitModeRef = useRef<FitMode>(null);
   const renderScaleRef = useRef(renderScale);
+  const rotationRef = useRef(0);
+  const pageViewRef = useRef<PageViewMode>("single");
+  const currentPageRef = useRef(1);
+  const toolbarPinnedRef = useRef(false);
+  const toolbarZoneRef = useRef<HTMLDivElement | null>(null);
+  const pageInputFocusedRef = useRef(false);
   const zoomTimerRef = useRef<number | null>(null);
   const zoomSettlingRef = useRef(false);
   const pendingAnchorRef = useRef<PendingAnchor | null>(null);
@@ -127,6 +166,21 @@ function App() {
   const drawingRef = useRef(false);
   const inkEnabledRef = useRef(true);
 
+  const pageCount = doc?.info.page_count ?? 0;
+
+  // A page can sit inside a row (two-page view), so offsetTop alone is not the
+  // position inside the scrolling stack. Sum the offsets up the tree.
+  const topInStack = useCallback((el: HTMLElement): number => {
+    let top = 0;
+    let node: HTMLElement | null = el;
+    const stack = stackRef.current;
+    while (node && node !== stack) {
+      top += node.offsetTop;
+      node = node.offsetParent as HTMLElement | null;
+    }
+    return top;
+  }, []);
+
   const computeCurrentPage = useCallback(() => {
     const root = scrollRef.current;
     const els = pageElsRef.current;
@@ -137,21 +191,36 @@ function App() {
     while (lo < hi) {
       const mid = (lo + hi) >> 1;
       const el = els[mid];
-      if (el.offsetTop + el.offsetHeight < center) lo = mid + 1;
+      if (topInStack(el) + el.offsetHeight < center) lo = mid + 1;
       else hi = mid;
     }
     const index = Number(els[lo].dataset.pageIndex ?? lo);
     return index + 1;
-  }, []);
+  }, [topInStack]);
 
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
     scrollRafRef.current = window.requestAnimationFrame(() => {
       scrollRafRef.current = null;
       const next = computeCurrentPage();
+      currentPageRef.current = next;
       setCurrentPage((prev) => (prev === next ? prev : next));
     });
   }, [computeCurrentPage]);
+
+  // Scrolling the viewer (never a toolbar button) tucks the toolbar away.
+  const toolbarHasTextFocus = useCallback((): boolean => {
+    const active = document.activeElement as HTMLElement | null;
+    return !!active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA");
+  }, []);
+
+  const handleViewerScroll = useCallback(() => {
+    handleScroll();
+    if (toolbarPinnedRef.current) return;
+    // Do not yank the toolbar away while the page box is being typed into.
+    if (toolbarHasTextFocus()) return;
+    setToolbarOpen(false);
+  }, [handleScroll, toolbarHasTextFocus]);
 
   useEffect(
     () => () => {
@@ -273,7 +342,7 @@ function App() {
       const distance = (index: number) => {
         const el = els[index];
         if (!el) return Number.POSITIVE_INFINITY;
-        return Math.abs(el.offsetTop + el.offsetHeight / 2 - center);
+        return Math.abs(topInStack(el) + el.offsetHeight / 2 - center);
       };
       return [...indices].sort((a, b) => {
         const da = distance(a);
@@ -282,7 +351,7 @@ function App() {
         return a - b;
       });
     },
-    [],
+    [topInStack],
   );
 
   // Visible pages plus two pages on each side. pump() re-reads this before
@@ -556,7 +625,7 @@ function App() {
       observer.disconnect();
       if (observerRef.current === observer) observerRef.current = null;
     };
-  }, [doc, computeCurrentPage]);
+  }, [doc, pageView, computeCurrentPage]);
 
   // Apply a pending zoom anchor after the new page sizes are laid out. This is
   // what keeps the cursor point (or the page at viewport centre) fixed.
@@ -623,8 +692,38 @@ function App() {
       root.scrollLeft = 0;
       root.focus({ preventScroll: true });
     }
+    currentPageRef.current = 1;
     setCurrentPage(1);
   }, [doc]);
+
+  // Rotating the document or switching the page view re-flows every page, so
+  // bring the page that was being read back to the middle of the viewport.
+  const layoutModeRef = useRef({ rotation, pageView });
+  useLayoutEffect(() => {
+    const previous = layoutModeRef.current;
+    const changed = previous.rotation !== rotation || previous.pageView !== pageView;
+    layoutModeRef.current = { rotation, pageView };
+    if (!changed || !doc) return;
+
+    const root = scrollRef.current;
+    const stack = stackRef.current;
+    if (!root || !stack) return;
+    const els = Array.from(stack.querySelectorAll<HTMLElement>("[data-page-index]"));
+    pageElsRef.current = els;
+    if (els.length === 0) return;
+
+    stack.style.transform = "translateX(0px)";
+    const index = Math.min(els.length - 1, Math.max(0, currentPageRef.current - 1));
+    const el = els[index];
+    if (!el) return;
+    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+    root.scrollTop = clamp(
+      topInStack(el) + el.offsetHeight / 2 - root.clientHeight / 2,
+      0,
+      maxTop,
+    );
+    handleScroll();
+  }, [doc, rotation, pageView, topInStack, handleScroll]);
 
   const fitZoomFor = useCallback(
     (mode: FitMode, pageIndex: number, infoOverride?: PdfInfo): number | null => {
@@ -632,13 +731,26 @@ function App() {
       const root = scrollRef.current;
       const info = infoOverride ?? doc?.info;
       if (!root || !info) return null;
-      const page = info.pages[pageIndex] ?? info.pages[0];
-      if (!page || page.width <= 0 || page.height <= 0) return null;
+
+      // Fit the whole row: one page in single view, both pages (plus the gap)
+      // in two-page view, in the sizes they actually occupy after rotation.
+      const indexPath = rowIndicesFor(pageIndex, pageViewRef.current, info.page_count);
+      let rowWidth = 0;
+      let rowHeight = 0;
+      for (const index of indexPath) {
+        const page = info.pages[index];
+        if (!page || page.width <= 0 || page.height <= 0) continue;
+        const box = displaySize(page, rotationRef.current);
+        rowWidth += box.width;
+        rowHeight = Math.max(rowHeight, box.height);
+      }
+      if (rowWidth <= 0 || rowHeight <= 0) return null;
+      rowWidth += PAGE_ROW_GAP * (indexPath.length - 1);
 
       const availableWidth = Math.max(80, root.clientWidth - PAGE_SIDE_PADDING);
       const availableHeight = Math.max(80, root.clientHeight - FIT_VERTICAL_MARGIN);
-      const widthZoom = (availableWidth / page.width) * 100;
-      const heightZoom = (availableHeight / page.height) * 100;
+      const widthZoom = (availableWidth / rowWidth) * 100;
+      const heightZoom = (availableHeight / rowHeight) * 100;
       const raw = mode === "width" ? widthZoom : Math.min(widthZoom, heightZoom);
       return clamp(raw, MIN_ZOOM, MAX_ZOOM);
     },
@@ -690,31 +802,102 @@ function App() {
     [changeZoom, cancelPendingWheelZoom, captureViewportCenterAnchor],
   );
 
-  // Recalculate Fit page/Fit width whenever the viewer changes size.
+  // Rotate the whole document by 90 degrees (page view and ink rotate with it).
+  const rotateDocument = useCallback(() => {
+    const next = (rotationRef.current + 90) % 360;
+    rotationRef.current = next;
+    setRotation(next);
+  }, []);
+
+  const togglePageView = useCallback(() => {
+    const next: PageViewMode = pageViewRef.current === "single" ? "two" : "single";
+    pageViewRef.current = next;
+    setPageView(next);
+  }, []);
+
+  const toggleToolbarPin = useCallback(() => {
+    const next = !toolbarPinnedRef.current;
+    toolbarPinnedRef.current = next;
+    setToolbarPinned(next);
+    if (next) setToolbarOpen(true);
+  }, []);
+
+  const handleToolbarPointerLeave = useCallback(() => {
+    if (toolbarPinnedRef.current) return;
+    // Keep the page box from sliding away while it is being typed into.
+    if (toolbarHasTextFocus()) return;
+    setToolbarOpen(false);
+  }, [toolbarHasTextFocus]);
+
+  // Page box: jump to a page number typed by the user.
+  const scrollToPage = useCallback(
+    (page: number) => {
+      const root = scrollRef.current;
+      const els = pageElsRef.current;
+      if (!root || els.length === 0) return;
+      const el = els[clamp(page, 1, els.length) - 1];
+      if (!el) return;
+      const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+      root.scrollTop = clamp(topInStack(el) - PAGE_VIEW_TOP_MARGIN, 0, maxTop);
+      handleScroll();
+    },
+    [handleScroll, topInStack],
+  );
+
+  const commitPageInput = useCallback(() => {
+    const parsed = Number.parseInt(pageInput, 10);
+    const page = clamp(
+      Number.isFinite(parsed) ? parsed : currentPageRef.current,
+      1,
+      Math.max(1, pageCount),
+    );
+    setPageInput(String(page));
+    scrollToPage(page);
+  }, [pageCount, pageInput, scrollToPage]);
+
+  // Keep the page box in step with the page at the middle of the viewport,
+  // unless the user is typing in it.
+  useEffect(() => {
+    if (!pageInputFocusedRef.current) setPageInput(String(currentPage));
+  }, [currentPage]);
+
+
+  // Recalculate Fit page/Fit width whenever the viewer or the page layout
+  // changes (window resize, rotation, page view).
   useEffect(() => {
     if (!doc || !fitMode) return;
     const root = scrollRef.current;
     if (!root) return;
 
     let raf = 0;
+    const refit = () => {
+      const mode = fitModeRef.current;
+      if (!mode) return;
+      const pageIndex = Math.max(0, computeCurrentPage() - 1);
+      const nextZoom = fitZoomFor(mode, pageIndex);
+      if (nextZoom === null || Math.abs(nextZoom - zoomRef.current) < 0.01) {
+        return;
+      }
+      const anchor =
+        mode === "page"
+          ? capturePageCenterAnchor(pageIndex)
+          : captureViewportCenterAnchor(pageIndex);
+      changeZoom(nextZoom, { fit: mode, anchor });
+    };
     const observer = new ResizeObserver(() => {
       if (raf !== 0) cancelAnimationFrame(raf);
       raf = requestAnimationFrame(() => {
-        const mode = fitModeRef.current;
-        if (!mode) return;
-        const pageIndex = Math.max(0, computeCurrentPage() - 1);
-        const nextZoom = fitZoomFor(mode, pageIndex);
-        if (nextZoom === null || Math.abs(nextZoom - zoomRef.current) < 0.01) {
-          return;
-        }
-        const anchor =
-          mode === "page"
-            ? capturePageCenterAnchor(pageIndex)
-            : captureViewportCenterAnchor(pageIndex);
-        changeZoom(nextZoom, { fit: mode, anchor });
+        raf = 0;
+        refit();
       });
     });
     observer.observe(root);
+
+    if (raf !== 0) cancelAnimationFrame(raf);
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      refit();
+    });
 
     return () => {
       if (raf !== 0) cancelAnimationFrame(raf);
@@ -723,6 +906,8 @@ function App() {
   }, [
     doc,
     fitMode,
+    rotation,
+    pageView,
     changeZoom,
     capturePageCenterAnchor,
     captureViewportCenterAnchor,
@@ -950,8 +1135,22 @@ function App() {
     }
   }
 
-  const pageCount = doc?.info.page_count ?? 0;
   const visibleSet = new Set(visiblePages);
+  const toolbarVisible = toolbarPinned || toolbarOpen;
+
+  // Rows of the scroll stack: one page each, or two pages side by side.
+  const rows = useMemo(() => {
+    const pages = doc?.info.pages ?? [];
+    const result: number[][] = [];
+    if (pageView === "single") {
+      for (let index = 0; index < pages.length; index++) result.push([index]);
+    } else {
+      for (let index = 0; index < pages.length; index += 2) {
+        result.push(index + 1 < pages.length ? [index, index + 1] : [index]);
+      }
+    }
+    return result;
+  }, [doc, pageView]);
 
   // Fall back to the newest cached image of the same page while the sharp
   // image for the new zoom is being rendered. Old images stretch temporarily.
@@ -973,20 +1172,147 @@ function App() {
     <main className="app">
       {!doc ? (
         <div className="empty-state">
-          <button className="open-button" onClick={handleOpenPdf} disabled={busy}>
+          <button className="open-button" onClick={() => handleOpenPdf()} disabled={busy}>
             {busy ? "Opening…" : "Open PDF"}
           </button>
           {error && <p className="error">{error}</p>}
         </div>
       ) : (
         <>
-          <button
-            className="open-button open-button--floating"
-            onClick={handleOpenPdf}
-            disabled={busy}
+          {/* Overlay toolbar: it never takes layout space, so showing or hiding
+              it cannot move the pages. */}
+          <div
+            ref={toolbarZoneRef}
+            className={`toolbar-zone${toolbarVisible ? " toolbar-zone--open" : ""}`}
+            onPointerEnter={() => setToolbarOpen(true)}
+            onPointerMove={() => {
+              // Coming back to the top edge after a scroll re-opens it even if
+              // the pointer never left the thin strip.
+              if (!toolbarOpen && !toolbarPinnedRef.current) setToolbarOpen(true);
+            }}
+            onPointerLeave={handleToolbarPointerLeave}
           >
-            {busy ? "Opening…" : "Open PDF"}
-          </button>
+            <div
+              className="toolbar"
+              role="toolbar"
+              aria-label="Document toolbar"
+              aria-hidden={!toolbarVisible}
+            >
+              <div className="toolbar-group toolbar-group--left">
+                <button
+                  className="toolbar-button toolbar-button--strong"
+                  onClick={() => handleOpenPdf()}
+                  disabled={busy}
+                  title="Open a PDF"
+                >
+                  {busy ? "Opening…" : "Open PDF"}
+                </button>
+              </div>
+
+              <div className="toolbar-group toolbar-group--center">
+                <form
+                  className="page-box"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    commitPageInput();
+                  }}
+                >
+                  <input
+                    className="page-box-input"
+                    value={pageInput}
+                    inputMode="numeric"
+                    aria-label="Current page"
+                    title="Type a page number and press Enter"
+                    onChange={(e) => setPageInput(e.target.value.replace(/[^0-9]/g, ""))}
+                    onFocus={() => {
+                      pageInputFocusedRef.current = true;
+                    }}
+                    onBlur={() => {
+                      pageInputFocusedRef.current = false;
+                      setPageInput(String(currentPageRef.current));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape") {
+                        setPageInput(String(currentPageRef.current));
+                        e.currentTarget.blur();
+                      }
+                    }}
+                  />
+                  <span className="page-box-total">/ {pageCount}</span>
+                </form>
+              </div>
+
+              <div className="toolbar-group toolbar-group--right">
+                <button
+                  className="toolbar-icon"
+                  onClick={() => stepZoomBy(-1)}
+                  disabled={zoom <= MIN_ZOOM}
+                  aria-label="Zoom out"
+                  title="Zoom out"
+                >
+                  −
+                </button>
+                <span className="zoom-value" aria-live="polite" title="Ctrl+0 = 100%">
+                  {Math.round(zoom)}%
+                </span>
+                <button
+                  className="toolbar-icon"
+                  onClick={() => stepZoomBy(1)}
+                  disabled={zoom >= MAX_ZOOM}
+                  aria-label="Zoom in"
+                  title="Zoom in"
+                >
+                  +
+                </button>
+                <button
+                  className="toolbar-button"
+                  aria-pressed={fitMode === "page"}
+                  onClick={() => handleFit("page")}
+                  title="Fit the current page in the window"
+                >
+                  Fit page
+                </button>
+                <button
+                  className="toolbar-button"
+                  aria-pressed={fitMode === "width"}
+                  onClick={() => handleFit("width")}
+                  title="Fit the page width in the window"
+                >
+                  Fit width
+                </button>
+                <span className="toolbar-separator" aria-hidden="true" />
+                <button
+                  className="toolbar-icon"
+                  onClick={rotateDocument}
+                  aria-label="Rotate document 90 degrees"
+                  title="Rotate 90°"
+                >
+                  ⟳
+                </button>
+                <button
+                  className="toolbar-button"
+                  aria-pressed={pageView === "two"}
+                  onClick={togglePageView}
+                  title={
+                    pageView === "two"
+                      ? "Show one page at a time"
+                      : "Show two pages side by side"
+                  }
+                >
+                  {pageView === "two" ? "2 pages" : "1 page"}
+                </button>
+                <button
+                  className="toolbar-button"
+                  aria-pressed={toolbarPinned}
+                  onClick={toggleToolbarPin}
+                  title={toolbarPinned ? "Unpin the toolbar" : "Keep the toolbar visible"}
+                >
+                  {toolbarPinned ? "Pinned" : "Pin"}
+                </button>
+              </div>
+            </div>
+          </div>
+
           {error && <p className="error error--floating">{error}</p>}
 
           <div className="ink-actions">
@@ -1019,68 +1345,32 @@ function App() {
             {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}
           </span>
 
-          <div className="zoom-controls" role="group" aria-label="Zoom controls">
-            <button
-              className="zoom-button"
-              onClick={() => stepZoomBy(-1)}
-              disabled={zoom <= MIN_ZOOM}
-              aria-label="Zoom out"
-              title="Zoom out"
-            >
-              −
-            </button>
-            <span className="zoom-value" aria-live="polite" title="Ctrl+0 = 100%">
-              {Math.round(zoom)}%
-            </span>
-            <button
-              className="zoom-button"
-              onClick={() => stepZoomBy(1)}
-              disabled={zoom >= MAX_ZOOM}
-              aria-label="Zoom in"
-              title="Zoom in"
-            >
-              +
-            </button>
-            <span className="zoom-separator" aria-hidden="true" />
-            <button
-              className="zoom-fit"
-              aria-pressed={fitMode === "page"}
-              onClick={() => handleFit("page")}
-              title="Fit the current page in the window"
-            >
-              Fit page
-            </button>
-            <button
-              className="zoom-fit"
-              aria-pressed={fitMode === "width"}
-              onClick={() => handleFit("width")}
-              title="Fit the current page width in the window"
-            >
-              Fit width
-            </button>
-          </div>
-
-          <span className="page-indicator" title="Current page / total pages">
-            {currentPage} / {pageCount}
-          </span>
-
-          <div className="viewer" ref={scrollRef} tabIndex={-1} onScroll={handleScroll}>
+          <div className="viewer" ref={scrollRef} tabIndex={-1} onScroll={handleViewerScroll}>
             <div className="pages-stack" ref={stackRef}>
-              {doc.info.pages.map((info, index) => (
-                <PageView
-                  key={`${doc.key}-${index}`}
-                  pageIndex={index}
-                  info={info}
-                  widthCss={Math.max(1, (info.width * zoom) / 100)}
-                  rendered={renderedForPage(index)}
-                  mountCanvas={visibleSet.has(index)}
-                  tool={tool}
-                  inkEnabled={inkEnabled}
-                  inkVersion={inkVersion}
-                  strokesByPageRef={strokesByPageRef}
-                  drawingRef={drawingRef}
-                  onStrokeCommitted={handleStrokeCommitted}
-                />
+              {rows.map((row) => (
+                <div className="page-row" key={`row-${row[0]}`}>
+                  {row.map((index) => {
+                    const info = doc.info.pages[index];
+                    if (!info) return null;
+                    return (
+                      <PageView
+                        key={`${doc.key}-${index}`}
+                        pageIndex={index}
+                        info={info}
+                        widthCss={Math.max(1, (info.width * zoom) / 100)}
+                        rotation={rotation}
+                        rendered={renderedForPage(index)}
+                        mountCanvas={visibleSet.has(index)}
+                        tool={tool}
+                        inkEnabled={inkEnabled}
+                        inkVersion={inkVersion}
+                        strokesByPageRef={strokesByPageRef}
+                        drawingRef={drawingRef}
+                        onStrokeCommitted={handleStrokeCommitted}
+                      />
+                    );
+                  })}
+                </div>
               ))}
             </div>
           </div>

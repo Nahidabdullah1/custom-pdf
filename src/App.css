@@ -60,16 +60,6 @@ body {
   cursor: default;
 }
 
-.open-button--floating {
-  position: fixed;
-  top: 16px;
-  left: 16px;
-  z-index: 20;
-  padding: 8px 16px;
-  font-size: 13px;
-  background-color: rgba(240, 240, 240, 0.92);
-}
-
 /* Continuous scroll container: native wheel, scrollbars and keyboard scroll. */
 .viewer {
   width: 100%;
@@ -79,6 +69,169 @@ body {
   background-color: #262626;
   scrollbar-gutter: stable;
   outline: none;
+}
+
+/* Overlay toolbar: fixed, so hiding it never re-flows the pages. */
+.toolbar-zone {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  height: 10px;
+  pointer-events: auto;
+}
+
+.toolbar-zone--open {
+  height: 52px;
+}
+
+.toolbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 12px;
+  box-sizing: border-box;
+  height: 44px;
+  padding: 0 10px;
+  background-color: rgba(32, 32, 32, 0.94);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    transform 160ms ease,
+    opacity 160ms ease;
+}
+
+.toolbar-zone--open .toolbar {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.toolbar-group--left {
+  justify-content: flex-start;
+}
+
+.toolbar-group--center {
+  justify-content: center;
+}
+
+.toolbar-group--right {
+  justify-content: flex-end;
+}
+
+.toolbar-button,
+.toolbar-icon {
+  border: none;
+  border-radius: 5px;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.9);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease;
+}
+
+.toolbar-button {
+  padding: 6px 10px;
+  white-space: nowrap;
+}
+
+.toolbar-button--strong {
+  padding: 6px 14px;
+  background-color: rgba(240, 240, 240, 0.92);
+  color: #1d1d1d;
+}
+
+.toolbar-icon {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.toolbar-button:hover:not(:disabled),
+.toolbar-icon:hover:not(:disabled) {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.toolbar-button--strong:hover:not(:disabled) {
+  background-color: #ffffff;
+  color: #1d1d1d;
+}
+
+.toolbar-button:disabled,
+.toolbar-icon:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.toolbar-button[aria-pressed="true"] {
+  background-color: #ffd43b;
+  color: #1a1a1a;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+}
+
+.toolbar-button:focus-visible,
+.toolbar-icon:focus-visible,
+.page-box-input:focus-visible {
+  outline: 2px solid #6cb6ff;
+  outline-offset: 1px;
+}
+
+.toolbar-separator {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+.page-box {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  background-color: rgba(0, 0, 0, 0.35);
+}
+
+.page-box-input {
+  width: 36px;
+  padding: 2px 0;
+  border: none;
+  border-radius: 3px;
+  background-color: transparent;
+  color: #f2f2f2;
+  font-family: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.page-box-total {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .pages-stack {
@@ -94,6 +247,13 @@ body {
   box-sizing: border-box;
 }
 
+.pages-stack .page-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 18px;
+}
+
 .page-frame {
   position: relative;
   flex: 0 0 auto;
@@ -104,6 +264,17 @@ body {
     0 2px 8px rgba(0, 0, 0, 0.4);
   /* Keep multiply blending local to this page (image/placeholder + ink). */
   isolation: isolate;
+}
+
+/* The page surface keeps its own (unrotated) size and is turned by CSS, so
+   ink coordinates, pointer mapping and rendering all stay in page space. */
+.page-surface {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  transform-origin: 50% 50%;
+  transform-style: preserve-3d;
+  background-color: #ffffff;
 }
 
 .page-placeholder {
@@ -141,8 +312,8 @@ body {
 
 .ink-actions {
   position: fixed;
-  top: 16px;
-  right: 28px;
+  top: 60px;
+  right: 20px;
   z-index: 20;
   display: flex;
   align-items: center;
@@ -211,100 +382,13 @@ body {
   pointer-events: none;
 }
 
-.zoom-controls {
-  position: fixed;
-  right: 28px;
-  bottom: 44px;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 6px;
-  border-radius: 8px;
-  background-color: rgba(0, 0, 0, 0.62);
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
-}
-
-.zoom-button {
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: none;
-  border-radius: 5px;
-  background-color: rgba(240, 240, 240, 0.92);
-  color: #1d1d1d;
-  font-family: inherit;
-  font-size: 17px;
-  font-weight: 700;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.zoom-button:hover:not(:disabled),
-.zoom-fit:hover {
-  background-color: #ffffff;
-}
-
-.zoom-button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
 .zoom-value {
-  min-width: 46px;
+  min-width: 44px;
   color: rgba(255, 255, 255, 0.92);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: center;
   letter-spacing: 0.2px;
-}
-
-.zoom-separator {
-  width: 1px;
-  height: 22px;
-  margin: 0 2px;
-  background-color: rgba(255, 255, 255, 0.28);
-}
-
-.zoom-fit {
-  padding: 6px 10px;
-  border: none;
-  border-radius: 5px;
-  background-color: rgba(240, 240, 240, 0.8);
-  color: #1d1d1d;
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.zoom-fit[aria-pressed="true"] {
-  background-color: #ffd43b;
-  color: #1a1a1a;
-  font-weight: 700;
-  box-shadow: inset 0 0 0 2px rgba(0, 0, 0, 0.35);
-}
-
-.zoom-button:focus-visible,
-.zoom-fit:focus-visible {
-  outline: 2px solid #6cb6ff;
-  outline-offset: 2px;
-}
-
-.page-indicator {
-  position: fixed;
-  right: 28px;
-  bottom: 12px;
-  z-index: 20;
-  padding: 5px 11px;
-  border-radius: 999px;
-  background-color: rgba(0, 0, 0, 0.58);
-  color: rgba(255, 255, 255, 0.88);
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: 0.3px;
-  pointer-events: none;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .error {
@@ -319,11 +403,11 @@ body {
 
 .error--floating {
   position: fixed;
-  top: 16px;
+  top: 60px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 20;
+  z-index: 25;
   padding: 8px 12px;
   border-radius: 6px;
-  background-color: rgba(0, 0, 0, 0.65);
+  background-color: rgba(0, 0, 0, 0.72);
 }

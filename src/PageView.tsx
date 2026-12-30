@@ -10,7 +10,9 @@ import {
   buildPenPath,
   clearCanvas,
   compositeHighlight,
+  mappingFor,
   pointFromEvent,
+  type PageMapping,
   type PagePoint,
   type Stroke,
   type Tool,
@@ -35,7 +37,10 @@ type RefLike<T> = { current: T };
 type PageViewProps = {
   pageIndex: number;
   info: PageInfo;
+  /** Page width in CSS pixels at the current zoom, before rotation. */
   widthCss: number;
+  /** Document rotation in degrees: 0, 90, 180 or 270. */
+  rotation: number;
   rendered: RenderedPage | null;
   mountCanvas: boolean;
   tool: Tool;
@@ -49,13 +54,13 @@ type PageViewProps = {
 function appendCoalescedPoints(
   points: PagePoint[],
   native: PointerEvent,
-  rect: DOMRect,
+  mapping: PageMapping,
 ): void {
   const coalesced =
     typeof native.getCoalescedEvents === "function" ? native.getCoalescedEvents() : [];
   const events = coalesced.length > 0 ? coalesced : [native];
   for (const ev of events) {
-    const point = pointFromEvent(ev, rect);
+    const point = pointFromEvent(ev, mapping);
     const last = points[points.length - 1];
     if (!last || last[0] !== point[0] || last[1] !== point[1]) {
       points.push(point);
@@ -67,6 +72,7 @@ function PageViewComponent({
   pageIndex,
   info,
   widthCss,
+  rotation,
   rendered,
   mountCanvas,
   tool,
@@ -77,6 +83,7 @@ function PageViewComponent({
   onStrokeCommitted,
 }: PageViewProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const dryCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const dryCtxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -91,8 +98,15 @@ function PageViewComponent({
 
   const currentStrokeRef = useRef<Stroke | null>(null);
   const activePointerIdRef = useRef<number | null>(null);
-  const rectRef = useRef<DOMRect | null>(null);
+  const mappingRef = useRef<PageMapping | null>(null);
   const rafRef = useRef<number | null>(null);
+
+  const pageHeightCss = (widthCss * info.height) / Math.max(1, info.width);
+  const quarterTurn = rotation % 180 !== 0;
+  // A quarter turn swaps the box the page occupies in the scroll layout while
+  // the page surface itself keeps its own size and is rotated with CSS.
+  const frameWidth = quarterTurn ? pageHeightCss : widthCss;
+  const frameHeight = quarterTurn ? widthCss : pageHeightCss;
 
   // Redraw the dry layer only (finished strokes on this page).
   const redrawDry = useCallback(() => {
@@ -151,13 +165,13 @@ function PageViewComponent({
   }, [drawWetFrame]);
 
   // Mount canvases only while this page is visible. Size them (and the
-  // offscreen buffer) to the page frame and redraw stored strokes on mount.
+  // offscreen buffer) to the page surface and redraw stored strokes on mount.
   useLayoutEffect(() => {
     if (!mountCanvas) return;
-    const frame = frameRef.current;
+    const surface = surfaceRef.current;
     const dry = dryCanvasRef.current;
     const wet = wetCanvasRef.current;
-    if (!frame || !dry || !wet) return;
+    if (!surface || !dry || !wet) return;
 
     if (!scratchCanvasRef.current) {
       scratchCanvasRef.current = document.createElement("canvas");
@@ -165,9 +179,10 @@ function PageViewComponent({
     const scratch = scratchCanvasRef.current;
 
     const sync = () => {
-      const rect = frame.getBoundingClientRect();
-      const width = rect.width;
-      const height = rect.height;
+      // clientWidth/clientHeight ignore the CSS rotation, so the canvas keeps
+      // the page's own (unrotated) pixel grid.
+      const width = surface.clientWidth;
+      const height = surface.clientHeight;
       if (width <= 0 || height <= 0) return;
 
       const dpr = window.devicePixelRatio || 1;
@@ -198,7 +213,7 @@ function PageViewComponent({
 
     sync();
     const observer = new ResizeObserver(sync);
-    observer.observe(frame);
+    observer.observe(surface);
     return () => {
       observer.disconnect();
       if (rafRef.current !== null) {
@@ -234,17 +249,17 @@ function PageViewComponent({
     if (drawingRef.current) return;
 
     const canvas = wetCanvasRef.current;
-    const frame = frameRef.current;
-    if (!canvas || !frame) return;
-    const rect = frame.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
+    const surface = surfaceRef.current;
+    if (!canvas || !surface) return;
+    const mapping = mappingFor(surface, rotation);
+    if (!mapping) return;
 
     e.preventDefault();
-    rectRef.current = rect;
+    mappingRef.current = mapping;
     activePointerIdRef.current = e.pointerId;
     currentStrokeRef.current = {
       tool,
-      points: [pointFromEvent(e, rect)],
+      points: [pointFromEvent(e, mapping)],
     };
     drawingRef.current = true;
     try {
@@ -258,11 +273,11 @@ function PageViewComponent({
   function handlePointerMove(e: ReactPointerEvent<HTMLCanvasElement>) {
     if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
     if (!inkEnabled) return;
-    const rect = rectRef.current;
+    const mapping = mappingRef.current;
     const stroke = currentStrokeRef.current;
-    if (!rect || !stroke) return;
+    if (!mapping || !stroke) return;
 
-    appendCoalescedPoints(stroke.points, e.nativeEvent, rect);
+    appendCoalescedPoints(stroke.points, e.nativeEvent, mapping);
     scheduleWetDraw();
   }
 
@@ -273,15 +288,15 @@ function PageViewComponent({
   ) {
     if (!drawingRef.current || activePointerIdRef.current !== pointerId) return;
 
-    const rect = rectRef.current;
+    const mapping = mappingRef.current;
     const stroke = currentStrokeRef.current;
-    if (addFinalPoints && native && rect && stroke) {
-      appendCoalescedPoints(stroke.points, native, rect);
+    if (addFinalPoints && native && mapping && stroke) {
+      appendCoalescedPoints(stroke.points, native, mapping);
     }
 
     drawingRef.current = false;
     activePointerIdRef.current = null;
-    rectRef.current = null;
+    mappingRef.current = null;
 
     const canvas = wetCanvasRef.current;
     if (canvas && canvas.hasPointerCapture(pointerId)) {
@@ -307,39 +322,49 @@ function PageViewComponent({
       className="page-frame"
       data-page-index={pageIndex}
       style={{
-        width: `${Math.max(1, widthCss)}px`,
-        aspectRatio: `${info.width} / ${info.height}`,
+        width: `${Math.max(1, frameWidth)}px`,
+        height: `${Math.max(1, frameHeight)}px`,
       }}
     >
-      {mountCanvas && rendered ? (
-        <img
-          className="page-image"
-          src={rendered.url}
-          alt={`Page ${pageIndex + 1}`}
-          draggable={false}
-        />
-      ) : (
-        <div className="page-placeholder" aria-label={`Page ${pageIndex + 1} placeholder`} />
-      )}
-      {mountCanvas && (
-        <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />
-      )}
-      {mountCanvas && (
-        <canvas
-          ref={wetCanvasRef}
-          className="ink-layer ink-layer--wet"
-          aria-hidden="true"
-          style={{
-            pointerEvents: inkEnabled ? "auto" : "none",
-            cursor: inkEnabled ? "crosshair" : "default",
-          }}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={(e) => finishStroke(e.pointerId, e.nativeEvent, true)}
-          onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
-          onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
-        />
-      )}
+      <div
+        ref={surfaceRef}
+        className="page-surface"
+        style={{
+          width: `${Math.max(1, widthCss)}px`,
+          height: `${Math.max(1, pageHeightCss)}px`,
+          transform: `rotate(${rotation}deg)`,
+        }}
+      >
+        {mountCanvas && rendered ? (
+          <img
+            className="page-image"
+            src={rendered.url}
+            alt={`Page ${pageIndex + 1}`}
+            draggable={false}
+          />
+        ) : (
+          <div className="page-placeholder" aria-label={`Page ${pageIndex + 1} placeholder`} />
+        )}
+        {mountCanvas && (
+          <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />
+        )}
+        {mountCanvas && (
+          <canvas
+            ref={wetCanvasRef}
+            className="ink-layer ink-layer--wet"
+            aria-hidden="true"
+            style={{
+              pointerEvents: inkEnabled ? "auto" : "none",
+              cursor: inkEnabled ? "crosshair" : "default",
+            }}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={(e) => finishStroke(e.pointerId, e.nativeEvent, true)}
+            onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
+            onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
+          />
+        )}
+      </div>
     </div>
   );
 }
