@@ -3,6 +3,8 @@
   font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
   /* Height of the browser-style tab strip above the viewer. */
   --tab-bar-height: 38px;
+  /* How much vertical space the tab strip takes from the page layout. */
+  --chrome-offset: 38px;
 }
 
 html,
@@ -135,7 +137,7 @@ body {
 .tab-panel {
   display: none;
   position: absolute;
-  top: var(--tab-bar-height);
+  top: var(--chrome-offset);
   left: 0;
   right: 0;
   bottom: 0;
@@ -272,7 +274,7 @@ body {
 /* Overlay toolbar: fixed, so hiding it never re-flows the pages. */
 .toolbar-zone {
   position: fixed;
-  top: var(--tab-bar-height);
+  top: var(--chrome-offset);
   left: 0;
   right: 0;
   z-index: 30;
@@ -443,7 +445,7 @@ body {
   min-height: 100%;
   /* No horizontal padding: a row that fits the viewer must not create a
      horizontal scrollbar; Fit page/Fit width already leave PAGE_SIDE_PADDING. */
-  padding: calc(84px + var(--tab-bar-height)) 0 108px;
+  padding: calc(84px + var(--chrome-offset)) 0 108px;
   box-sizing: border-box;
 }
 
@@ -531,7 +533,7 @@ body {
 
 .ink-actions {
   position: fixed;
-  top: calc(60px + var(--tab-bar-height));
+  top: calc(60px + var(--chrome-offset));
   right: 20px;
   z-index: 20;
   display: flex;
@@ -622,7 +624,7 @@ body {
 
 .error--floating {
   position: fixed;
-  top: calc(60px + var(--tab-bar-height));
+  top: calc(60px + var(--chrome-offset));
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
@@ -635,7 +637,7 @@ body {
    the pages or changes the scroll position. */
 .contents-pane {
   position: fixed;
-  top: calc(44px + var(--tab-bar-height));
+  top: calc(44px + var(--chrome-offset));
   left: 0;
   bottom: 0;
   z-index: 26;
@@ -901,7 +903,7 @@ body {
 /* Small floating Find box below the toolbar. */
 .find-bar {
   position: fixed;
-  top: calc(52px + var(--tab-bar-height));
+  top: calc(52px + var(--chrome-offset));
   left: 50%;
   z-index: 29;
   display: flex;
@@ -946,4 +948,124 @@ body {
   width: 26px;
   height: 26px;
   font-size: 14px;
+}
+
+
+/* ---- F11 fullscreen: the chrome becomes a hover overlay at the very top ---- */
+.app--fullscreen {
+  /* The page uses the full window; revealing the chrome must not move it. */
+  --chrome-offset: 0px;
+}
+
+.app--fullscreen .tab-bar {
+  transform: translateY(-100%);
+  transition: transform 160ms ease;
+}
+
+.app--fullscreen.app--chrome .tab-bar {
+  transform: translateY(0);
+}
+
+.app--fullscreen .toolbar-zone {
+  height: 8px;
+}
+
+.app--fullscreen.app--chrome .toolbar-zone {
+  height: 52px;
+}
+
+/* Reveal the toolbar only with the chrome; before that it stays hidden even
+   when its hover strip was touched. */
+.app--fullscreen .toolbar-zone .toolbar {
+  top: var(--tab-bar-height);
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.app--fullscreen.app--chrome .toolbar-zone .toolbar {
+  transform: translateY(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* Pen/Highlighter stay visible while presenting is off; they move below the
+   toolbar only while the chrome overlay is showing. */
+.app--fullscreen .ink-actions {
+  top: 8px;
+  transition: top 160ms ease;
+}
+
+.app--fullscreen.app--chrome .ink-actions {
+  top: 90px;
+}
+
+.app--fullscreen .find-bar {
+  top: 12px;
+}
+
+.app--fullscreen.app--chrome .find-bar {
+  top: 90px;
+}
+
+.app--fullscreen .error--floating {
+  top: 12px;
+}
+
+.app--fullscreen.app--chrome .error--floating {
+  top: 90px;
+}
+
+.app--fullscreen .contents-pane {
+  top: 0;
+}
+
+/* ---- Presentation mode: one page, fit to the screen, read-only ---- */
+.presentation {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background-color: #000000;
+  cursor: pointer;
+}
+
+.presentation-page {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.presentation-surface {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform-origin: 50% 50%;
+  background-color: #ffffff;
+}
+
+.presentation-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.presentation-placeholder {
+  width: 100%;
+  height: 100%;
+  background-color: #ffffff;
+}
+
+.presentation-counter {
+  position: absolute;
+  right: 18px;
+  bottom: 14px;
+  color: rgba(255, 255, 255, 0.55);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
 }

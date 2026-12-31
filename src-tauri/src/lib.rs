@@ -560,10 +560,87 @@ fn enable_webview2_pinch(window: &tauri::WebviewWindow) {
     });
 }
 
+// The window size and position to go back to when fullscreen ends.
+#[derive(Default)]
+struct WindowState {
+    restore: Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
+}
+
+/// Enter or leave true fullscreen. The window's own size and position are saved
+/// on the way in and put back on the way out, so F11 (or leaving presentation
+/// mode) returns the window exactly where it was.
+#[tauri::command(async)]
+fn set_window_fullscreen(
+    window: tauri::WebviewWindow,
+    state: State<'_, WindowState>,
+    enabled: bool,
+) -> Result<(), String> {
+    let is_fullscreen = window
+        .is_fullscreen()
+        .map_err(|e| format!("Could not read fullscreen state: {e}"))?;
+
+    if enabled {
+        if is_fullscreen {
+            return Ok(());
+        }
+        let position = window
+            .outer_position()
+            .map_err(|e| format!("Could not read window position: {e}"))?;
+        // set_size sets the client area, so the saved size must be the inner
+        // size; saving the outer size would grow the window by its borders on
+        // every fullscreen round trip.
+        let size = window
+            .inner_size()
+            .map_err(|e| format!("Could not read window size: {e}"))?;
+        {
+            let mut restore = state
+                .restore
+                .lock()
+                .map_err(|_| "Window state lock poisoned".to_string())?;
+            *restore = Some((position, size));
+        }
+        window
+            .set_fullscreen(true)
+            .map_err(|e| format!("Could not enter fullscreen: {e}"))?;
+        println!(
+            "fullscreen on: saved position=({}, {}), size={}x{}",
+            position.x, position.y, size.width, size.height
+        );
+        return Ok(());
+    }
+
+    if is_fullscreen {
+        window
+            .set_fullscreen(false)
+            .map_err(|e| format!("Could not leave fullscreen: {e}"))?;
+    }
+    let saved = {
+        let mut restore = state
+            .restore
+            .lock()
+            .map_err(|_| "Window state lock poisoned".to_string())?;
+        restore.take()
+    };
+    if let Some((position, size)) = saved {
+        window
+            .set_position(position)
+            .map_err(|e| format!("Could not restore window position: {e}"))?;
+        window
+            .set_size(size)
+            .map_err(|e| format!("Could not restore window size: {e}"))?;
+        println!(
+            "fullscreen off: restored position=({}, {}), size={}x{}",
+            position.x, position.y, size.width, size.height
+        );
+    }
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(PdfState::default())
+        .manage(WindowState::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
@@ -581,7 +658,8 @@ pub fn run() {
             close_pdf,
             render_page,
             get_outline,
-            search_page
+            search_page,
+            set_window_fullscreen
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

@@ -48,6 +48,8 @@ const THUMB_SIZE_TITLES: Record<ThumbSize, string> = {
 const THUMB_SIZE_STORAGE_KEY = "cpdf.thumbSize";
 const THUMB_PREVIEW_RENDER_WIDTH = 190;
 const MAX_CACHED_THUMBS = 160;
+// Full-screen presentation renders are large; keep only a few pages around.
+const PRESENTATION_CACHE_MAX = 8;
 
 function storedThumbSize(): ThumbSize {
   try {
@@ -256,6 +258,10 @@ function pageCacheKey(scaleKey: string, pageIndex: number): string {
   return `${scaleKey}:${pageIndex}`;
 }
 
+function presentationCacheKey(scale: number, pageIndex: number): string {
+  return `${formatScale(scale)}:${pageIndex}`;
+}
+
 /** Binary render_page response: byte 0 is the format code, the rest is image. */
 function imageUrlFromResponse(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -286,9 +292,17 @@ function displaySize(
 export type DocViewerProps = {
   /** Backend document handle from open_pdf. */
   docId: number;
+  /** Tab id, so presentation callbacks stay stable across re-renders. */
+  tabId: number;
   info: PdfInfo;
   /** Only the tab on screen reacts to keyboard input and pumps renders. */
   active: boolean;
+  /** True while the window is in F11 fullscreen (chrome is a hover overlay). */
+  fullscreen: boolean;
+  /** True while this tab is presenting (single page, read-only). */
+  presenting: boolean;
+  onPresent: (tabId: number) => void;
+  onPresentEnd: () => void;
   /** The toolbar's "Open PDF" always opens another tab (never replaces this one). */
   onOpenNew: () => void;
 };
@@ -298,7 +312,17 @@ export type DocViewerProps = {
  * zoom, rotation, page view, scroll position and ink strokes survive a tab
  * switch without any extra bookkeeping.
  */
-function DocViewerComponent({ docId, info, active, onOpenNew }: DocViewerProps) {
+function DocViewerComponent({
+  docId,
+  tabId,
+  info,
+  active,
+  fullscreen,
+  presenting,
+  onPresent,
+  onPresentEnd,
+  onOpenNew,
+}: DocViewerProps) {
   const doc = useMemo<PdfDocState>(() => ({ key: docId, info }), [docId, info]);
   const [error, setError] = useState<string | null>(null);
   const [tool, setTool] = useState<Tool>("pen");
@@ -328,6 +352,14 @@ function DocViewerComponent({ docId, info, active, onOpenNew }: DocViewerProps) 
   const [findCurrent, setFindCurrent] = useState(-1);
   const [findPhase, setFindPhase] = useState<FindPhase>("idle");
   const [findNoText, setFindNoText] = useState(false);
+  // Presentation mode: its own page index, so leaving it returns to the exact
+  // page/zoom/scroll the viewer had before. Rendered at screen resolution.
+  const [presPage, setPresPage] = useState(0);
+  const [presViewport, setPresViewport] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  const [, setPresVersion] = useState(0);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stackRef = useRef<HTMLDivElement | null>(null);
@@ -368,6 +400,18 @@ function DocViewerComponent({ docId, info, active, onOpenNew }: DocViewerProps) 
   // Read inside window-level handlers that must ignore hidden tabs.
   const activeRef = useRef(active);
   activeRef.current = active;
+  const fullscreenRef = useRef(fullscreen);
+  fullscreenRef.current = fullscreen;
+  const presentingRef = useRef(presenting);
+  presentingRef.current = presenting;
+
+  // Presentation images are full-screen renders kept by scale + page; the next
+  // and previous pages are prefetched so arrow keys feel instant.
+  const presCacheRef = useRef<Map<string, string>>(new Map());
+  const presTasksRef = useRef<{ index: number; scale: number }[]>([]);
+  const presInFlightRef = useRef(false);
+  const presFailedRef = useRef<Set<string>>(new Set());
+  const presPumpRef = useRef<() => void>(() => {});
 
   // Contents > Pages tab: one small render at a time, only for cards near the
   // pane viewport. The cache is separate from the page-image cache.
@@ -1808,12 +1852,180 @@ function DocViewerComponent({ docId, info, active, onOpenNew }: DocViewerProps) 
     };
   }, [doc, captureAnchorAt, changeZoom, cancelPendingWheelZoom]);
 
+  // Presentation mode: one page, fit to the whole screen, rendered at device
+  // resolution. It keeps its own page index and never touches the viewer's
+  // page, zoom or scroll, so leaving it returns exactly where the reader was.
+  const presLayout = useMemo(() => {
+    if (!presenting) return null;
+    const page = doc.info.pages[presPage];
+    if (!page || page.width <= 0 || page.height <= 0) return null;
+    const quarterTurn = rotation % 180 !== 0;
+    const boxWidth = quarterTurn ? page.height : page.width;
+    const boxHeight = quarterTurn ? page.width : page.height;
+    const availWidth = Math.max(1, presViewport.width);
+    const availHeight = Math.max(1, presViewport.height);
+    const fit = Math.min(availWidth / boxWidth, availHeight / boxHeight);
+    const dpr = window.devicePixelRatio || 1;
+    return {
+      widthCss: page.width * fit,
+      heightCss: page.height * fit,
+      boxWidthCss: boxWidth * fit,
+      boxHeightCss: boxHeight * fit,
+      scale: clamp(fit * dpr, 0.05, 12),
+    };
+  }, [presenting, presPage, presViewport, rotation, doc]);
+
+  // One presentation render at a time; the current page is always first.
+  const pumpPresentation = useCallback(() => {
+    if (!presentingRef.current || presInFlightRef.current) return;
+    const cache = presCacheRef.current;
+    const task = presTasksRef.current.find((candidate) => {
+      const key = presentationCacheKey(candidate.scale, candidate.index);
+      return !cache.has(key) && !presFailedRef.current.has(key);
+    });
+    if (!task) return;
+
+    const key = presentationCacheKey(task.scale, task.index);
+    const generation = docIdRef.current;
+    presInFlightRef.current = true;
+    invoke<ArrayBuffer>("render_page", {
+      docId,
+      index: task.index,
+      scale: task.scale,
+      format: "webp",
+    })
+      .then((buffer) => {
+        if (docIdRef.current !== generation) return;
+        const url = imageUrlFromResponse(buffer);
+        presCacheRef.current.set(key, url);
+        while (presCacheRef.current.size > PRESENTATION_CACHE_MAX) {
+          const oldest = presCacheRef.current.keys().next().value as string | undefined;
+          if (oldest === undefined) break;
+          const oldUrl = presCacheRef.current.get(oldest);
+          presCacheRef.current.delete(oldest);
+          if (oldUrl) URL.revokeObjectURL(oldUrl);
+        }
+        setPresVersion((version) => version + 1);
+      })
+      .catch((err) => {
+        if (docIdRef.current !== generation) return;
+        presFailedRef.current.add(key);
+        console.error(`presentation page ${task.index + 1} render failed:`, err);
+      })
+      .finally(() => {
+        presInFlightRef.current = false;
+        presPumpRef.current();
+      });
+  }, [docId]);
+
+  useEffect(() => {
+    presPumpRef.current = pumpPresentation;
+  }, [pumpPresentation]);
+
+  // Entering presentation starts on the page being read; App switches the
+  // window itself to fullscreen. Layout effect so the first painted frame is
+  // already the right page.
+  useLayoutEffect(() => {
+    if (!presenting) {
+      presTasksRef.current = [];
+      return;
+    }
+    setPresPage(clamp(currentPageRef.current - 1, 0, Math.max(0, pageCount - 1)));
+    setPresViewport({ width: window.innerWidth, height: window.innerHeight });
+  }, [presenting, pageCount]);
+
+  // The window changes size when it goes fullscreen; fit the page again.
+  useEffect(() => {
+    if (!presenting) return;
+    const onResize = () => {
+      setPresViewport({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [presenting]);
+
+  // Current page first, then the next and previous page as prefetch.
+  useEffect(() => {
+    if (!presenting || !presLayout) {
+      presTasksRef.current = [];
+      return;
+    }
+    const tasks = [
+      { index: presPage, scale: presLayout.scale },
+      { index: Math.min(pageCount - 1, presPage + 1), scale: presLayout.scale },
+      { index: Math.max(0, presPage - 1), scale: presLayout.scale },
+    ];
+    presTasksRef.current = tasks.filter(
+      (task, index) => tasks.findIndex((other) => other.index === task.index) === index,
+    );
+    presPumpRef.current();
+  }, [presenting, presPage, presLayout, pageCount]);
+
+  const presKey = presLayout ? presentationCacheKey(presLayout.scale, presPage) : null;
+  const presImageUrl = presKey ? (presCacheRef.current.get(presKey) ?? null) : null;
+
+  // Exploring the presentation: Space / arrows / click move forward, Left or
+  // Shift+Space move back, Esc returns to the viewer untouched.
+  useEffect(() => {
+    if (!presenting || !active) return;
+    const go = (delta: 1 | -1) => {
+      setPresPage((prev) => clamp(prev + delta, 0, Math.max(0, pageCount - 1)));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onPresentEnd();
+        return;
+      }
+      if (e.key === " " || e.code === "Space") {
+        e.preventDefault();
+        e.stopPropagation();
+        go(e.shiftKey ? -1 : 1);
+        return;
+      }
+      switch (e.key) {
+        case "ArrowRight":
+        case "ArrowDown":
+        case "PageDown":
+          e.preventDefault();
+          e.stopPropagation();
+          go(1);
+          return;
+        case "ArrowLeft":
+        case "ArrowUp":
+        case "PageUp":
+          e.preventDefault();
+          e.stopPropagation();
+          go(-1);
+          return;
+        default:
+          return;
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [presenting, active, pageCount, onPresentEnd]);
+
+  // Presentation image blobs die with the tab.
+  useEffect(
+    () => () => {
+      for (const url of presCacheRef.current.values()) URL.revokeObjectURL(url);
+      presCacheRef.current.clear();
+    },
+    [],
+  );
+
   // Esc closes Find first, otherwise toggles drawing on/off; Ctrl+F opens
   // Find; Ctrl+0 resets zoom; PageUp/PageDown/arrows scroll the viewer.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Only the visible tab reacts to keys; hidden tabs stay unchanged.
       if (!activeRef.current) return;
+      // Presentation mode owns the keyboard while it is on.
+      if (presentingRef.current) return;
+      // In fullscreen, Esc leaves fullscreen (App handles it).
+      if (e.key === "Escape" && fullscreenRef.current) return;
       if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
@@ -2133,6 +2345,14 @@ function DocViewerComponent({ docId, info, active, onOpenNew }: DocViewerProps) 
             </button>
             <button
               className="toolbar-button"
+              aria-pressed={presenting}
+              onClick={() => onPresent(tabId)}
+              title="Presentation mode: one page full screen (Esc to exit)"
+            >
+              Present
+            </button>
+            <button
+              className="toolbar-button"
               aria-pressed={toolbarPinned}
               onClick={toggleToolbarPin}
               title={toolbarPinned ? "Unpin the toolbar" : "Keep the toolbar visible"}
@@ -2377,6 +2597,50 @@ function DocViewerComponent({ docId, info, active, onOpenNew }: DocViewerProps) 
           ))}
         </div>
       </div>
+
+      {presenting && (
+        <div
+          className="presentation"
+          role="dialog"
+          aria-label="Presentation mode"
+          onClick={() =>
+            setPresPage((prev) => clamp(prev + 1, 0, Math.max(0, pageCount - 1)))
+          }
+        >
+          {presLayout && (
+            <div
+              className="presentation-page"
+              style={{
+                width: `${Math.max(1, presLayout.boxWidthCss)}px`,
+                height: `${Math.max(1, presLayout.boxHeightCss)}px`,
+              }}
+            >
+              <div
+                className="presentation-surface"
+                style={{
+                  width: `${Math.max(1, presLayout.widthCss)}px`,
+                  height: `${Math.max(1, presLayout.heightCss)}px`,
+                  transform: `translate(-50%, -50%) rotate(${rotation}deg)`,
+                }}
+              >
+                {presImageUrl ? (
+                  <img
+                    className="presentation-image"
+                    src={presImageUrl}
+                    alt={`Page ${presPage + 1}`}
+                    draggable={false}
+                  />
+                ) : (
+                  <div className="presentation-placeholder" aria-hidden="true" />
+                )}
+              </div>
+            </div>
+          )}
+          <span className="presentation-counter">
+            {presPage + 1} / {pageCount}
+          </span>
+        </div>
+      )}
     </>
   );
 }

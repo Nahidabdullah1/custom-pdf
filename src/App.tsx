@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -64,6 +70,12 @@ function App() {
   const [opening, setOpening] = useState(0);
   const [openError, setOpenError] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
+  // Window-level fullscreen (F11) and the tab that is presenting, if any. The
+  // native window is fullscreen while either is on; only the F11 one reveals
+  // the tab strip/toolbar on hover.
+  const [fullscreen, setFullscreen] = useState(false);
+  const [presentingTabId, setPresentingTabId] = useState<number | null>(null);
+  const [chromeRevealed, setChromeRevealed] = useState(false);
 
   // Mirrors of the state that async handlers and the key handler read, so two
   // quick actions never work from a stale render.
@@ -79,6 +91,33 @@ function App() {
   // its first open is still in flight.
   const openTabsByPathRef = useRef<Map<string, number>>(new Map());
   const openingPathsRef = useRef<Set<string>>(new Set());
+  const fullscreenRef = useRef(fullscreen);
+  fullscreenRef.current = fullscreen;
+  const presentingTabIdRef = useRef<number | null>(presentingTabId);
+  presentingTabIdRef.current = presentingTabId;
+  // Whether the native window is currently supposed to be fullscreen.
+  const windowFullscreenRef = useRef(false);
+
+  // Presentation mode and F11 both need the window borderless; the window goes
+  // fullscreen while either is on and returns to its saved geometry after both
+  // are off.
+  const wantWindowFullscreen = fullscreen || presentingTabId !== null;
+  useEffect(() => {
+    if (windowFullscreenRef.current === wantWindowFullscreen) return;
+    windowFullscreenRef.current = wantWindowFullscreen;
+    setChromeRevealed(false);
+    invoke("set_window_fullscreen", { enabled: wantWindowFullscreen }).catch((err) => {
+      console.error(`set_window_fullscreen(${wantWindowFullscreen}) failed:`, err);
+    });
+  }, [wantWindowFullscreen]);
+
+  const handlePresent = useCallback((tabId: number) => {
+    setPresentingTabId(tabId);
+  }, []);
+
+  const handlePresentEnd = useCallback(() => {
+    setPresentingTabId(null);
+  }, []);
 
   const addRecent = useCallback((path: string) => {
     const key = pathKey(path);
@@ -179,10 +218,30 @@ function App() {
     void openPdfDialog();
   }, [openPdfDialog]);
 
-  // Ctrl+T opens the file dialog, Ctrl+W closes the current tab, Ctrl+Tab
-  // switches to the next tab.
+  // F11 toggles fullscreen, Esc leaves it; presentation mode owns the keyboard
+  // while it is on. Ctrl+T opens the file dialog, Ctrl+W closes the current tab,
+  // Ctrl+Tab switches to the next tab.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "F11") {
+        e.preventDefault();
+        // Presentation mode has no F11 behaviour of its own.
+        if (presentingTabIdRef.current !== null) return;
+        setFullscreen((value) => !value);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        // The presenting viewer handles its own Esc (exit presentation).
+        if (presentingTabIdRef.current !== null) return;
+        if (fullscreenRef.current) {
+          e.preventDefault();
+          setFullscreen(false);
+        }
+        return;
+      }
+
+      if (presentingTabIdRef.current !== null) return;
       if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
       const key = e.key.toLowerCase();
 
@@ -253,8 +312,35 @@ function App() {
     };
   }, [openPath]);
 
+  // In fullscreen the chrome is an overlay: moving the pointer into the very
+  // top strip reveals the tabs and toolbar, moving it back down hides them.
+  // The page never moves, because both are fixed overlays.
+  const handleAppPointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLElement>) => {
+      if (!fullscreenRef.current || presentingTabIdRef.current !== null) return;
+      const y = e.clientY;
+      if (y <= 24) {
+        setChromeRevealed((value) => (value ? value : true));
+      } else if (y >= 96) {
+        setChromeRevealed((value) => (value ? false : value));
+      }
+    },
+    [],
+  );
+
+  const handleAppPointerLeave = useCallback(() => {
+    if (!fullscreenRef.current) return;
+    setChromeRevealed(false);
+  }, []);
+
   return (
-    <main className="app">
+    <main
+      className={`app${fullscreen ? " app--fullscreen" : ""}${
+        chromeRevealed && presentingTabId === null ? " app--chrome" : ""
+      }`}
+      onPointerMove={handleAppPointerMove}
+      onPointerLeave={handleAppPointerLeave}
+    >
       {tabs.length > 0 && (
         <nav className="tab-bar" role="tablist" aria-label="Open PDFs">
           {tabs.map((tab) => {
@@ -333,8 +419,13 @@ function App() {
             >
               <DocViewer
                 docId={tab.docId}
+                tabId={tab.tabId}
                 info={tab.info}
                 active={tab.tabId === activeTabId}
+                fullscreen={fullscreen}
+                presenting={tab.tabId === presentingTabId}
+                onPresent={handlePresent}
+                onPresentEnd={handlePresentEnd}
                 onOpenNew={handleOpenNew}
               />
             </div>
