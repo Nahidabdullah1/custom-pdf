@@ -9,7 +9,8 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{DynamicImage, ExtendedColorType, ImageEncoder};
 use pdfium_render::prelude::{
-    PdfBookmark, PdfDocument, PdfRenderConfig, PdfSearchOptions, Pdfium,
+    PdfBitmap, PdfBitmapFormat, PdfBookmark, PdfDocument, PdfRenderConfig, PdfSearchOptions,
+    Pdfium,
 };
 use serde::Serialize;
 use tauri::path::BaseDirectory;
@@ -263,7 +264,11 @@ fn render_page_image(
     Ok((image, render_ms))
 }
 
-fn encode_image(image: &DynamicImage, format: RenderFormat) -> Result<Vec<u8>, String> {
+fn encode_image(
+    image: &DynamicImage,
+    format: RenderFormat,
+    jpeg_quality: u8,
+) -> Result<Vec<u8>, String> {
     let mut bytes: Vec<u8> = Vec::new();
     match format {
         RenderFormat::Png => {
@@ -276,7 +281,7 @@ fn encode_image(image: &DynamicImage, format: RenderFormat) -> Result<Vec<u8>, S
             // composites onto an opaque white background, so dropping the
             // (fully opaque) alpha is lossless for the visible page.
             let rgb = image.to_rgb8();
-            JpegEncoder::new_with_quality(&mut bytes, 88)
+            JpegEncoder::new_with_quality(&mut bytes, jpeg_quality)
                 .write_image(
                     rgb.as_raw(),
                     rgb.width(),
@@ -315,7 +320,7 @@ fn render_open_page(
     let height = image.height();
 
     let encode_start = Instant::now();
-    let bytes = encode_image(&image, format)?;
+    let bytes = encode_image(&image, format, 88)?;
     let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -328,6 +333,141 @@ fn render_open_page(
         encode_ms,
         total_ms,
     })
+}
+
+/// Renders only a rectangle of one page. The rectangle is in normalized page
+/// coordinates (0..1, CSS top-left origin). PDFium is asked for a bitmap of
+/// exactly the region size at `scale`, with the page shifted under it, so no
+/// giant full-page bitmap is ever allocated at high zoom.
+fn render_page_region_image(
+    open: &OpenPdf,
+    index: usize,
+    scale: f64,
+    region: (f32, f32, f32, f32),
+) -> Result<(DynamicImage, f64), String> {
+    if index >= open.page_count {
+        return Err(format!(
+            "Page index {index} is out of range (0..{})",
+            open.page_count
+        ));
+    }
+    if !scale.is_finite() || !(0.05..=12.0).contains(&scale) {
+        return Err(format!(
+            "Render scale {scale} is out of range (0.05..=12.0)"
+        ));
+    }
+    let (x, y, width, height) = region;
+    if ![x, y, width, height].iter().all(|value| value.is_finite()) {
+        return Err("Region values must be finite".to_string());
+    }
+
+    let page = open
+        .document
+        .pages()
+        .get(index as i32)
+        .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
+    let page_width = f64::from(page.width().value);
+    let page_height = f64::from(page.height().value);
+    if page_width <= 0.0 || page_height <= 0.0 {
+        return Err(format!("Page {} has no size", index + 1));
+    }
+
+    let x = x.clamp(0.0, 1.0);
+    let y = y.clamp(0.0, 1.0);
+    let width = width.clamp(0.001, (1.0 - x).max(0.001));
+    let height = height.clamp(0.001, (1.0 - y).max(0.001));
+
+    // The region is rendered with the same call the full-page render uses
+    // (FPDF_RenderPageBitmap): the page is laid out at its full device size and
+    // then shifted under a small destination bitmap, so the destination only
+    // has to hold the region. Using set_origin instead of a hand-built
+    // transformation matrix keeps the region in exactly the same coordinate
+    // system as the full-page render, upright and unscaled, with no Y flip and
+    // no offset error.
+    let page_px_width = (page_width * scale).round().max(1.0);
+    let page_px_height = (page_height * scale).round().max(1.0);
+    let left_px = (f64::from(x) * page_px_width).round() as i32;
+    let top_px = (f64::from(y) * page_px_height).round() as i32;
+
+    let pixel_width = ((f64::from(width) * page_px_width).round() as i32)
+        .min(page_px_width as i32 - left_px)
+        .clamp(1, 8192);
+    let pixel_height = ((f64::from(height) * page_px_height).round() as i32)
+        .min(page_px_height as i32 - top_px)
+        .clamp(1, 8192);
+
+    let render_config = PdfRenderConfig::new()
+        .set_fixed_size(page_px_width as i32, page_px_height as i32)
+        .set_origin(-left_px, -top_px);
+
+    let render_start = Instant::now();
+    let mut bitmap = PdfBitmap::empty(pixel_width, pixel_height, PdfBitmapFormat::default())
+        .map_err(|e| format!("Region bitmap allocation failed: {e}"))?;
+    page.render_into_bitmap_with_config(&mut bitmap, &render_config)
+        .map_err(|e| format!("Region render failed: {e}"))?;
+    let render_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+
+    let image = bitmap
+        .as_image()
+        .map_err(|e| format!("Bitmap conversion failed: {e}"))?;
+    let image = DynamicImage::ImageRgb8(image.to_rgb8());
+    Ok((image, render_ms))
+}
+
+/// Encodes one rendered image as one or more horizontal strips in parallel.
+/// WebP lossless encoding is the slow part of a sharp render, so splitting the
+/// visible region across CPU cores keeps the whole refine well under the
+/// frame budget without lowering image quality.
+fn encode_image_strips(
+    image: &DynamicImage,
+    format: RenderFormat,
+    quality: u8,
+) -> Result<Vec<(u32, u32, Vec<u8>)>, String> {
+    let rgb = image.to_rgb8();
+    let (width, height) = rgb.dimensions();
+    if width == 0 || height == 0 {
+        return Err("Region has no pixels".to_string());
+    }
+
+    // Strips of about 480 px are large enough that per-image overhead stays
+    // small, and small enough that three or four fit in parallel.
+    let strip_count = ((height as f32) / 480.0).ceil() as usize;
+    let strip_count = strip_count.clamp(1, 4);
+    let base_height = height / strip_count as u32;
+
+    let mut ranges = Vec::with_capacity(strip_count);
+    let mut top = 0u32;
+    for index in 0..strip_count {
+        let strip_height = if index + 1 == strip_count {
+            height - top
+        } else {
+            base_height
+        };
+        ranges.push((top, strip_height));
+        top += strip_height;
+    }
+
+    let mut encoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(strip_count);
+    std::thread::scope(|scope| -> Result<(), String> {
+        let mut handles = Vec::with_capacity(strip_count);
+        for (top, strip_height) in ranges {
+            let strip = image::imageops::crop_imm(&rgb, 0, top, width, strip_height).to_image();
+            handles.push(scope.spawn(move || {
+                let strip_image = DynamicImage::ImageRgb8(strip);
+                let bytes = encode_image(&strip_image, format, quality)?;
+                Ok::<(u32, u32, Vec<u8>), String>((width, strip_height, bytes))
+            }));
+        }
+        for handle in handles {
+            let strip = handle
+                .join()
+                .map_err(|_| "Region encode thread panicked".to_string())??;
+            encoded.push(strip);
+        }
+        Ok(())
+    })?;
+
+    Ok(encoded)
 }
 
 fn bookmark_page_index(bookmark: &PdfBookmark<'_>, page_count: usize) -> Option<usize> {
@@ -537,6 +677,74 @@ fn render_page(
     Ok(tauri::ipc::Response::new(body))
 }
 
+/// Renders just the requested part of a page, used for the sharp viewport
+/// region at high zoom so a huge full-page bitmap is never needed.
+///
+/// The response is a small binary envelope: byte 0 is the image format, byte 1
+/// is the strip count, then one (width, height, length) triple per strip, then
+/// the encoded strip bytes. Strips are encoded in parallel and the frontend
+/// shows them as one image, so the page sharpens in a single step.
+#[tauri::command(async)]
+fn render_page_region(
+    state: State<'_, PdfState>,
+    doc_id: u64,
+    index: usize,
+    scale: f64,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    format: Option<String>,
+    quality: Option<u8>,
+) -> Result<tauri::ipc::Response, String> {
+    let format = RenderFormat::from_name(format.as_deref().unwrap_or("webp"))?;
+    let quality = quality.unwrap_or(92).clamp(40, 100);
+
+    let total_start = Instant::now();
+    let (image, render_ms) = state.with_doc(doc_id, |open| {
+        render_page_region_image(open, index, scale, (x, y, width, height))
+    })?;
+    let encode_start = Instant::now();
+    let strips = encode_image_strips(&image, format, quality)?;
+    let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    let bytes: usize = strips.iter().map(|(_, _, data)| data.len()).sum();
+
+    println!(
+        "render_page_region[{}]: doc={}, format={}, quality={}, scale={:.3}, region=({:.3},{:.3},{:.3},{:.3}), render={:.1} ms, encode={:.1} ms ({} strips, {} threads), total={:.1} ms, {}x{}, bytes={}",
+        index,
+        doc_id,
+        format.name(),
+        quality,
+        scale,
+        x,
+        y,
+        width,
+        height,
+        render_ms,
+        encode_ms,
+        strips.len(),
+        strips.len(),
+        total_ms,
+        image.width(),
+        image.height(),
+        bytes
+    );
+
+    let mut body = Vec::with_capacity(6 + strips.len() * 12 + bytes);
+    body.push(format.code());
+    body.push(strips.len() as u8);
+    for (strip_width, strip_height, data) in &strips {
+        body.extend_from_slice(&strip_width.to_le_bytes());
+        body.extend_from_slice(&strip_height.to_le_bytes());
+        body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    }
+    for (_, _, data) in &strips {
+        body.extend_from_slice(data);
+    }
+    Ok(tauri::ipc::Response::new(body))
+}
+
 // Wry switches WebView2 pinch zoom off together with the zoom hotkeys, and the
 // off state also swallows the gesture before the page sees it. Turn the gesture
 // back on so the viewer receives it and zooms the page itself; the browser's own
@@ -657,6 +865,7 @@ pub fn run() {
             open_pdf,
             close_pdf,
             render_page,
+            render_page_region,
             get_outline,
             search_page,
             set_window_fullscreen
@@ -971,6 +1180,288 @@ mod tests {
         let _ = fs::remove_file(&pdf_b);
     }
 
+    fn psnr_rgb(a: &image::RgbImage, b: &image::RgbImage) -> f64 {
+        let mut squared_error = 0f64;
+        let mut channels = 0u64;
+        for (p, q) in a.pixels().zip(b.pixels()) {
+            for channel in 0..3 {
+                let diff = f64::from(p[channel]) - f64::from(q[channel]);
+                squared_error += diff * diff;
+                channels += 1;
+            }
+        }
+        let mse = squared_error / channels.max(1) as f64;
+        if mse == 0.0 {
+            f64::INFINITY
+        } else {
+            10.0 * (255.0f64 * 255.0 / mse).log10()
+        }
+    }
+
+    fn decode_image(bytes: &[u8], format: RenderFormat) -> (image::RgbImage, f64) {
+        let image_format = match format {
+            RenderFormat::Png => image::ImageFormat::Png,
+            RenderFormat::Jpeg => image::ImageFormat::Jpeg,
+            RenderFormat::WebP => image::ImageFormat::WebP,
+        };
+        let start = Instant::now();
+        let decoded = image::load_from_memory_with_format(bytes, image_format)
+            .expect("decode image")
+            .to_rgb8();
+        (decoded, start.elapsed().as_secs_f64() * 1000.0)
+    }
+
+    #[test]
+    fn region_render_matches_full_page_crop() {
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+        let pdf_path = std::env::temp_dir().join("custom-pdf-step105-region.pdf");
+        fs::write(&pdf_path, build_test_pdf(3)).expect("write test pdf");
+
+        // The rectangle deliberately covers the page title, so a region that is
+        // flipped vertically or shifted would no longer match the crop; a plain
+        // area of the page would pass even with a broken transform.
+        let (rect_x, rect_y, rect_w, rect_h) = (0.02_f32, 0.02_f32, 0.6_f32, 0.3_f32);
+
+        let (open, info) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf");
+        let (full, _) = render_page_image(&open, 0, 1.0).expect("full render");
+        let (region, _) = render_page_region_image(
+            &open,
+            0,
+            1.0,
+            (rect_x, rect_y, rect_w, rect_h),
+        )
+        .expect("region render");
+        let full_rgb = full.to_rgb8();
+        let region_rgb = region.to_rgb8();
+
+        let expected_width = (f64::from(rect_w) * f64::from(info.pages[0].width)).round() as u32;
+        let expected_height = (f64::from(rect_h) * f64::from(info.pages[0].height)).round() as u32;
+        assert_eq!(region_rgb.width(), expected_width);
+        assert_eq!(region_rgb.height(), expected_height);
+        assert!(region_rgb.width() < full_rgb.width());
+        assert!(region_rgb.height() < full_rgb.height());
+
+        let x = (f64::from(rect_x) * f64::from(info.pages[0].width)).round() as u32;
+        let y = (f64::from(rect_y) * f64::from(info.pages[0].height)).round() as u32;
+        let crop = image::imageops::crop_imm(
+            &full_rgb,
+            x,
+            y,
+            region_rgb.width(),
+            region_rgb.height(),
+        )
+        .to_image();
+        let psnr = psnr_rgb(&region_rgb, &crop);
+        // Guard: the region must really contain page content, otherwise the
+        // comparison below would be a plain white-to-white match.
+        let dark_pixels = crop
+            .pixels()
+            .filter(|pixel| pixel[0] < 120 && pixel[1] < 120 && pixel[2] < 120)
+            .count();
+        println!(
+            "TEST region crop: region={}x{} at ({x},{y}), psnr={psnr:.2} dB, dark pixels={dark_pixels}",
+            region_rgb.width(),
+            region_rgb.height()
+        );
+        assert!(dark_pixels > 100, "crop has no text content: {dark_pixels} dark pixels");
+        assert!(psnr > 35.0, "region does not match the full-page crop: {psnr:.2} dB");
+
+        // Strips must tile the whole region exactly once.
+        let strips =
+            encode_image_strips(&region, RenderFormat::WebP, 100).expect("encode strips");
+        let total_height: u32 = strips.iter().map(|(_, height, _)| *height).sum();
+        println!(
+            "TEST region strips: {} strips, total height {} (region {})",
+            strips.len(),
+            total_height,
+            region.height()
+        );
+        assert!(!strips.is_empty());
+        assert_eq!(total_height, region.height());
+        for (strip_width, _, data) in &strips {
+            assert_eq!(*strip_width, region.width());
+            assert_eq!(&data[..4], b"RIFF");
+        }
+
+        let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    #[ignore]
+    fn profile_zoom_pipeline() {
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+        let pdfs = [
+            r"C:\Users\USER\Downloads\Telegram Desktop\CN Shankar Rao Principles of Sociology-Atun.pdf",
+            r"C:\Users\USER\Downloads\Telegram Desktop\Reference 3.pdf",
+        ];
+        let dpr = 1.5_f64;
+        let viewport = (1280.0_f64, 780.0_f64);
+
+        for pdf in pdfs {
+            let path = PathBuf::from(pdf);
+            if !path.exists() {
+                println!("PROFILE skipped: {} not found", path.display());
+                continue;
+            }
+            let (open, info) = open_pdf_document(&dll_path, &path).expect("open profile pdf");
+            let page_index = (info.page_count / 4).min(info.page_count.saturating_sub(1));
+            let page = &info.pages[page_index];
+            println!(
+                "PROFILE105 pdf={} pages={} page={} page_pt={:.0}x{:.0}",
+                path.file_name().unwrap_or_default().to_string_lossy(),
+                info.page_count,
+                page_index + 1,
+                page.width,
+                page.height
+            );
+
+            for zoom in [100_u32, 200, 300, 400] {
+                let scale = f64::from(zoom) / 100.0 * dpr;
+                let full_px = (
+                    (f64::from(page.width) * scale).round() as u64,
+                    (f64::from(page.height) * scale).round() as u64,
+                );
+                println!(
+                    "PROFILE105 zoom={zoom}% scale={scale:.3} full_px={}x{}",
+                    full_px.0, full_px.1
+                );
+
+                // Before: one full-page bitmap at the target scale.
+                let full_start = Instant::now();
+                let (full_image, render_ms) =
+                    render_page_image(&open, page_index, scale).expect("full render");
+                let full_load_ms = full_start.elapsed().as_secs_f64() * 1000.0;
+                let original = full_image.to_rgb8();
+                for (format, quality) in [
+                    (RenderFormat::WebP, 100_u8),
+                    (RenderFormat::Jpeg, 90),
+                    (RenderFormat::Jpeg, 95),
+                ] {
+                    let encode_start = Instant::now();
+                    let bytes =
+                        encode_image(&full_image, format, quality).expect("encode full format");
+                    let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+                    let (decoded, decode_ms) = decode_image(&bytes, format);
+                    let psnr = psnr_rgb(&original, &decoded);
+                    println!(
+                        "PROFILE105 zoom={zoom}% kind=full format={} q={quality} render={render_ms:.1} bitmap={full_load_ms:.1} encode={encode_ms:.1} bytes={} decode={decode_ms:.1} psnr={psnr:.2}",
+                        format.name(),
+                        bytes.len()
+                    );
+                }
+
+                // After: only the viewport-sized region at the same scale.
+                let region_width = ((viewport.0 * dpr) / (f64::from(page.width) * scale))
+                    .min(1.0)
+                    .max(0.02);
+                let region_height = ((viewport.1 * dpr) / (f64::from(page.height) * scale))
+                    .min(1.0)
+                    .max(0.02);
+                let region = (
+                    ((1.0 - region_width) / 2.0) as f32,
+                    ((1.0 - region_height) / 3.0) as f32,
+                    region_width as f32,
+                    region_height as f32,
+                );
+                let (region_image, region_render_ms) =
+                    render_page_region_image(&open, page_index, scale, region)
+                        .expect("region render");
+                let region_px = (region_image.width(), region_image.height());
+                let region_original = region_image.to_rgb8();
+                println!(
+                    "PROFILE105 zoom={zoom}% kind=region px={}x{} render={region_render_ms:.1}",
+                    region_px.0, region_px.1
+                );
+                for (format, quality) in [
+                    (RenderFormat::WebP, 100_u8),
+                    (RenderFormat::Jpeg, 90),
+                    (RenderFormat::Jpeg, 95),
+                ] {
+                    let encode_start = Instant::now();
+                    let bytes =
+                        encode_image(&region_image, format, quality).expect("encode region");
+                    let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
+                    let (decoded, decode_ms) = decode_image(&bytes, format);
+                    let psnr = psnr_rgb(&region_original, &decoded);
+                    println!(
+                        "PROFILE105 zoom={zoom}% kind=region format={} q={quality} render={region_render_ms:.1} encode={encode_ms:.1} bytes={} decode={decode_ms:.1} psnr={psnr:.2}",
+                        format.name(),
+                        bytes.len()
+                    );
+                }
+
+                // Parallel strip encode, the path the app actually uses.
+                let strip_start = Instant::now();
+                let strips =
+                    encode_image_strips(&region_image, RenderFormat::WebP, 100)
+                        .expect("strip encode");
+                let strip_ms = strip_start.elapsed().as_secs_f64() * 1000.0;
+                let strip_bytes: usize = strips.iter().map(|(_, _, bytes)| bytes.len()).sum();
+                println!(
+                    "PROFILE105 zoom={zoom}% kind=region-split strips={} render={region_render_ms:.1} encode={strip_ms:.1} bytes={strip_bytes}",
+                    strips.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn profile_strip_scaling() {
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+        let path = PathBuf::from(
+            r"C:\Users\USER\Downloads\Telegram Desktop\CN Shankar Rao Principles of Sociology-Atun.pdf",
+        );
+        if !path.exists() {
+            println!("PROFILE skipped: {} not found", path.display());
+            return;
+        }
+        let (open, info) = open_pdf_document(&dll_path, &path).expect("open profile pdf");
+        let page_index = info.page_count / 4;
+        let scale = 6.0_f64; // 400% at 150% display scaling
+        let (image, render_ms) =
+            render_page_region_image(&open, page_index, scale, (0.2, 0.2, 0.6, 0.5))
+                .expect("region render");
+        println!(
+            "STRIPSCALE region={}x{} render={render_ms:.1} ms cpus={}",
+            image.width(),
+            image.height(),
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0)
+        );
+        let rgb = image.to_rgb8();
+        let (width, height) = rgb.dimensions();
+        for strips in [1usize, 2, 3, 4, 6, 8] {
+            let base = height / strips as u32;
+            let start = Instant::now();
+            let results = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut top = 0u32;
+                for index in 0..strips {
+                    let h = if index + 1 == strips { height - top } else { base };
+                    let strip = image::imageops::crop_imm(&rgb, 0, top, width, h).to_image();
+                    handles.push(scope.spawn(move || {
+                        encode_image(&DynamicImage::ImageRgb8(strip), RenderFormat::WebP, 100)
+                            .map(|bytes| bytes.len())
+                    }));
+                    top += h;
+                }
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().expect("join"))
+                    .collect::<Vec<_>>()
+            });
+            let total: usize = results.into_iter().map(|value| value.expect("encode")).sum();
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            println!("STRIPSCALE strips={strips} encode={ms:.1} ms bytes={total}");
+        }
+    }
+
     #[test]
     #[ignore]
     fn profile_a_real_pdf() {
@@ -1018,7 +1509,7 @@ mod tests {
 
         for format in [RenderFormat::Png, RenderFormat::Jpeg, RenderFormat::WebP] {
             let encode_start = Instant::now();
-            let bytes = encode_image(&image, format).expect("encode profile format");
+            let bytes = encode_image(&image, format, 88).expect("encode profile format");
             let encode_ms = encode_start.elapsed().as_secs_f64() * 1000.0;
 
             let decode_start = Instant::now();

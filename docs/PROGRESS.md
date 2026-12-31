@@ -440,3 +440,82 @@
   - Presentation click advances the page (as specified); there is no on-screen hint, and the only way out is `Esc` (or closing the app). The small page counter in the corner was added so a presenter can see where they are.
   - Presentation renders one page at a time at screen resolution; the first page after entering can take a moment on a slow debug build while its render finishes (the fitted page appears when it is ready, then prefetch keeps later flips quick).
   - Temp test scripts and screenshots stayed outside the repo; no debug hooks or extra logging were added to the app code.
+
+## Step 10.5 recovery - Upright region rendering (2026-12-31)
+
+- Status: Done (self-test passed; Nahid's own live check still pending). This step was
+  recovered after a previous session was stopped mid-work; nothing was deleted and
+  nothing was restarted from scratch.
+- State found on disk (all uncommitted, from the stopped session):
+  - `src-tauri/src/lib.rs`: new `render_page_region` command that renders only one
+    rectangle of a page (normalized coordinates) and returns it as 1-4 parallel
+    encoded strips in one binary envelope; `encode_image` gained a JPEG quality
+    argument; new `region_render_matches_full_page_crop` unit test plus two ignored
+    profiling tests.
+  - `src-tauri/Cargo.toml`: dev/test profile at `opt-level = 1` with the image
+    codecs at `opt-level = 3`.
+  - `src/DocViewer.tsx`: high-zoom "region mode" (pages whose full bitmap would
+    exceed 2.5M device pixels render a sharp viewport region plus background tiles
+    instead of one huge image), a live-page window (`LIVE_PAGE_WINDOW = 4`) so only
+    nearby pages keep a full page view mounted, and immediate (undebounced) settling
+    for button, Ctrl+wheel and `Ctrl+0` zoom.
+  - `src/PageView.tsx` / `src/App.css`: `regions` prop, `.page-regions` /
+    `.page-region` layers and `content-visibility: auto` on page frames.
+- The bug (reported by Nahid): at high zoom the sharp region was mirrored vertically
+  and appeared doubled on top of the still-visible page preview.
+- Root cause: `render_page_region_image` rendered the rectangle with a hand-built
+  transformation matrix (`PdfRenderConfig::transform`) whose `d` term was `-scale`
+  (a Y flip) and whose translation terms were not multiplied by `scale`. PDFium only
+  uses that matrix path when a custom transform is set
+  (`FPDF_RenderPageBitmapWithMatrix`), which is a different coordinate convention
+  from the full-page render.
+- Fix (backend only, `src-tauri/src/lib.rs`): the region is now rendered through the
+  exact same PDFium call as the full-page render (`FPDF_RenderPageBitmap`), using
+  `PdfRenderConfig::set_fixed_size(full page device size)` plus
+  `set_origin(-left_px, -top_px)` into a small `PdfBitmap::empty(region size)`
+  destination. No custom matrix is used, so the region is guaranteed to be in the
+  same coordinate system as the page image: upright, single, unscaled, with no Y flip
+  and no offset error. The frontend and CSS were not touched.
+- Test:
+  - `cargo test`: pass - 4 passed, 3 ignored. The region test now crops a rectangle
+    that contains the page title (guard: 1374 dark pixels in the crop) so a flip or
+    shift can no longer pass; `region=357x253 at (12,17)`, `psnr=inf dB` (pixel
+    identical to the same crop of the full-page render), strips tile the region once.
+  - `npm run build`: pass (tsc + vite, 28 modules).
+  - Direct check of the live app through CDP against the page's own full-page
+    render (`Reference 3.pdf`, 612x792 pt, scale 2.0, rectangle `0.2,0.25,0.5,0.4`):
+    mean channel difference region vs the matching crop `0.0009/255` (before the fix
+    the same comparison was 50.7, with every flip variant also near 50, i.e. the
+    region showed a different, mirrored part of the page). Deliberately flipped
+    comparisons now score 22-26, so the region is definitely upright and correctly
+    placed.
+  - Visible self-test in the app window (window in front, real CDP input for scroll,
+    toolbar buttons for zoom, `Runtime.evaluate` for measurement):
+    - Opened `Reference 3.pdf` from the start screen's Recent files.
+    - Zoom 100 -> 125 -> 150 -> 200 -> 300 -> 400%. Screenshots at 200%, 300% and
+      400% show "ESSENTIALS OF Physical Chemistry" upright, one page, no mirroring and
+      no doubled text (the same 400% view was the mirrored/duplicated screenshot
+      reported as the bug).
+    - Real wheel scroll (CDP `Input.dispatchMouseEvent`): scrollTop 519 -> 1959 -> 0;
+      the sharp tiles re-plan for the new position, the page stays upright and
+      continuous, `FULL COLOUR EDITION` / `ESSENTIALS OF` still crisp at 307%.
+    - Ctrl+wheel burst (6 notches, 505 ms gesture) went 125% -> 307%, anchored at the
+      cursor; the page turned sharp 310 ms after the gesture stopped.
+    - Sharp latency after a zoom stop (measured from the click/gesture end to the
+      sharp image being in the DOM): 200% 199 ms, 300% 196 ms, 300 -> 200% 252 ms,
+      Ctrl+wheel to 307% 310 ms; the 125-150% range (no region mode) 65-120 ms.
+      Backend region renders themselves are 6-20 ms (viewport region) and 25-45 ms
+      (background tiles), faster than the previous matrix path (25-60 ms).
+    - So: upright and single are fixed, but the "~150 ms" sharpness target is only
+      met below region mode; at 200-400% it is 196-310 ms in this debug build.
+- Problems/questions:
+  - The ~150 ms sharpness target is not reached at high zoom: the region render plus
+    WebP encode plus IPC plus image decode of a viewport-sized region costs roughly
+    200-310 ms end to end here. Fixing that is a separate performance step (options:
+    a smaller first region, JPEG for the first pass, or keeping the old preview until
+    the region lands) - not touched in this recovery step, which only fixed the mirror.
+  - Memory: the sharp regions are cached per scale (12 entries) and released when the
+    zoom changes or the tab closes.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or extra
+    logging were added to the app code. The app is left open with `Reference 3.pdf` at
+    400% for Nahid to look at.

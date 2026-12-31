@@ -11,7 +11,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { PageView } from "./PageView";
-import type { FindHighlight, PdfInfo, RenderedPage } from "./PageView";
+import type { FindHighlight, PageRegion, PdfInfo, RenderedPage } from "./PageView";
 import type { Stroke, Tool } from "./ink";
 import "./App.css";
 
@@ -50,6 +50,22 @@ const THUMB_PREVIEW_RENDER_WIDTH = 190;
 const MAX_CACHED_THUMBS = 160;
 // Full-screen presentation renders are large; keep only a few pages around.
 const PRESENTATION_CACHE_MAX = 8;
+// A page whose full bitmap would exceed this many device pixels is rendered as
+// a sharp viewport-sized region plus background tiles instead of one huge
+// image: the region is bounded by the screen size, so high zoom stays fast.
+const REGION_MODE_PIXEL_THRESHOLD = 2_500_000;
+// Extra page area (CSS px) rendered around the viewport so small scrolls are
+// already sharp.
+const REGION_MARGIN_CSS = 80;
+// Background tiles that complete the rest of the page, after the visible area.
+const REGION_REST_TILES = 8;
+const REGION_TILE_TARGET_PX = 1100;
+const MAX_CACHED_REGIONS = 12;
+// Pages this far from the viewport are plain sized boxes instead of full page
+// views. A 1000-page document then only keeps a handful of complex frames in
+// the DOM, which keeps zoom re-layout in the tens of milliseconds instead of
+// hundreds.
+const LIVE_PAGE_WINDOW = 4;
 
 function storedThumbSize(): ThumbSize {
   try {
@@ -93,6 +109,24 @@ type CachedEntry = {
   pageIndex: number;
   scaleKey: string;
   scale: number;
+};
+
+/** One sharp rectangle of a page, positioned inside the unrotated page surface. */
+type RegionEntry = {
+  parts: { url: string; rect: [number, number, number, number] }[];
+  pageIndex: number;
+  scaleKey: string;
+  /** The whole rectangle this entry covers (union of its strips). */
+  rect: [number, number, number, number];
+};
+
+type RegionTask = {
+  key: string;
+  pageIndex: number;
+  rect: [number, number, number, number];
+  scale: number;
+  scaleKey: string;
+  priority: 0 | 1;
 };
 
 type HistoryEntry = {
@@ -262,6 +296,14 @@ function presentationCacheKey(scale: number, pageIndex: number): string {
   return `${formatScale(scale)}:${pageIndex}`;
 }
 
+function regionCacheKey(
+  scaleKey: string,
+  pageIndex: number,
+  rect: [number, number, number, number],
+): string {
+  return `${scaleKey}:${pageIndex}:${rect.map((value) => value.toFixed(4)).join(",")}`;
+}
+
 /** Binary render_page response: byte 0 is the format code, the rest is image. */
 function imageUrlFromResponse(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
@@ -270,6 +312,51 @@ function imageUrlFromResponse(buffer: ArrayBuffer): string {
     formatCode === 0 ? "image/png" : formatCode === 1 ? "image/jpeg" : "image/webp";
   const blob = new Blob([bytes.subarray(1)], { type: mime });
   return URL.createObjectURL(blob);
+}
+
+/**
+ * render_page_region sends one image per encoder strip: byte 0 is the format,
+ * byte 1 the strip count, then a (width, height, length) triple per strip,
+ * then the encoded bytes. The strips are positioned back into one rectangle,
+ * so the page can show them in a single update.
+ */
+function regionImagesFromResponse(
+  buffer: ArrayBuffer,
+  rect: [number, number, number, number],
+): { url: string; rect: [number, number, number, number] }[] {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const formatCode = view.getUint8(0);
+  const count = view.getUint8(1);
+  const mime =
+    formatCode === 0 ? "image/png" : formatCode === 1 ? "image/jpeg" : "image/webp";
+
+  const strips: { height: number; length: number }[] = [];
+  let totalHeight = 0;
+  for (let index = 0; index < count; index++) {
+    const base = 2 + index * 12;
+    const height = view.getUint32(base + 4, true);
+    const length = view.getUint32(base + 8, true);
+    strips.push({ height, length });
+    totalHeight += height;
+  }
+
+  const parts: { url: string; rect: [number, number, number, number] }[] = [];
+  let offset = 2 + count * 12;
+  let top = 0;
+  for (const strip of strips) {
+    const slice = bytes.subarray(offset, offset + strip.length);
+    offset += strip.length;
+    const url = URL.createObjectURL(new Blob([slice], { type: mime }));
+    const topFraction = totalHeight > 0 ? top / totalHeight : 0;
+    const heightFraction = totalHeight > 0 ? strip.height / totalHeight : 1;
+    parts.push({
+      url,
+      rect: [rect[0], rect[1] + topFraction * rect[3], rect[2], heightFraction * rect[3]],
+    });
+    top += strip.height;
+  }
+  return parts;
 }
 
 function nextZoomStep(current: number, direction: 1 | -1): number {
@@ -366,6 +453,7 @@ function DocViewerComponent({
   const pageElsRef = useRef<HTMLElement[]>([]);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const intersectingRef = useRef<Set<number>>(new Set());
+  const observedElsRef = useRef<Set<HTMLElement>>(new Set());
   const scrollRafRef = useRef<number | null>(null);
 
   const zoomRef = useRef(100);
@@ -510,6 +598,7 @@ function DocViewerComponent({
       const next = computeCurrentPage();
       currentPageRef.current = next;
       setCurrentPage((prev) => (prev === next ? prev : next));
+      regionRefreshRef.current();
     });
   }, [computeCurrentPage]);
 
@@ -713,17 +802,400 @@ function DocViewerComponent({
     wantedRef.current = prioritizeWanted(wanted);
   }, [computeCurrentPage, prioritizeWanted]);
 
+  // ---- High-zoom sharpening -------------------------------------------------
+  // Above REGION_MODE_PIXEL_THRESHOLD a page is never rendered as one huge
+  // bitmap. Instead the part of the page that is on screen is rendered at full
+  // resolution (one image, so the page goes from stretched preview to sharp in
+  // a single step), then the rest of the page follows as background tiles.
+  // Results are keyed by scale + rectangle and dropped when the zoom changes.
+  const [regionVersion, setRegionVersion] = useState(0);
+  const regionCacheRef = useRef<Map<string, RegionEntry>>(new Map());
+  const regionTasksRef = useRef<RegionTask[]>([]);
+  const regionInFlightRef = useRef(false);
+  const regionFailedRef = useRef<Set<string>>(new Set());
+  const regionPumpRef = useRef<() => void>(() => {});
+  const regionRefreshRef = useRef<() => void>(() => {});
+
+  const regionModeForPage = useCallback(
+    (pageIndex: number, scale: number): boolean => {
+      const page = doc.info.pages[pageIndex];
+      if (!page || page.width <= 0 || page.height <= 0) return false;
+      return page.width * scale * page.height * scale > REGION_MODE_PIXEL_THRESHOLD;
+    },
+    [doc],
+  );
+
+  // The visible part of a page frame, expressed in unrotated page coordinates
+  // (0..1). Rotation is undone around the frame centre, so the rectangle lines
+  // up with the page surface that the CSS rotation later puts on screen.
+  const visiblePageRegion = useCallback(
+    (el: HTMLElement): [number, number, number, number] | null => {
+      const root = scrollRef.current;
+      const surface = el.querySelector<HTMLElement>(".page-surface");
+      if (!root || !surface) return null;
+      const rootRect = root.getBoundingClientRect();
+      const frameRect = el.getBoundingClientRect();
+      const surfaceWidth = surface.clientWidth;
+      const surfaceHeight = surface.clientHeight;
+      if (
+        frameRect.width <= 0 ||
+        frameRect.height <= 0 ||
+        surfaceWidth <= 0 ||
+        surfaceHeight <= 0
+      ) {
+        return null;
+      }
+
+      const left = Math.max(frameRect.left, rootRect.left);
+      const top = Math.max(frameRect.top, rootRect.top);
+      const right = Math.min(frameRect.right, rootRect.left + root.clientWidth);
+      const bottom = Math.min(frameRect.bottom, rootRect.top + root.clientHeight);
+      if (right <= left || bottom <= top) return null;
+
+      const centerX = frameRect.left + frameRect.width / 2;
+      const centerY = frameRect.top + frameRect.height / 2;
+      const radians = (-rotationRef.current * Math.PI) / 180;
+      const cos = Math.cos(radians);
+      const sin = Math.sin(radians);
+      const toPage = (clientX: number, clientY: number): [number, number] => {
+        const dx = clientX - centerX;
+        const dy = clientY - centerY;
+        return [
+          (dx * cos - dy * sin) / surfaceWidth + 0.5,
+          (dx * sin + dy * cos) / surfaceHeight + 0.5,
+        ];
+      };
+
+      let minX = 1;
+      let minY = 1;
+      let maxX = 0;
+      let maxY = 0;
+      for (const [x, y] of [
+        toPage(left, top),
+        toPage(right, top),
+        toPage(right, bottom),
+        toPage(left, bottom),
+      ]) {
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x);
+        minY = Math.min(minY, y);
+        maxY = Math.max(maxY, y);
+      }
+
+      const marginX = REGION_MARGIN_CSS / surfaceWidth;
+      const marginY = REGION_MARGIN_CSS / surfaceHeight;
+      minX = clamp(minX - marginX, 0, 1);
+      minY = clamp(minY - marginY, 0, 1);
+      maxX = clamp(maxX + marginX, 0, 1);
+      maxY = clamp(maxY + marginY, 0, 1);
+      if (maxX - minX < 0.002 || maxY - minY < 0.002) return null;
+      return [minX, minY, maxX - minX, maxY - minY];
+    },
+    [],
+  );
+
+  // A cached region at the same scale that already contains the wanted
+  // rectangle makes a new render unnecessary (idea borrowed from OharaPDF's
+  // viewport region "covers" check; no code copied).
+  const regionCoversViewport = useCallback(
+    (
+      pageIndex: number,
+      scaleKey: string,
+      rect: [number, number, number, number],
+    ): boolean => {
+      const epsilon = 0.0005;
+      for (const entry of regionCacheRef.current.values()) {
+        if (entry.pageIndex !== pageIndex || entry.scaleKey !== scaleKey) continue;
+        if (
+          rect[0] >= entry.rect[0] - epsilon &&
+          rect[1] >= entry.rect[1] - epsilon &&
+          rect[0] + rect[2] <= entry.rect[0] + entry.rect[2] + epsilon &&
+          rect[1] + rect[3] <= entry.rect[1] + entry.rect[3] + epsilon
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
+
+  // In region mode a page may never have a full-page image (for example after
+  // jumping straight to a page at high zoom). A small, cheap full-page render
+  // gives it an instant preview instead of a white placeholder while the sharp
+  // region is being prepared.
+  const previewRequestedRef = useRef<Set<string>>(new Set());
+  const previewCandidatesRef = useRef<number[]>([]);
+  const ensurePagePreview = useCallback(
+    (pageIndex: number): boolean => {
+      const key = `${docId}:${pageIndex}`;
+      if (previewRequestedRef.current.has(key)) return false;
+      for (const entry of cacheRef.current.values()) {
+        if (entry.pageIndex === pageIndex) return false;
+      }
+      const page = doc.info.pages[pageIndex];
+      if (!page) return false;
+      previewRequestedRef.current.add(key);
+      const previewScale = clamp(520 / Math.max(1, page.width, page.height), 0.05, 1);
+      const previewKey = formatScale(previewScale);
+      const generation = docIdRef.current;
+      invoke<ArrayBuffer>("render_page", {
+        docId,
+        index: pageIndex,
+        scale: previewScale,
+        format: "webp",
+      })
+        .then((buffer) => {
+          if (docIdRef.current !== generation) return;
+          const url = imageUrlFromResponse(buffer);
+          cacheRef.current.set(pageCacheKey(previewKey, pageIndex), {
+            data: { url },
+            lastUsed: ++touchSeqRef.current,
+            pageIndex,
+            scaleKey: previewKey,
+            scale: previewScale,
+          });
+          setCacheVersion((version) => version + 1);
+        })
+        .catch((err) => {
+          if (docIdRef.current !== generation) return;
+          console.error(`preview page ${pageIndex + 1} failed:`, err);
+        })
+        .finally(() => {
+          regionPumpRef.current();
+        });
+      return true;
+    },
+    [doc, docId],
+  );
+
+  const rebuildRegionWanted = useCallback(() => {
+    const scale = renderScaleRef.current;
+    const scaleKey = formatScale(scale);
+    const count = pageElsRef.current.length;
+    const tasks: RegionTask[] = [];
+
+    if (count > 0) {
+      const roundRect = (
+        rect: [number, number, number, number],
+      ): [number, number, number, number] =>
+        rect.map((value) => Math.round(value * 10000) / 10000) as [
+          number,
+          number,
+          number,
+          number,
+        ];
+
+      const visible = Array.from(intersectingRef.current)
+        .filter((index) => index >= 0 && index < count)
+        .sort((a, b) => a - b);
+      const targets = visible.length
+        ? visible
+        : [Math.min(count - 1, Math.max(0, currentPageRef.current - 1))];
+      const covered = new Map<number, [number, number, number, number]>();
+
+      // Visible pages first: one sharp region per page, covering the viewport.
+      for (const pageIndex of targets.slice(0, 3)) {
+        if (!regionModeForPage(pageIndex, scale)) continue;
+        previewCandidatesRef.current.push(pageIndex);
+        const el = pageElsRef.current[pageIndex];
+        if (!el) continue;
+        const region = visiblePageRegion(el);
+        if (!region) continue;
+        const rect = roundRect(region);
+        covered.set(pageIndex, rect);
+        if (regionCoversViewport(pageIndex, scaleKey, rect)) continue;
+        tasks.push({
+          key: regionCacheKey(scaleKey, pageIndex, rect),
+          pageIndex,
+          rect,
+          scale,
+          scaleKey,
+          priority: 0,
+        });
+      }
+
+      // The rest of the page being read, as tiles, so scrolling inside it is
+      // sharp without another visible refinement step.
+      const current = clamp(currentPageRef.current - 1, 0, count - 1);
+      if (regionModeForPage(current, scale)) {
+        const page = doc.info.pages[current];
+        const widthCss = page.width * scale;
+        const heightCss = page.height * scale;
+        const cols = Math.max(1, Math.ceil(widthCss / REGION_TILE_TARGET_PX));
+        const rows = Math.max(1, Math.ceil(heightCss / REGION_TILE_TARGET_PX));
+        const currentEl = pageElsRef.current[current];
+        const visibleRect =
+          covered.get(current) ?? (currentEl ? visiblePageRegion(currentEl) : null);
+        const coveredByViewport = (
+          rect: [number, number, number, number],
+        ): boolean =>
+          !!visibleRect &&
+          rect[0] >= visibleRect[0] - 0.0005 &&
+          rect[1] >= visibleRect[1] - 0.0005 &&
+          rect[0] + rect[2] <= visibleRect[0] + visibleRect[2] + 0.0005 &&
+          rect[1] + rect[3] <= visibleRect[1] + visibleRect[3] + 0.0005;
+
+        let added = 0;
+        for (let row = 0; row < rows && added < REGION_REST_TILES; row++) {
+          for (let col = 0; col < cols && added < REGION_REST_TILES; col++) {
+            const rect = roundRect([col / cols, row / rows, 1 / cols, 1 / rows]);
+            if (coveredByViewport(rect)) continue;
+            tasks.push({
+              key: regionCacheKey(scaleKey, current, rect),
+              pageIndex: current,
+              rect,
+              scale,
+              scaleKey,
+              priority: 1,
+            });
+            added++;
+          }
+        }
+      }
+    }
+
+    regionTasksRef.current = tasks.sort((a, b) => a.priority - b.priority);
+  }, [doc, regionCoversViewport, regionModeForPage, visiblePageRegion]);
+
+  // One region render at a time, visible area before background tiles.
+  const pumpRegions = useCallback(() => {
+    if (regionInFlightRef.current) return;
+    const scaleKey = formatScale(renderScaleRef.current);
+    const cache = regionCacheRef.current;
+    const task = regionTasksRef.current.find(
+      (candidate) =>
+        candidate.scaleKey === scaleKey &&
+        !cache.has(candidate.key) &&
+        !regionFailedRef.current.has(candidate.key),
+    );
+    if (!task) {
+      // Sharp regions always go first; a small preview for a page that has no
+      // image at all is only requested once the queue is empty.
+      while (previewCandidatesRef.current.length > 0) {
+        const candidate = previewCandidatesRef.current.shift() as number;
+        if (ensurePagePreview(candidate)) break;
+      }
+      return;
+    }
+
+    const generation = docIdRef.current;
+    regionInFlightRef.current = true;
+    invoke<ArrayBuffer>("render_page_region", {
+      docId,
+      index: task.pageIndex,
+      scale: task.scale,
+      x: task.rect[0],
+      y: task.rect[1],
+      width: task.rect[2],
+      height: task.rect[3],
+      format: "webp",
+    })
+      .then((buffer) => {
+        if (docIdRef.current !== generation) return;
+        // Zoom changed while PDFium was rendering: drop the result instead of
+        // showing a picture at the wrong scale.
+        if (formatScale(renderScaleRef.current) !== task.scaleKey) return;
+
+        const parts = regionImagesFromResponse(buffer, task.rect);
+        cache.set(task.key, {
+          parts,
+          pageIndex: task.pageIndex,
+          scaleKey: task.scaleKey,
+          rect: task.rect,
+        });
+
+        // Evict the oldest region that is not part of the current plan.
+        const wantedKeys = new Set(
+          regionTasksRef.current.map((candidate) => candidate.key),
+        );
+        while (cache.size > MAX_CACHED_REGIONS) {
+          let victim: string | null = null;
+          for (const key of cache.keys()) {
+            if (!wantedKeys.has(key)) {
+              victim = key;
+              break;
+            }
+          }
+          if (victim === null) break;
+          const entry = cache.get(victim);
+          cache.delete(victim);
+          if (entry) for (const part of entry.parts) URL.revokeObjectURL(part.url);
+        }
+        setRegionVersion((version) => version + 1);
+      })
+      .catch((err) => {
+        if (docIdRef.current !== generation) return;
+        if (formatScale(renderScaleRef.current) !== task.scaleKey) return;
+        regionFailedRef.current.add(task.key);
+        console.error(`render_page_region page ${task.pageIndex + 1} failed:`, err);
+      })
+      .finally(() => {
+        regionInFlightRef.current = false;
+        regionPumpRef.current();
+      });
+  }, [docId, ensurePagePreview]);
+
+  useEffect(() => {
+    regionPumpRef.current = pumpRegions;
+  }, [pumpRegions]);
+
+  useEffect(() => {
+    regionRefreshRef.current = () => {
+      rebuildRegionWanted();
+      regionPumpRef.current();
+    };
+  }, [rebuildRegionWanted]);
+
+  const clearRegions = useCallback(() => {
+    for (const entry of regionCacheRef.current.values()) {
+      for (const part of entry.parts) URL.revokeObjectURL(part.url);
+    }
+    regionCacheRef.current.clear();
+    regionFailedRef.current.clear();
+    regionTasksRef.current = [];
+    setRegionVersion((version) => version + 1);
+  }, []);
+
+  // Region images die with the tab.
+  useEffect(
+    () => () => {
+      for (const entry of regionCacheRef.current.values()) {
+        for (const part of entry.parts) URL.revokeObjectURL(part.url);
+      }
+      regionCacheRef.current.clear();
+    },
+    [],
+  );
+
+  // Window size changes move the page under the viewport; re-plan regions.
+  useEffect(() => {
+    const onResize = () => regionRefreshRef.current();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   const settleZoomRender = useCallback(() => {
     zoomSettlingRef.current = false;
     wheelAnchorRef.current = null;
     wheelAnchorAtRef.current = 0;
     const scale = deviceScaleForZoom(zoomRef.current);
+    const scaleChanged =
+      formatScale(renderScaleRef.current) !== formatScale(scale);
     renderScaleRef.current = scale;
     failedRef.current.clear();
+    // Regions belong to one scale only; at a new scale they would be blurry.
+    if (scaleChanged) clearRegions();
     setRenderScale(scale);
     rebuildWanted();
     pumpRef.current();
-  }, [docId, rebuildWanted]);
+    // Regions need the re-flowed page geometry; plan them after the DOM has
+    // the new page size (the zoom anchor effect also refreshes them).
+    window.requestAnimationFrame(() => {
+      rebuildRegionWanted();
+      regionPumpRef.current();
+    });
+  }, [clearRegions, rebuildRegionWanted, rebuildWanted]);
 
   const changeZoom = useCallback(
     (
@@ -789,7 +1261,11 @@ function DocViewerComponent({
     const scaleKey = formatScale(scale);
     const index = wantedRef.current.find((i) => {
       const key = pageCacheKey(scaleKey, i);
-      return !cache.has(key) && !failed.has(key);
+      return (
+        !cache.has(key) &&
+        !failed.has(key) &&
+        !regionModeForPage(i, scale)
+      );
     });
     if (index === undefined) return;
 
@@ -889,7 +1365,7 @@ function DocViewerComponent({
         inFlightRef.current = false;
         pumpRef.current();
       });
-  }, [rebuildWanted]);
+  }, [rebuildWanted, regionModeForPage]);
 
   useEffect(() => {
     pumpRef.current = pump;
@@ -910,7 +1386,26 @@ function DocViewerComponent({
     }
 
     pumpRef.current();
+    regionRefreshRef.current();
   }, [doc, visiblePages, rebuildWanted]);
+
+  // Pages that keep a real PageView mounted (visible pages plus a margin).
+  const livePages = useMemo(() => {
+    const count = doc.info.pages.length;
+    const set = new Set<number>();
+    if (count === 0) return set;
+    const first = visiblePages.length > 0 ? visiblePages[0] : currentPage - 1;
+    const last =
+      visiblePages.length > 0 ? visiblePages[visiblePages.length - 1] : currentPage - 1;
+    for (
+      let index = Math.max(0, first - LIVE_PAGE_WINDOW);
+      index <= Math.min(count - 1, last + LIVE_PAGE_WINDOW);
+      index++
+    ) {
+      set.add(index);
+    }
+    return set;
+  }, [doc, visiblePages, currentPage]);
 
   // Observe which page frames are on screen (root = the scroll container).
   useEffect(() => {
@@ -950,13 +1445,43 @@ function DocViewerComponent({
       { root, threshold: 0.01 },
     );
     observerRef.current = observer;
+    observedElsRef.current = new Set(els);
     for (const el of els) observer.observe(el);
 
     return () => {
       observer.disconnect();
-      if (observerRef.current === observer) observerRef.current = null;
+      if (observerRef.current === observer) {
+        observerRef.current = null;
+        observedElsRef.current = new Set();
+      }
     };
   }, [doc, pageView, computeCurrentPage]);
+
+  // Pages enter and leave the live window while scrolling, which replaces
+  // placeholder boxes with real page views. Subscribe the new elements to the
+  // existing observer so they become visible without rebuilding it.
+  const livePagesRef = useRef(livePages);
+  livePagesRef.current = livePages;
+  useEffect(() => {
+    const observer = observerRef.current;
+    const stack = stackRef.current;
+    if (!observer || !stack) return;
+    const els = Array.from(stack.querySelectorAll<HTMLElement>("[data-page-index]"));
+    pageElsRef.current = els;
+    const present = new Set(els);
+    for (const el of observedElsRef.current) {
+      if (!present.has(el)) {
+        observer.unobserve(el);
+        observedElsRef.current.delete(el);
+      }
+    }
+    for (const el of els) {
+      if (!observedElsRef.current.has(el)) {
+        observedElsRef.current.add(el);
+        observer.observe(el);
+      }
+    }
+  }, [livePages]);
 
   // Selecting a tab restores the page it was left on. A hidden panel has no
   // layout of its own, so the scroll offset is restored explicitly and the
@@ -985,6 +1510,7 @@ function DocViewerComponent({
     root.focus({ preventScroll: true });
     rebuildWanted();
     pumpRef.current();
+    regionRefreshRef.current();
   }, [active, computeCurrentPage, rebuildWanted]);
 
   // One thumbnail render at a time. Only cards near the pane viewport are
@@ -1368,7 +1894,7 @@ function DocViewerComponent({
         mode === "page"
           ? capturePageCenterAnchor(pageIndex)
           : captureFitWidthAnchor(pageIndex);
-      changeZoom(nextZoom, { fit: mode, anchor });
+      changeZoom(nextZoom, { fit: mode, anchor, immediate: true });
     },
     [
       changeZoom,
@@ -1396,7 +1922,7 @@ function DocViewerComponent({
       }
       wheelAnchorAtRef.current = now;
       const anchor = wheelAnchorRef.current;
-      changeZoom(next, { fit: null, anchor });
+      changeZoom(next, { fit: null, anchor, immediate: true });
     },
     [changeZoom, cancelPendingWheelZoom, captureViewportCenterAnchor],
   );
@@ -2046,7 +2572,7 @@ function DocViewerComponent({
         wheelAnchorRef.current = null;
         wheelAnchorAtRef.current = 0;
         const anchor = captureViewportCenterAnchor();
-        changeZoom(100, { fit: null, anchor });
+        changeZoom(100, { fit: null, anchor, immediate: true });
         return;
       }
 
@@ -2203,6 +2729,24 @@ function DocViewerComponent({
     if (exact) return exact.data;
     return latestByPage.get(index)?.data ?? null;
   };
+
+  // Sharp regions that belong to the zoom currently on screen. Anything from
+  // another scale is ignored, so a stale render can never flash on the page.
+  const regionImagesByPage = new Map<number, PageRegion[]>();
+  for (const [key, entry] of regionCacheRef.current) {
+    if (entry.scaleKey !== displayScaleKey) continue;
+    const list = regionImagesByPage.get(entry.pageIndex);
+    entry.parts.forEach((part, index) => {
+      const image: PageRegion = {
+        key: `${key}#${index}`,
+        rect: part.rect,
+        url: part.url,
+      };
+      if (list) list.push(image);
+      else regionImagesByPage.set(entry.pageIndex, [image]);
+    });
+  }
+  void regionVersion;
 
   return (
     <>
@@ -2570,6 +3114,25 @@ function DocViewerComponent({
               {row.map((index) => {
                 const info = doc.info.pages[index];
                 if (!info) return null;
+                if (!livePages.has(index)) {
+                  // Offscreen page: same box size as a real page, but no
+                  // surface, images or canvases to lay out on every zoom.
+                  const widthCss = Math.max(1, (info.width * zoom) / 100);
+                  const heightCss = (widthCss * info.height) / Math.max(1, info.width);
+                  const quarterTurn = rotation % 180 !== 0;
+                  return (
+                    <div
+                      key={`${doc.key}-${index}`}
+                      className="page-frame page-frame--placeholder"
+                      data-page-index={index}
+                      aria-hidden="true"
+                      style={{
+                        width: `${Math.max(1, quarterTurn ? heightCss : widthCss)}px`,
+                        height: `${Math.max(1, quarterTurn ? widthCss : heightCss)}px`,
+                      }}
+                    />
+                  );
+                }
                 return (
                   <PageView
                     key={`${doc.key}-${index}`}
@@ -2579,6 +3142,7 @@ function DocViewerComponent({
                     rotation={rotation}
                     rendered={renderedForPage(index)}
                     mountCanvas={visibleSet.has(index)}
+                    regions={regionImagesByPage.get(index)}
                     highlights={
                       visibleSet.has(index)
                         ? findHighlightsByPage.get(index)

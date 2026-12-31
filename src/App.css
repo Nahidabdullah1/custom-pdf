@@ -466,6 +466,9 @@ body {
     0 2px 8px rgba(0, 0, 0, 0.4);
   /* Keep multiply blending local to this page (image/placeholder + ink). */
   isolation: isolate;
+  /* A 1000-page document must not re-layout or paint every page when the zoom
+     changes: offscreen pages keep their explicit size but skip their contents. */
+  content-visibility: auto;
 }
 
 /* The page surface keeps its own (unrotated) size and is turned by CSS, so
@@ -491,6 +494,23 @@ body {
   display: block;
   width: 100%;
   height: 100%;
+  user-select: none;
+  -webkit-user-drag: none;
+  pointer-events: none;
+}
+
+/* High-zoom sharpening: the visible part of the page rendered at full
+   resolution, then the rest of the page as background tiles. */
+.page-regions {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.page-region {
+  position: absolute;
+  display: block;
   user-select: none;
   -webkit-user-drag: none;
   pointer-events: none;

@@ -38,6 +38,14 @@ export type FindHighlight = {
   current: boolean;
 };
 
+/** A sharp, partially rendered rectangle of the page (high-zoom region). */
+export type PageRegion = {
+  key: string;
+  /** [x, y, width, height] in unrotated page space, 0..1. */
+  rect: [number, number, number, number];
+  url: string;
+};
+
 type RefLike<T> = { current: T };
 
 type PageViewProps = {
@@ -49,6 +57,8 @@ type PageViewProps = {
   rotation: number;
   rendered: RenderedPage | null;
   mountCanvas: boolean;
+  /** Sharp high-zoom regions drawn over the (stretched) page preview. */
+  regions?: PageRegion[];
   highlights?: FindHighlight[];
   tool: Tool;
   inkEnabled: boolean;
@@ -82,6 +92,7 @@ function PageViewComponent({
   rotation,
   rendered,
   mountCanvas,
+  regions,
   highlights,
   tool,
   inkEnabled,
@@ -356,6 +367,25 @@ function PageViewComponent({
           />
         ) : (
           <div className="page-placeholder" aria-label={`Page ${pageIndex + 1} placeholder`} />
+        )}
+        {regions && regions.length > 0 && (
+          <div className="page-regions" aria-hidden="true">
+            {regions.map((region) => (
+              <img
+                key={region.key}
+                className="page-region"
+                src={region.url}
+                alt=""
+                draggable={false}
+                style={{
+                  left: `${region.rect[0] * 100}%`,
+                  top: `${region.rect[1] * 100}%`,
+                  width: `${region.rect[2] * 100}%`,
+                  height: `${region.rect[3] * 100}%`,
+                }}
+              />
+            ))}
+          </div>
         )}
         {highlights && highlights.length > 0 && (
           <div className="find-highlights" aria-hidden="true">
