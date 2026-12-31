@@ -85,9 +85,13 @@ body {
 }
 
 .tab-label {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  align-self: stretch;
   min-width: 0;
   max-width: 196px;
-  padding: 0 2px 0 10px;
+  padding: 0 4px 0 10px;
   border: none;
   background-color: transparent;
   color: rgba(255, 255, 255, 0.68);
@@ -95,9 +99,14 @@ body {
   font-size: 12.5px;
   line-height: 1;
   white-space: nowrap;
+  cursor: pointer;
+}
+
+.tab-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  cursor: pointer;
+  white-space: nowrap;
 }
 
 .tab--active .tab-label {
@@ -439,12 +448,15 @@ body {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 24px;
+  /* Edge-like vertical gap (bottom shadow + separator + top shadow), scaled
+     with zoom by the viewer. */
+  gap: var(--page-gap, 10px);
   width: max-content;
   min-width: 100%;
   min-height: 100%;
   /* No horizontal padding: a row that fits the viewer must not create a
-     horizontal scrollbar; Fit page/Fit width already leave PAGE_SIDE_PADDING. */
+     horizontal scrollbar; Fit page/Fit width already leave the page shadow
+     margins. */
   padding: calc(84px + var(--chrome-offset)) 0 108px;
   box-sizing: border-box;
 }
@@ -478,7 +490,6 @@ body {
   top: 50%;
   left: 50%;
   transform-origin: 50% 50%;
-  transform-style: preserve-3d;
   background-color: #ffffff;
 }
 
@@ -955,12 +966,35 @@ body {
 }
 
 .find-status {
-  min-width: 86px;
+  /* Fixed width: the counter can grow to five digits and a spinner can appear
+     without changing the bar width or shifting the centred Find box. */
+  display: flex;
+  flex: 0 0 104px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  width: 104px;
   color: rgba(255, 255, 255, 0.78);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   text-align: center;
   white-space: nowrap;
+}
+
+.find-status--searching::after {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border: 1.5px solid rgba(255, 255, 255, 0.24);
+  border-top-color: #6cb6ff;
+  border-radius: 50%;
+  animation: find-spin 700ms linear infinite;
+}
+
+@keyframes find-spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .find-nav,

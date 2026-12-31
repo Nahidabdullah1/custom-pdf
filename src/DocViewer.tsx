@@ -20,11 +20,18 @@ const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400] as const;
 const MIN_ZOOM = ZOOM_STEPS[0];
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
 const ZOOM_RENDER_DEBOUNCE_MS = 220;
-const PAGE_SIDE_PADDING = 48;
-const FIT_VERTICAL_MARGIN = 180;
 const RENDER_AHEAD_PAGES = 2;
 // Two-page view: the gap between the two pages of a row.
 const PAGE_ROW_GAP = 18;
+// Chromium/Edge PDF viewer page margins in CSS pixels at 96 dpi: 5 left/right,
+// 3 top and 7 bottom around each page. Page sizes here use PDF points (72 per
+// inch), so scale those margins by 72/96 to get the same on-screen fit.
+const EDGE_PAGE_INSET = 0.75;
+const PAGE_SHADOW_X = (5 + 5) * EDGE_PAGE_INSET;
+const PAGE_SHADOW_Y = (3 + 7) * EDGE_PAGE_INSET;
+// Edge's vertical gap between two pages: 7 bottom shadow + 4 separator +
+// 3 top shadow, in the same page units and scaled with zoom like the page.
+const PAGE_GAP_UNITS = (7 + 4 + 3) * EDGE_PAGE_INSET;
 // Page box jump: leave a little air above the page that is scrolled to.
 const PAGE_VIEW_TOP_MARGIN = 24;
 // Contents pane thumbnails: renders only for pages near the pane viewport,
@@ -1827,57 +1834,56 @@ function DocViewerComponent({
   }, [doc, rotation, pageView, topInStack, handleScroll]);
 
   const fitZoomFor = useCallback(
-    (mode: FitMode, _pageIndex: number, infoOverride?: PdfInfo): number | null => {
+    (mode: FitMode, pageIndex: number, infoOverride?: PdfInfo): number | null => {
       if (!mode) return null;
       const root = scrollRef.current;
       const info = infoOverride ?? doc?.info;
-      if (!root || !info) return null;
+      if (!root || !info || info.page_count <= 0) return null;
+      if (root.clientWidth <= 0 || root.clientHeight <= 0) return null;
 
-      // Fit the whole document, not only the page that happens to be current:
-      // every page is laid out at one zoom, so using the smallest allowed zoom
-      // across every row means no page can ever overflow the viewer or need a
-      // horizontal scrollbar, even in a mixed-size PDF. A two-page row also
-      // has a fixed CSS gap that does not scale with zoom.
+      // Match Edge's PDF fit: the viewport width is used edge to edge, with
+      // only the page shadow margins (and the two-page gap) kept free. Every
+      // row must fit horizontally so no row can overflow or add a horizontal
+      // scrollbar, even in a mixed-size PDF.
       const twoPage = pageViewRef.current === "two";
       const rotationNow = rotationRef.current;
-
-      // Keep a small, equal gap on both sides. On very small windows shrink
-      // the reserved margins too, so the page still fits instead of spilling.
-      const sideSpace = Math.min(PAGE_SIDE_PADDING, root.clientWidth * 0.08);
-      const verticalSpace = Math.min(FIT_VERTICAL_MARGIN, root.clientHeight * 0.35);
-      const availableWidth = Math.max(1, root.clientWidth - sideSpace);
-      const availableHeight = Math.max(1, root.clientHeight - verticalSpace);
+      const viewWidth = root.clientWidth;
+      const viewHeight = root.clientHeight;
 
       let widthZoom = Number.POSITIVE_INFINITY;
-      let heightZoom = Number.POSITIVE_INFINITY;
       for (let index = 0; index < info.page_count; index += twoPage ? 2 : 1) {
         const first = info.pages[index];
         if (!first || first.width <= 0 || first.height <= 0) continue;
         const firstBox = displaySize(first, rotationNow);
         let rowPagesWidth = firstBox.width;
-        let rowHeight = firstBox.height;
         let rowGap = 0;
         if (twoPage) {
           const second = info.pages[index + 1];
           if (second && second.width > 0 && second.height > 0) {
-            const secondBox = displaySize(second, rotationNow);
-            rowPagesWidth += secondBox.width;
-            rowHeight = Math.max(rowHeight, secondBox.height);
+            rowPagesWidth += displaySize(second, rotationNow).width;
             rowGap = PAGE_ROW_GAP;
           }
         }
-        if (rowPagesWidth <= 0 || rowHeight <= 0) continue;
-        // Page widths scale with zoom; rowGap is a fixed CSS length.
+        if (rowPagesWidth <= 0) continue;
+        // Page widths and shadow margins scale with zoom; rowGap is fixed.
+        // viewWidth = (rowPagesWidth + PAGE_SHADOW_X) * zoom/100 + rowGap
         widthZoom = Math.min(
           widthZoom,
-          ((availableWidth - rowGap) / rowPagesWidth) * 100,
+          (Math.max(1, viewWidth - rowGap) / (rowPagesWidth + PAGE_SHADOW_X)) * 100,
         );
-        heightZoom = Math.min(heightZoom, (availableHeight / rowHeight) * 100);
       }
-      if (!Number.isFinite(widthZoom) || !Number.isFinite(heightZoom)) return null;
+      if (!Number.isFinite(widthZoom)) return null;
+      if (mode === "width") return clamp(widthZoom, MIN_ZOOM, MAX_ZOOM);
 
-      const raw = mode === "width" ? widthZoom : Math.min(widthZoom, heightZoom);
-      return clamp(raw, MIN_ZOOM, MAX_ZOOM);
+      // Fit page: like Edge, fit the current page height (plus the page's top
+      // and bottom shadow) within the viewport, and keep the widest page row
+      // within the width as well.
+      const currentIndex = clamp(pageIndex, 0, info.page_count - 1);
+      const current = info.pages[currentIndex] ?? info.pages[0];
+      if (!current || current.width <= 0 || current.height <= 0) return null;
+      const currentBox = displaySize(current, rotationNow);
+      const heightZoom = (viewHeight / (currentBox.height + PAGE_SHADOW_Y)) * 100;
+      return clamp(Math.min(widthZoom, heightZoom), MIN_ZOOM, MAX_ZOOM);
     },
     [doc],
   );
@@ -2702,10 +2708,12 @@ function DocViewerComponent({
     if (findNoText) {
       findStatusText = "no text found";
     } else if (findPhase === "searching") {
+      // The counter itself stays clean; a spinner marks the running search, so
+      // no ellipsis looks like a truncated match count.
       findStatusText =
         findMatches.length > 0
-          ? `${findCurrent + 1} / ${findMatches.length}…`
-          : "Searching…";
+          ? `${findCurrent + 1} / ${findMatches.length}`
+          : "Searching";
     } else if (findPhase === "done") {
       findStatusText =
         findMatches.length > 0
@@ -2735,15 +2743,17 @@ function DocViewerComponent({
   const regionImagesByPage = new Map<number, PageRegion[]>();
   for (const [key, entry] of regionCacheRef.current) {
     if (entry.scaleKey !== displayScaleKey) continue;
-    const list = regionImagesByPage.get(entry.pageIndex);
+    let list = regionImagesByPage.get(entry.pageIndex);
+    if (!list) {
+      list = [];
+      regionImagesByPage.set(entry.pageIndex, list);
+    }
     entry.parts.forEach((part, index) => {
-      const image: PageRegion = {
+      list.push({
         key: `${key}#${index}`,
         rect: part.rect,
         url: part.url,
-      };
-      if (list) list.push(image);
-      else regionImagesByPage.set(entry.pageIndex, [image]);
+      });
     });
   }
   void regionVersion;
@@ -3040,7 +3050,14 @@ function DocViewerComponent({
               }
             }}
           />
-          <span className="find-status" aria-live="polite">
+          <span
+            className={
+              findPhase === "searching" && findQuery.trim().length > 0
+                ? "find-status find-status--searching"
+                : "find-status"
+            }
+            aria-live="polite"
+          >
             {findStatusText}
           </span>
           <button
@@ -3108,7 +3125,11 @@ function DocViewerComponent({
       </span>
 
       <div className="viewer" ref={scrollRef} tabIndex={-1} onScroll={handleViewerScroll}>
-        <div className="pages-stack" ref={stackRef}>
+        <div
+          className="pages-stack"
+          ref={stackRef}
+          style={{ "--page-gap": `${(PAGE_GAP_UNITS * zoom) / 100}px` } as CSSProperties}
+        >
           {rows.map((row) => (
             <div className="page-row" key={`row-${row[0]}`}>
               {row.map((index) => {

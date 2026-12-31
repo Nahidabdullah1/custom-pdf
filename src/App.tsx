@@ -347,7 +347,16 @@ function App() {
             const selected = tab.tabId === activeTabId;
             const name = fileName(tab.path);
             return (
-              <div key={tab.tabId} className={`tab${selected ? " tab--active" : ""}`}>
+              <div
+                key={tab.tabId}
+                className={`tab${selected ? " tab--active" : ""}`}
+                // The whole tab rectangle selects it; only the close button is
+                // excluded, so clicks in the padding around the label work too.
+                onClick={(e) => {
+                  if ((e.target as HTMLElement).closest(".tab-close")) return;
+                  setActiveTabId(tab.tabId);
+                }}
+              >
                 <button
                   type="button"
                   role="tab"
@@ -356,7 +365,7 @@ function App() {
                   title={tab.path}
                   onClick={() => setActiveTabId(tab.tabId)}
                 >
-                  {name}
+                  <span className="tab-name">{name}</span>
                 </button>
                 <button
                   type="button"

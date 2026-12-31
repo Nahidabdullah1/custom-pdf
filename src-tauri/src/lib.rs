@@ -12,7 +12,7 @@ use pdfium_render::prelude::{
     PdfBitmap, PdfBitmapFormat, PdfBookmark, PdfDocument, PdfRenderConfig, PdfSearchOptions,
     Pdfium,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::path::BaseDirectory;
 use tauri::Manager;
 use tauri::State;
@@ -768,10 +768,181 @@ fn enable_webview2_pinch(window: &tauri::WebviewWindow) {
     });
 }
 
-// The window size and position to go back to when fullscreen ends.
+// Outer window position and client (inner) size in physical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedWindowGeometry {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkArea {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+// The window size and position to go back to when fullscreen ends, plus the
+// last normal window geometry written to disk.
 #[derive(Default)]
 struct WindowState {
     restore: Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>>,
+    last_saved: Mutex<Option<SavedWindowGeometry>>,
+}
+
+fn window_geometry_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path()
+        .app_config_dir()
+        .ok()
+        .map(|dir| dir.join("window-state.json"))
+}
+
+fn read_saved_window_geometry(app: &tauri::AppHandle) -> Option<SavedWindowGeometry> {
+    let path = window_geometry_path(app)?;
+    let data = std::fs::read(path).ok()?;
+    let saved: SavedWindowGeometry = serde_json::from_slice(&data).ok()?;
+    if saved.width == 0 || saved.height == 0 {
+        return None;
+    }
+    Some(saved)
+}
+
+fn write_saved_window_geometry(app: &tauri::AppHandle, geometry: SavedWindowGeometry) {
+    let Some(path) = window_geometry_path(app) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(json) = serde_json::to_vec(&geometry) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn choose_monitor(
+    monitors: &[tauri::Monitor],
+    primary: Option<&tauri::Monitor>,
+    saved: Option<SavedWindowGeometry>,
+    frame: (u32, u32),
+) -> Option<tauri::Monitor> {
+    if let Some(saved) = saved {
+        let outer_w = saved.width.saturating_add(frame.0) as i64;
+        let outer_h = saved.height.saturating_add(frame.1) as i64;
+        let center_x = saved.x as i64 + outer_w / 2;
+        let center_y = saved.y as i64 + outer_h / 2;
+        if let Some(monitor) = monitors.iter().find(|monitor| {
+            let position = monitor.position();
+            center_x >= position.x as i64
+                && center_y >= position.y as i64
+                && center_x < position.x as i64 + monitor.size().width as i64
+                && center_y < position.y as i64 + monitor.size().height as i64
+        }) {
+            return Some(monitor.clone());
+        }
+    }
+    primary.cloned().or_else(|| monitors.first().cloned())
+}
+
+// Keep the whole window (outer rectangle) inside the work area: a saved
+// geometry is restored and pulled back/clamped when it no longer fits, and on
+// first run the config size is clamped and centred in the work area.
+fn fit_geometry_to_work_area(
+    saved: Option<SavedWindowGeometry>,
+    current_inner: (u32, u32),
+    frame: (u32, u32),
+    work: WorkArea,
+) -> SavedWindowGeometry {
+    let (frame_w, frame_h) = frame;
+    let max_inner_w = work.width.saturating_sub(frame_w).max(1);
+    let max_inner_h = work.height.saturating_sub(frame_h).max(1);
+    let (inner_w, inner_h, desired_x, desired_y) = if let Some(saved) = saved {
+        (
+            saved.width.clamp(1, max_inner_w),
+            saved.height.clamp(1, max_inner_h),
+            saved.x,
+            saved.y,
+        )
+    } else {
+        let inner_w = current_inner.0.clamp(1, max_inner_w);
+        let inner_h = current_inner.1.clamp(1, max_inner_h);
+        let outer_w = inner_w.saturating_add(frame_w);
+        let outer_h = inner_h.saturating_add(frame_h);
+        let x = work.x + (work.width.saturating_sub(outer_w) / 2) as i32;
+        let y = work.y + (work.height.saturating_sub(outer_h) / 2) as i32;
+        (inner_w, inner_h, x, y)
+    };
+    let outer_w = inner_w.saturating_add(frame_w);
+    let outer_h = inner_h.saturating_add(frame_h);
+    let max_x = work.x + work.width.saturating_sub(outer_w) as i32;
+    let max_y = work.y + work.height.saturating_sub(outer_h) as i32;
+    SavedWindowGeometry {
+        x: desired_x.clamp(work.x, max_x.max(work.x)),
+        y: desired_y.clamp(work.y, max_y.max(work.y)),
+        width: inner_w,
+        height: inner_h,
+    }
+}
+
+fn restore_window_geometry(window: &tauri::WebviewWindow, app: &tauri::AppHandle) {
+    // A window that is already maximized only records the new size/position as
+    // its restore rectangle; make it normal so the fitted geometry is visible.
+    let maximized_before = window.is_maximized().unwrap_or(false);
+    if maximized_before {
+        let _ = window.unmaximize();
+    }
+    let (Ok(current_inner), Ok(current_outer)) = (window.inner_size(), window.outer_size()) else {
+        return;
+    };
+    let frame = (
+        current_outer.width.saturating_sub(current_inner.width),
+        current_outer.height.saturating_sub(current_inner.height),
+    );
+    let saved = read_saved_window_geometry(app);
+    let primary = window.primary_monitor().ok().flatten();
+    let monitors = window.available_monitors().unwrap_or_default();
+    let Some(monitor) = choose_monitor(&monitors, primary.as_ref(), saved, frame) else {
+        return;
+    };
+    let area = monitor.work_area();
+    let work = WorkArea {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+    };
+    if work.width == 0 || work.height == 0 {
+        return;
+    }
+    let geometry = fit_geometry_to_work_area(
+        saved,
+        (current_inner.width, current_inner.height),
+        frame,
+        work,
+    );
+    let _ = window.set_size(tauri::PhysicalSize::new(geometry.width, geometry.height));
+    let _ = window.set_position(tauri::PhysicalPosition::new(geometry.x, geometry.y));
+    if let Ok(mut last) = window.state::<WindowState>().last_saved.lock() {
+        *last = Some(geometry);
+    }
+    write_saved_window_geometry(app, geometry);
+    println!(
+        "window geometry: position=({}, {}), inner={}x{}, frame={}x{}, work area={}x{} at ({}, {}), restored={}, unmaximized={}",
+        geometry.x,
+        geometry.y,
+        geometry.width,
+        geometry.height,
+        frame.0,
+        frame.1,
+        work.width,
+        work.height,
+        work.x,
+        work.y,
+        saved.is_some(),
+        maximized_before
+    );
 }
 
 /// Enter or leave true fullscreen. The window's own size and position are saved
@@ -852,14 +1023,64 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            #[cfg(windows)]
-            {
-                use tauri::Manager;
-                if let Some(window) = app.get_webview_window("main") {
-                    enable_webview2_pinch(&window);
-                }
+            if let Some(window) = app.get_webview_window("main") {
+                #[cfg(windows)]
+                enable_webview2_pinch(&window);
+                restore_window_geometry(&window, window.app_handle());
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            if !matches!(
+                event,
+                tauri::WindowEvent::Moved(_)
+                    | tauri::WindowEvent::Resized(_)
+                    | tauri::WindowEvent::CloseRequested { .. }
+            ) {
+                return;
+            }
+            // Never overwrite the remembered normal geometry while fullscreen
+            // (including its restore trip), maximized or minimized.
+            let state = window.state::<WindowState>();
+            if state
+                .restore
+                .lock()
+                .map(|restore| restore.is_some())
+                .unwrap_or(true)
+            {
+                return;
+            }
+            if !matches!(window.is_minimized(), Ok(false))
+                || !matches!(window.is_maximized(), Ok(false))
+                || !matches!(window.is_fullscreen(), Ok(false))
+            {
+                return;
+            }
+            let (Ok(position), Ok(size)) = (window.outer_position(), window.inner_size()) else {
+                return;
+            };
+            if size.width == 0 || size.height == 0 {
+                return;
+            }
+            let geometry = SavedWindowGeometry {
+                x: position.x,
+                y: position.y,
+                width: size.width,
+                height: size.height,
+            };
+            {
+                let Ok(mut last) = state.last_saved.lock() else {
+                    return;
+                };
+                if *last == Some(geometry) {
+                    return;
+                }
+                *last = Some(geometry);
+            }
+            write_saved_window_geometry(window.app_handle(), geometry);
         })
         .invoke_handler(tauri::generate_handler![
             open_pdf,
@@ -1286,6 +1507,103 @@ mod tests {
         }
 
         let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn window_geometry_fits_work_area_and_remembers_saved_position() {
+        // First run: 1920x1200 screen at 150%, left taskbar leaves an 1848px
+        // wide work area; the 1280x800 logical window would overflow it.
+        let work = WorkArea {
+            x: 72,
+            y: 0,
+            width: 1848,
+            height: 1200,
+        };
+        let first = fit_geometry_to_work_area(None, (1920, 1200), (22, 56), work);
+        assert_eq!(
+            first,
+            SavedWindowGeometry {
+                x: 72,
+                y: 0,
+                width: 1826,
+                height: 1144,
+            }
+        );
+
+        // A saved geometry that fits is restored unchanged.
+        let fits = SavedWindowGeometry {
+            x: 300,
+            y: 120,
+            width: 1000,
+            height: 700,
+        };
+        assert_eq!(
+            fit_geometry_to_work_area(Some(fits), (1920, 1200), (22, 56), work),
+            fits
+        );
+
+        // Off-screen saved geometry is pulled back inside the work area.
+        let offscreen = SavedWindowGeometry {
+            x: -500,
+            y: -300,
+            width: 1000,
+            height: 700,
+        };
+        assert_eq!(
+            fit_geometry_to_work_area(Some(offscreen), (1920, 1200), (22, 56), work),
+            SavedWindowGeometry {
+                x: 72,
+                y: 0,
+                width: 1000,
+                height: 700,
+            }
+        );
+
+        // Saved geometry larger than a smaller work area is shrunk to fit.
+        let too_big = SavedWindowGeometry {
+            x: 800,
+            y: 600,
+            width: 1800,
+            height: 1100,
+        };
+        let smaller_work = WorkArea {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        assert_eq!(
+            fit_geometry_to_work_area(Some(too_big), (1920, 1200), (22, 56), smaller_work),
+            SavedWindowGeometry {
+                x: 0,
+                y: 0,
+                width: 1258,
+                height: 664,
+            }
+        );
+
+        // A secondary monitor to the left has a negative origin.
+        let left_work = WorkArea {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let saved_left = SavedWindowGeometry {
+            x: -2000,
+            y: -40,
+            width: 1500,
+            height: 900,
+        };
+        assert_eq!(
+            fit_geometry_to_work_area(Some(saved_left), (1920, 1200), (22, 56), left_work),
+            SavedWindowGeometry {
+                x: -1920,
+                y: 0,
+                width: 1500,
+                height: 900,
+            }
+        );
     }
 
     #[test]

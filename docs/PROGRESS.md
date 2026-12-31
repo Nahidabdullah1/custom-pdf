@@ -519,3 +519,122 @@
   - Temp test scripts and screenshots stayed outside the repo; no debug hooks or extra
     logging were added to the app code. The app is left open with `Reference 3.pdf` at
     400% for Nahid to look at.
+
+## Step 11 fix - Release-review fixes (2027-01-01)
+
+- Status: Done (all six review items self-tested in the visible app; Nahid's own live
+  check is still pending)
+- What changed:
+  - **1. Stuck blur after a zoom settles (`src/App.css`, `src/DocViewer.tsx`)**:
+    `.page-surface` no longer uses `transform-style: preserve-3d`. That made the page a
+    transformed compositing layer, and the newly painted sharp region stayed stale until
+    a scroll invalidated it. Also fixed the region map: the per-page image list was
+    recreated for every part, so only the last strip/tile of a page was mounted. One list
+    is now created per page and every part is pushed into it.
+  - **2. Exact Edge-like Fit page / Fit width (`src/DocViewer.tsx`)**: Edge's page
+    insets at 96 dpi (5 left/right, 3 top, 7 bottom) are converted to this app's PDF
+    points with 72/96 = 0.75, giving `PAGE_SHADOW_X/Y = 7.5`. Fit width now uses the
+    widest row: `(viewWidth - rowGap) / (rowPagesWidth + PAGE_SHADOW_X) * 100`.
+    Fit page uses the current page height plus its top/bottom shadow
+    (`viewHeight / (pageHeight + PAGE_SHADOW_Y) * 100`) and is still capped by the
+    widest row so mixed-size documents cannot overflow. `root.clientWidth/clientHeight`
+    is used, so the vertical scrollbar gutter is already excluded. The existing refit
+    effect recalculates on window resize, rotation and single/two-page switches.
+  - **3. Edge-like vertical page gap (`src/DocViewer.tsx`, `src/App.css`)**: Edge uses
+    7 bottom shadow + 4 separator + 3 top shadow = 14 layout px between pages; scaled
+    by 0.75 that is 10.5 page units. `--page-gap` is set inline to
+    `10.5 * zoom / 100` px and `.pages-stack` uses it as `gap`, so the gap scales with
+    the pages instead of staying at a fixed 24 px.
+  - **4. Window fit and remembered size/position (`src-tauri/src/lib.rs`)**: new
+    `SavedWindowGeometry` (outer position plus inner size, physical pixels) stored in
+    `%APPDATA%\com.nahid.custompdf\window-state.json`. On startup the window is
+    un-maximized, the monitor that owns the saved window is chosen, and the outer
+    rectangle is clamped into that monitor's work area; if the saved geometry is
+    off-screen it is pulled back, if it is too large it is shrunk, and on first run the
+    configured size is clamped and centred. Moved/Resized/CloseRequested save the
+    geometry only while the window is normal (not minimized, maximized, fullscreen or
+    in a fullscreen restore trip).
+  - **5. Find counter and searching state (`src/DocViewer.tsx`, `src/App.css`)**: the
+    searching suffix `...` is gone, so a running search no longer looks like a cut-off
+    counter. A small CSS spinner is shown through `.find-status--searching::after`, and
+    the status cell is a fixed 104 px so searching, counter updates, `No matches`, and
+    an emptied query never change the Find bar width or move it sideways.
+  - **6. Whole tab rectangle clickable (`src/App.tsx`, `src/App.css`)**: the `.tab`
+    container has the select handler and ignores clicks whose target is inside
+    `.tab-close`; the label button stretches to the full tab height and grows to fill
+    the row, and its text moved into a span so the filename ellipsis still works.
+- Test:
+  - `npm run build`: pass (tsc + vite, 28 modules).
+  - `cargo test`: exit code 0 - 5 passed, 0 failed, 3 ignored. The new unit test
+    `window_geometry_fits_work_area_and_remembers_saved_position` covers first-run
+    clamping/centring, an unchanged saved geometry, an off-screen save, an oversized
+    save in a smaller work area, and a secondary monitor with a negative origin.
+  - **1. Sharp zoom, no scroll**: measured from the zoom click to the painted sharp
+    image, with every visible page sample covered (coverage 1.0). Latest run on
+    `Reference 3.pdf`: 200% 305 ms, 300% 292 ms, 400% 330 ms. Earlier runs with the same
+    harness: `Reference 3.pdf` 200% 182 ms, 300% 298 ms, 400% 212 ms; 942-page
+    `CN Shankar Rao Principles of Sociology-Atun.pdf` 200% 296 ms, 300% 318 ms, 400%
+    304 ms. Screenshots at 200/300/400% are sharp; the 400% cover text and photo are
+    single, upright and not stretched.
+  - **2. Fit page/Fit width (visible window, viewer 1203x725)**:
+    - Single Fit page: 91%, page 554.97x718.20 at x=323.84, y=3.33, fully visible,
+      `scrollWidth == clientWidth` (1203).
+    - Single Fit width: 194%, page 1188.43x1537.97 at x=7.11, i.e. only the page shadow
+      left free, no horizontal scrollbar.
+    - Two-page Fit page: 91%, pages at x=37.36 and 610.33 (row centred, 18 px middle
+      gap), no overflow. Two-page Fit width: 96%, pages 588.89 wide at x=3.45/610.33.
+    - Rotate 90 degrees, two-page: Fit page and Fit width both 74%, pages
+      589.70x455.68 at x=2.64, no overflow.
+    - Resize to an 870x544 viewer (CDP device-metrics override, visible on screen):
+      Fit page 68% (pages 416.42 wide, row x=9.58, height 538.90, top 2.67), Fit width
+      69% (row x=2.60, right edge inside the viewer); restoring the window returned to
+      91% Fit page.
+  - **3. Vertical gap**: measured row-to-row gaps were 10.50 px at 100%, 9.52 px at
+    91% Fit page, 20.39 px at 194% Fit width, 10.10 px at 96% two-page Fit width,
+    and 13.13/15.75/21.0/31.5/42.0 px at 125/150/200/300/400% - exactly
+    10.5 x zoom / 100 in every case (previously a fixed 24 px).
+  - **4. Window geometry (live app, 150% scaling, left taskbar, physical work area
+    1848x1200 at 72,0)**:
+    - Before: 1280x800 logical (1920x1200 physical inner) with the window at 61,-11 and
+      part of the title bar off-screen. After the fix the first start logged
+      `position=(72, 0), inner=1826x1144, frame=22x56, work area=1848x1200 at (72, 0),
+      restored=false`; `GetWindowRect` measured an 1848x1200 outer rectangle at 72,0,
+      entirely inside the work area, and the state file held
+      `{"x":72,"y":0,"width":1826,"height":1144}`.
+    - Moved/resized the window to a 1350x975 outer rectangle at 180,75; the state file
+      became `{"x":180,"y":75,"width":1328,"height":919}`, and a full restart restored
+      exactly that rectangle and size.
+    - A deliberately off-screen save (`-500,-300`, 1000x700) was pulled to 72,0 on the
+      next start and rewritten as `{"x":72,"y":0,"width":1000,"height":700}`.
+    - F11 round trip: inner size 1218x763 -> fullscreen 1280x800 -> back to 1218x763,
+      and the saved geometry file stayed `{"x":72,"y":0,"width":1826,"height":1144}`
+      (fullscreen does not overwrite the remembered normal geometry).
+  - **5. Find**: on `Reference 3.pdf`, query `the` showed 1 / 25, 1 / 131, ... 1 / 30269
+    while searching, with the spinner present; after completion the spinner disappeared
+    and the counter stayed 1 / 30269. Status width was 104 px and
+    `scrollWidth == clientWidth` in every sample, and the bar stayed 403.33 px wide
+    while searching, when done, for `No matches`, and after clearing the query. A
+    query of `e` reached 1 / 197278 - still fully visible at 104 px with the same
+    403.33 px bar - so six-digit counters are not truncated.
+  - **6. Tabs**: with two tabs open, clicks in the tab's top-centre, top-left and the
+    bottom edge next to the close button all selected that tab. A click 1.5 px from the
+    tab's right edge hit the `.tab` container (outside `.tab-close`) and also selected
+    it. A click in the close button centre hit `.tab-close`, closed only that tab and
+    left the other tab active (2 tabs -> 1 tab).
+  - Final state: `Reference 3.pdf`, single page, Fit page 91%, Find closed, window fully
+    inside the work area (1826x1144 inner at 72,0). The app is left open for Nahid.
+- Problems/questions:
+  - The sharpness target "within ~300 ms" is met at 200-300% in the final run, but the
+    400% sample took 330 ms (earlier runs were 212-304 ms at 400%). This is the same
+    region render + WebP encode + IPC cost described in the Step 10.5 report; the
+    latest change only fixes the repaint trigger, not render speed.
+  - The saved window geometry is in physical pixels, like Tauri's window API. On a
+    display with a different DPI or after a monitor is removed, the geometry is restored
+    at that physical size and then clamped into the current work area, so it can never
+    start off-screen. Maximized/fullscreen state itself is not remembered (only the
+    normal size and position), which is what the review asked for.
+  - Fit page follows Edge and fits the current page height; in a mixed-size document,
+    other pages may still need scrolling. The two-page horizontal gap was left at its
+    existing 18 px because only the vertical gap was in scope.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or extra
+    logging were added to the app code.
