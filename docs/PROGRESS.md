@@ -638,3 +638,88 @@
     existing 18 px because only the vertical gap was in scope.
   - Temp test scripts and screenshots stayed outside the repo; no debug hooks or extra
     logging were added to the app code.
+
+## Step 12 - Zoom ceiling 800%, editable zoom box, low-zoom supersampling (2027-01-01)
+
+- Status: Done (all three items self-tested in the visible app; Nahid's own live check is still pending)
+- What changed (`src/DocViewer.tsx`, `src/App.css`, `src-tauri/src/lib.rs`):
+  - **1. Zoom ceiling 400% -> 800%**: `ZOOM_STEPS` is now
+    `25, 50, 75, 100, 125, 150, 200, 300, 400, 600, 800`, so the step buttons, the
+    range clamp and the editable box all end at 800% (the `+` button disables there).
+    The backend scale limit was raised from `0.05..=12.0` to `0.05..=20.0` in both
+    `render_page` and `render_page_region`: 800% at this machine's 150% display
+    scaling is exactly scale 12.0, and on a 200% display it would be 16, so the old
+    limit would have rejected it. High zoom keeps using the existing region renderer
+    (sharp viewport region plus background tiles), so 800% needs no full-page bitmap.
+  - **2. Editable zoom box**: the percentage between `-` and `+` is now an input in a
+    small form styled like the page box. Click it, type a number (non-digits are
+    stripped), press Enter: the view jumps to that zoom clamped to 25-800 and focus
+    leaves the box, so the number keeps following the real zoom afterwards (for
+    example after Fit page). Esc cancels: the box shows the current zoom again and the
+    page does not move. Losing focus does the same. Typing in the box stops key
+    propagation, so an Esc there no longer also toggles drawing, and the existing
+    text-focus guard keeps the toolbar from hiding while the box has focus.
+  - **3. Low-zoom supersampling**: the page bitmap is no longer rasterized at exactly
+    the displayed device size. `renderScale = displayScale x supersampleFactor`, where
+    the factor is 1.5 (capped also by a 4M-pixel per-page budget) for zooms whose page
+    is small enough to be rendered as one image. The browser downscales that bitmap to
+    the CSS size, which is what makes small text look crisp like Edge. Pages that the
+    region renderer already paints at full device resolution are excluded: the region
+    decision now uses displayed device pixels, not the supersampled bitmap. The
+    supersampled scale is part of every render/cache key, so caching, zoom anchoring
+    and stale-result dropping behave exactly as before.
+- Test:
+  - `npm run build`: pass (tsc + vite, 28 modules). `cargo test`: exit code 0 -
+    5 passed, 0 failed, 3 ignored (the backend change is only the scale range).
+  - **Editable zoom box** (`Reference 3.pdf`, 1166 pages, viewport 1217x740, DPR 1.5):
+    typing `250` + Enter -> 250%; `5000` + Enter -> clamped to 800 with `+` disabled;
+    `12a5b` -> `125` (letters stripped); `999` + Esc -> box back to `93` and the page
+    frame unchanged while `Drawing: on` stayed on; a typed `700` followed by a
+    focus-out restored `450` (the real zoom); `450` + Enter then Fit page -> box shows
+    `93` again, i.e. it follows the zoom after committing.
+  - **800%**: box shows `800`, `+` disabled, page surface 4896x6336 CSS px, 27-33
+    sharp regions covering the visible part of the page, upright and single; the
+    screenshot of the cover title is sharp with no blur bands.
+  - **Time from zoom stop to fully sharp** (start at 100%, step up to the target, last
+    click timed; sharp = every visible page covered 100% by region images, then
+    painted two frames later; debug build, `Reference 3.pdf`): 400% 227 ms, 600%
+    620 ms, 800% 446 ms. Coverage was still 1.0 after 1.5 s with no scrolling (no
+    stuck blur), and after a wheel scroll inside the 800% page the viewport was still
+    fully covered by sharp tiles, so no scroll is needed to sharpen.
+  - **Supersampling measurements at Fit page 93%** (`Reference 3.pdf`, 612x792 pt):
+    bitmap 1275x1649 for a 566.4x733.1 CSS page = 2.251 bitmap px per CSS px
+    (1.5 DPR x 1.5 supersample). Before this step the same view rendered 850x1100 =
+    1.501 (measured with the factor temporarily set to 1).
+  - **Render cost per page** (direct `render_page`, webp, median of 4 pages, i.e. the
+    work one page turn pays): displayed size 30.6 ms / 862 KB; x1.5 supersample
+    52.6 ms / 1.46 MB; x2 87.0 ms / 2.05 MB.
+  - **Scroll smoothness A/B** (same 40-step wheel burst at fit page, rAF frame gaps,
+    two runs each): factor 1 -> mean 18.2-19.7 ms, p95 39.5-44.6 ms, max
+    53.3-54.5 ms; factor 1.5 -> mean 19.3-21.1 ms, p95 45.1-46.2 ms, max
+    64.8-66.9 ms; factor 2 -> mean 23.1 ms, p95 61.6 ms, max 104.5 ms. 1.5 was kept
+    as the highest factor that keeps fast scroll frame gaps at the unsupersampled
+    level; 2.0 measurably degraded p95 and worst-frame time.
+  - **Page turns at fit page with 1.5**: 44, 54, 57, 87, 147 ms from the scroll to the
+    next page bitmap being at full density (5 turns) - in the same range as the
+    measured render cost.
+  - **Memory**: after identical 10-page-turn sessions (fresh reload each, fit page),
+    app working set (custom-pdf.exe + its WebView2 processes) was 1051 MB at 2x and
+    1074 MB at 1x - i.e. supersampling added no measurable memory in this session.
+    The measurement was made at 2x vs 1x; 1.5 is between them.
+  - **Fit width** in this window is 196% (a portrait page in a 1217 px viewport), above
+    the low-zoom band: it is served by the region renderer at full device resolution
+    (1:1), so its bitmap density is unchanged by this step.
+- Problems/questions:
+  - 600% took 620 ms to become sharp versus 227 ms at 400% and 446 ms at 800%
+    (region render + WebP encode + decode in a debug build). Real release-build
+    timings are still unmeasured; the sharpness path itself is unchanged.
+  - The memory A/B is a single run per factor and the two numbers differ by ~2%, so
+    the honest conclusion is "no measurable memory penalty", not a precise figure.
+  - The scroll A/B numbers are from synthetic CDP wheel bursts; the real touchpad is
+    Nahid's to judge. Everything else was measured inside the running app.
+  - The page-number box still lets Esc bubble to the viewer (which toggles drawing) -
+    a pre-existing quirk left untouched; the new zoom box does not.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or extra
+    logging were added to the app code. The app is left open in front with
+    `Reference 3.pdf` at Fit page 93% and the toolbar pinned, so the zoom box, the
+    crisp low zoom and 800% can be tried immediately.

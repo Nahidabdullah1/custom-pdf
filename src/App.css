@@ -643,6 +643,40 @@ body {
   letter-spacing: 0.2px;
 }
 
+/* Editable zoom percentage, styled like the page box next to the page count. */
+.zoom-box {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background-color: rgba(0, 0, 0, 0.35);
+}
+
+.zoom-value--input {
+  width: 34px;
+  padding: 2px 0;
+  border: none;
+  border-radius: 3px;
+  background-color: transparent;
+  color: #f2f2f2;
+  font-family: inherit;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.zoom-box-suffix {
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.zoom-value--input:focus-visible {
+  outline: 2px solid #6cb6ff;
+  outline-offset: 1px;
+}
+
 .error {
   margin: 0;
   max-width: 520px;

@@ -16,9 +16,19 @@ import type { Stroke, Tool } from "./ink";
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
-const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400] as const;
+const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400, 600, 800] as const;
 const MIN_ZOOM = ZOOM_STEPS[0];
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
+// Low zooms rasterize a page at only ~1.4 device pixels per PDF point, which
+// looks soft next to Edge. Rendering above the displayed size and letting the
+// browser downscale it brings the crispness back. The extra pixels cost
+// render/encode time and memory, so the factor is capped by
+// SUPERSAMPLE_MAX_FACTOR and a per-page bitmap budget; at high zoom the region
+// renderer already paints full device resolution and none is used.
+// 1.5 is the highest factor that kept fast scroll frame gaps at the
+// unsupersampled level (see docs/PROGRESS.md Step 12 measurements).
+const SUPERSAMPLE_MAX_FACTOR = 1.5;
+const SUPERSAMPLE_PIXEL_BUDGET = 4_000_000;
 const ZOOM_RENDER_DEBOUNCE_MS = 220;
 const RENDER_AHEAD_PAGES = 2;
 // Two-page view: the gap between the two pages of a row.
@@ -291,6 +301,31 @@ function deviceScaleForZoom(zoom: number): number {
   return (zoom / 100) * (window.devicePixelRatio || 1);
 }
 
+/** Largest page area in PDF points; supersampling is budgeted against it. */
+function maxPageArea(info: PdfInfo): number {
+  let max = 0;
+  for (const page of info.pages) {
+    if (page.width > 0 && page.height > 0) {
+      max = Math.max(max, page.width * page.height);
+    }
+  }
+  return max;
+}
+
+/**
+ * Extra render scale on top of the displayed size at low zoom (1 = none).
+ * Pages that the region renderer already draws at full device resolution are
+ * left alone, and the bitmap size is kept inside SUPERSAMPLE_PIXEL_BUDGET so
+ * page turns and scrolling do not get slower.
+ */
+function supersampleFactorFor(pageArea: number, displayScale: number): number {
+  if (!(pageArea > 0) || !(displayScale > 0)) return 1;
+  const displayPixels = pageArea * displayScale * displayScale;
+  if (displayPixels >= REGION_MODE_PIXEL_THRESHOLD) return 1;
+  const byBudget = Math.sqrt(SUPERSAMPLE_PIXEL_BUDGET / displayPixels);
+  return clamp(Math.min(SUPERSAMPLE_MAX_FACTOR, byBudget), 1, SUPERSAMPLE_MAX_FACTOR);
+}
+
 function formatScale(scale: number): string {
   return scale.toFixed(3);
 }
@@ -427,12 +462,18 @@ function DocViewerComponent({
   const [zoom, setZoom] = useState(100);
   const [anchorTick, setAnchorTick] = useState(0);
   const [fitMode, setFitMode] = useState<FitMode>(null);
-  const [renderScale, setRenderScale] = useState(() => deviceScaleForZoom(100));
+  // Supersampling is part of the render scale, so the first paint already uses
+  // it. The factor is stored so region planning can take it back out.
+  const [renderScale, setRenderScale] = useState(() => {
+    const display = deviceScaleForZoom(100);
+    return display * supersampleFactorFor(maxPageArea(info), display);
+  });
   const [rotation, setRotation] = useState(0);
   const [pageView, setPageView] = useState<PageViewMode>("single");
   const [toolbarPinned, setToolbarPinned] = useState(false);
   const [toolbarOpen, setToolbarOpen] = useState(true);
   const [pageInput, setPageInput] = useState("1");
+  const [zoomInput, setZoomInput] = useState("100");
   const [, setCacheVersion] = useState(0);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
   const [contentsOpen, setContentsOpen] = useState(false);
@@ -472,6 +513,8 @@ function DocViewerComponent({
   const toolbarPinnedRef = useRef(false);
   const toolbarZoneRef = useRef<HTMLDivElement | null>(null);
   const pageInputFocusedRef = useRef(false);
+  const zoomInputElRef = useRef<HTMLInputElement | null>(null);
+  const zoomInputFocusedRef = useRef(false);
   const zoomTimerRef = useRef<number | null>(null);
   const zoomSettlingRef = useRef(false);
   const pendingAnchorRef = useRef<PendingAnchor | null>(null);
@@ -824,10 +867,13 @@ function DocViewerComponent({
   const regionRefreshRef = useRef<() => void>(() => {});
 
   const regionModeForPage = useCallback(
-    (pageIndex: number, scale: number): boolean => {
+    (pageIndex: number): boolean => {
       const page = doc.info.pages[pageIndex];
       if (!page || page.width <= 0 || page.height <= 0) return false;
-      return page.width * scale * page.height * scale > REGION_MODE_PIXEL_THRESHOLD;
+      // Decided on the displayed device pixels, so a supersampled low zoom
+      // stays a normal full-page render even though its bitmap is larger.
+      const display = deviceScaleForZoom(zoomRef.current);
+      return page.width * display * page.height * display > REGION_MODE_PIXEL_THRESHOLD;
     },
     [doc],
   );
@@ -1003,7 +1049,7 @@ function DocViewerComponent({
 
       // Visible pages first: one sharp region per page, covering the viewport.
       for (const pageIndex of targets.slice(0, 3)) {
-        if (!regionModeForPage(pageIndex, scale)) continue;
+        if (!regionModeForPage(pageIndex)) continue;
         previewCandidatesRef.current.push(pageIndex);
         const el = pageElsRef.current[pageIndex];
         if (!el) continue;
@@ -1025,7 +1071,7 @@ function DocViewerComponent({
       // The rest of the page being read, as tiles, so scrolling inside it is
       // sharp without another visible refinement step.
       const current = clamp(currentPageRef.current - 1, 0, count - 1);
-      if (regionModeForPage(current, scale)) {
+      if (regionModeForPage(current)) {
         const page = doc.info.pages[current];
         const widthCss = page.width * scale;
         const heightCss = page.height * scale;
@@ -1182,11 +1228,20 @@ function DocViewerComponent({
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
+  // Largest page area of this document, used to budget the low-zoom supersample.
+  const pageAreaRef = useRef(maxPageArea(info));
+  // Render scale for a zoom: displayed device pixels plus the low-zoom
+  // supersample factor. Every render and cache key goes through this.
+  const renderScaleForZoom = useCallback((value: number): number => {
+    const display = deviceScaleForZoom(value);
+    return display * supersampleFactorFor(pageAreaRef.current, display);
+  }, []);
+
   const settleZoomRender = useCallback(() => {
     zoomSettlingRef.current = false;
     wheelAnchorRef.current = null;
     wheelAnchorAtRef.current = 0;
-    const scale = deviceScaleForZoom(zoomRef.current);
+    const scale = renderScaleForZoom(zoomRef.current);
     const scaleChanged =
       formatScale(renderScaleRef.current) !== formatScale(scale);
     renderScaleRef.current = scale;
@@ -1202,7 +1257,7 @@ function DocViewerComponent({
       rebuildRegionWanted();
       regionPumpRef.current();
     });
-  }, [clearRegions, rebuildRegionWanted, rebuildWanted]);
+  }, [clearRegions, rebuildRegionWanted, rebuildWanted, renderScaleForZoom]);
 
   const changeZoom = useCallback(
     (
@@ -1271,7 +1326,7 @@ function DocViewerComponent({
       return (
         !cache.has(key) &&
         !failed.has(key) &&
-        !regionModeForPage(i, scale)
+        !regionModeForPage(i)
       );
     });
     if (index === undefined) return;
@@ -1382,7 +1437,7 @@ function DocViewerComponent({
   useEffect(() => {
     rebuildWanted();
 
-    const displayScaleKey = formatScale(deviceScaleForZoom(zoomRef.current));
+    const displayScaleKey = formatScale(renderScaleForZoom(zoomRef.current));
     for (const index of visiblePages) {
       const entry =
         cacheRef.current.get(pageCacheKey(displayScaleKey, index)) ??
@@ -2044,6 +2099,28 @@ function DocViewerComponent({
   useEffect(() => {
     if (!pageInputFocusedRef.current) setPageInput(String(currentPage));
   }, [currentPage]);
+
+  // Zoom box: type a percentage and press Enter. Clamped to the zoom range;
+  // Esc restores the current value. Like the page box, the displayed number
+  // follows the real zoom unless the user is typing in it.
+  const commitZoomInput = useCallback(() => {
+    const parsed = Number.parseInt(zoomInput, 10);
+    const value = Number.isFinite(parsed) ? parsed : Math.round(zoomRef.current);
+    const next = clamp(value, MIN_ZOOM, MAX_ZOOM);
+    // Committing hands focus back to the viewer, so the box follows the zoom
+    // again (for example after Fit page) instead of keeping the typed text.
+    zoomInputFocusedRef.current = false;
+    zoomInputElRef.current?.blur();
+    setZoomInput(String(Math.round(next)));
+    if (Math.abs(next - zoomRef.current) < 0.001) return;
+    cancelPendingWheelZoom();
+    const anchor = captureViewportCenterAnchor();
+    changeZoom(next, { fit: null, anchor, immediate: true });
+  }, [cancelPendingWheelZoom, captureViewportCenterAnchor, changeZoom, zoomInput]);
+
+  useEffect(() => {
+    if (!zoomInputFocusedRef.current) setZoomInput(String(Math.round(zoom)));
+  }, [zoom]);
 
   const closeFind = useCallback(() => {
     searchGenRef.current += 1;
@@ -2724,7 +2801,7 @@ function DocViewerComponent({
 
   // Fall back to the newest cached image of the same page while the sharp
   // image for the new zoom is being rendered. Old images stretch temporarily.
-  const displayScaleKey = formatScale(deviceScaleForZoom(zoom));
+  const displayScaleKey = formatScale(renderScaleForZoom(zoom));
   const latestByPage = new Map<number, CachedEntry>();
   for (const entry of cacheRef.current.values()) {
     const previous = latestByPage.get(entry.pageIndex);
@@ -2848,9 +2925,42 @@ function DocViewerComponent({
             >
               −
             </button>
-            <span className="zoom-value" aria-live="polite" title="Ctrl+0 = 100%">
-              {Math.round(zoom)}%
-            </span>
+            <form
+              className="zoom-box"
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitZoomInput();
+              }}
+            >
+              <input
+                ref={zoomInputElRef}
+                className="zoom-value zoom-value--input"
+                value={zoomInput}
+                inputMode="numeric"
+                aria-label="Zoom percentage"
+                title={`Type a zoom percentage (${MIN_ZOOM}-${MAX_ZOOM}) and press Enter`}
+                onChange={(e) => setZoomInput(e.target.value.replace(/[^0-9]/g, ""))}
+                onFocus={() => {
+                  zoomInputFocusedRef.current = true;
+                }}
+                onBlur={() => {
+                  zoomInputFocusedRef.current = false;
+                  setZoomInput(String(Math.round(zoomRef.current)));
+                }}
+                onKeyDown={(e) => {
+                  // Typing in this box must not reach the viewer shortcuts
+                  // (Esc would otherwise also toggle drawing).
+                  e.stopPropagation();
+                  if (e.key === "Escape") {
+                    setZoomInput(String(Math.round(zoomRef.current)));
+                    e.currentTarget.blur();
+                  }
+                }}
+              />
+              <span className="zoom-box-suffix" aria-hidden="true">
+                %
+              </span>
+            </form>
             <button
               className="toolbar-icon"
               onClick={() => stepZoomBy(1)}

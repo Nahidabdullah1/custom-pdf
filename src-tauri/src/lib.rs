@@ -232,9 +232,9 @@ fn render_page_image(
             open.page_count
         ));
     }
-    if !scale.is_finite() || !(0.05..=12.0).contains(&scale) {
+    if !scale.is_finite() || !(0.05..=20.0).contains(&scale) {
         return Err(format!(
-            "Render scale {scale} is out of range (0.05..=12.0)"
+            "Render scale {scale} is out of range (0.05..=20.0)"
         ));
     }
 
@@ -244,9 +244,9 @@ fn render_page_image(
         .get(index as i32)
         .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
 
-    // Scale = CSS zoom × devicePixelRatio. Rendering at the final device
-    // resolution (rather than enlarging a fixed bitmap) keeps text crisp at
-    // 400% zoom.
+    // Scale = CSS zoom × devicePixelRatio (× supersample at low zoom).
+    // Rendering at the final device resolution (rather than enlarging a fixed
+    // bitmap) keeps text crisp up to the 800% zoom ceiling.
     let render_config = PdfRenderConfig::new().scale_page_by_factor(scale as f32);
 
     let render_start = Instant::now();
@@ -351,9 +351,9 @@ fn render_page_region_image(
             open.page_count
         ));
     }
-    if !scale.is_finite() || !(0.05..=12.0).contains(&scale) {
+    if !scale.is_finite() || !(0.05..=20.0).contains(&scale) {
         return Err(format!(
-            "Render scale {scale} is out of range (0.05..=12.0)"
+            "Render scale {scale} is out of range (0.05..=20.0)"
         ));
     }
     let (x, y, width, height) = region;
