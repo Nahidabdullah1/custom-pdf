@@ -1339,6 +1339,33 @@ mod tests {
             ));
         }
 
+        // A link annotation with a *named* destination (the common TOC flavour)
+        // plus one pointing at a name that does not exist: resolvable named
+        // destinations must work, and a broken link must stay inert.
+        let link_id = objects.len() + 1;
+        let broken_link_id = link_id + 1;
+        let dests_id = link_id + 2;
+        objects[0] = objects[0].replace(
+            ">>",
+            &format!("/Names << /Dests {dests_id} 0 R >> >>"),
+        );
+        objects[2] = format!(
+            "{} /Annots [{link_id} 0 R {broken_link_id} 0 R] >>",
+            objects[2].trim_end().trim_end_matches(">>").trim_end()
+        );
+        objects.push(
+            "<< /Type /Annot /Subtype /Link /Rect [72 700 400 720] /Border [0 0 0] /Dest (Chapter 3) >>"
+                .to_string(),
+        );
+        objects.push(
+            "<< /Type /Annot /Subtype /Link /Rect [72 660 400 680] /Border [0 0 0] /Dest (Missing Chapter) >>"
+                .to_string(),
+        );
+        objects.push(format!(
+            "<< /Names [(Chapter 3) [{} 0 R /Fit]] >>",
+            3 + page_count.saturating_sub(1) * 2
+        ));
+
         let mut pdf = String::from("%PDF-1.4\n");
         let mut offsets = Vec::new();
         for (index, object) in objects.iter().enumerate() {
@@ -1448,6 +1475,35 @@ mod tests {
         drop(open);
         drop(open2);
         let _ = fs::remove_file(&pdf_path);
+    }
+
+    #[test]
+    fn resolves_named_destinations_and_keeps_broken_links_inert() {
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+        let pdf_path = std::env::temp_dir().join("custom-pdf-step14-links-test.pdf");
+        fs::write(&pdf_path, build_test_pdf(3)).expect("write test pdf");
+
+        let (open, _) = open_pdf_document(&dll_path, &pdf_path).expect("open pdf with links");
+        let links = read_page_links(&open, 0).expect("read page links");
+        println!(
+            "TEST links: {} boxes, first page={:?} second page={:?}",
+            links.len(),
+            links.first().and_then(|link| link.page),
+            links.get(1).and_then(|link| link.page)
+        );
+        assert_eq!(links.len(), 2, "two link annotations on page 1");
+
+        // The first link stores its target as a *name* ("Chapter 3"), the form
+        // most TOC links in real PDFs use.
+        assert_eq!(links[0].page, Some(2));
+        assert_eq!(links[0].url, None);
+
+        // A destination name that does not exist must stay unresolved, so the
+        // viewer does nothing instead of jumping to page 1.
+        assert_eq!(links[1].page, None);
+        assert_eq!(links[1].url, None);
     }
 
     #[test]
@@ -2041,5 +2097,121 @@ mod tests {
                 psnr
             );
         }
+    }
+
+    /// Diagnostic: what the PDFium link API really reports for a page's links.
+    /// Run with `cargo test -- --ignored --nocapture link_diagnostics`.
+    #[test]
+    #[ignore]
+    fn link_diagnostics() {
+        let pdf_path = std::env::var("CUSTOM_PDF_LINK_PDF").unwrap_or_else(|_| {
+            r"C:\Users\USER\Downloads\Telegram Desktop\Reference 3.pdf".to_string()
+        });
+        let pdf_path = PathBuf::from(pdf_path);
+        if !pdf_path.exists() {
+            println!("LINKS skipped: {} not found", pdf_path.display());
+            return;
+        }
+        let pages: Vec<usize> = std::env::var("CUSTOM_PDF_LINK_PAGES")
+            .ok()
+            .map(|v| v.split(',').filter_map(|p| p.trim().parse().ok()).collect())
+            .unwrap_or_else(|| vec![7, 8, 15]);
+        let dll_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("pdfium.dll");
+
+        let (open, info) = open_pdf_document(&dll_path, &pdf_path).expect("open real pdf");
+        println!("LINKS pdf={} pages={}", pdf_path.display(), info.page_count);
+        for index in pages {
+            let page = match open.document.pages().get(index as i32) {
+                Ok(page) => page,
+                Err(_) => continue,
+            };
+            let mut total = 0;
+            let mut with_dest = 0;
+            let mut dest_page = 0;
+            let mut action_page = 0;
+            let mut uri = 0;
+            let mut action_type_counts: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for annotation in page.annotations().iter() {
+                let Some(link_annotation) = annotation.as_link_annotation() else {
+                    continue;
+                };
+                let Ok(link) = link_annotation.link() else {
+                    continue;
+                };
+                total += 1;
+                let mut line = String::new();
+                match link.destination() {
+                    Some(destination) => {
+                        with_dest += 1;
+                        match destination.page_index() {
+                            Ok(p) => {
+                                dest_page += 1;
+                                line.push_str(&format!("dest=page{p} "));
+                            }
+                            Err(e) => line.push_str(&format!("dest=ERR({e}) ")),
+                        }
+                    }
+                    None => line.push_str("dest=none "),
+                }
+                match link.action() {
+                    Some(action) => {
+                        let kind = format!("{:?}", action.action_type());
+                        *action_type_counts.entry(kind.clone()).or_insert(0) += 1;
+                        line.push_str(&format!("action={kind} "));
+                        if let Some(uri_action) = action.as_uri_action() {
+                            if uri_action.uri().is_ok() {
+                                uri += 1;
+                            }
+                        }
+                        if let Some(local) = action.as_local_destination_action() {
+                            match local.destination() {
+                                Ok(destination) => match destination.page_index() {
+                                    Ok(p) => {
+                                        action_page += 1;
+                                        line.push_str(&format!("actiondest=page{p} "));
+                                    }
+                                    Err(e) => line.push_str(&format!("actiondest=ERR({e}) ")),
+                                },
+                                Err(e) => line.push_str(&format!("actiondest=NA({e}) ")),
+                            }
+                        }
+                    }
+                    None => line.push_str("action=none "),
+                }
+                if total <= 6 {
+                    println!("  page {} link {}: {}", index + 1, total, line.trim());
+                }
+            }
+            println!(
+                "LINKS page {}: total={} with_dest={} dest_page={} action_page={} uri={} action_types={:?}",
+                index + 1,
+                total,
+                with_dest,
+                dest_page,
+                action_page,
+                uri,
+                action_type_counts
+            );
+            println!(
+                "LINKS page {} resolved_by_current_code={}",
+                index + 1,
+                read_page_links(&open, index)
+                    .expect("links")
+                    .iter()
+                    .filter(|link| link.page.is_some() || link.url.is_some())
+                    .count()
+            );
+        }
+
+        let outline = read_outline(&open);
+        println!("LINKS outline items={}", outline.len());
+        for item in outline.iter().take(12) {
+            println!("  outline {:?} page={:?}", item.title, item.page);
+        }
+        let unresolved = outline.iter().filter(|item| item.page.is_none()).count();
+        println!("LINKS outline unresolved={unresolved}");
     }
 }

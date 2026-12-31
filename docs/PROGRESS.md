@@ -814,3 +814,108 @@
   - Measurements are debug-build; temp test scripts and screenshots stayed outside the
     repo, no debug hooks or logging were added to the app. The app is left open in
     front with `Reference 3.pdf` on page 16, annotation off (I-beam), toolbar pinned.
+
+## Step 14 - Rendering sharpness, real-mouse selection, links, fit race (2027-01-01)
+
+- Status: Done (all four items self-tested in the visible app with real CDP input; Nahid's own live check is still pending)
+- What changed (`src/DocViewer.tsx`, `src/PageView.tsx`, `src-tauri/src/lib.rs`):
+  - **1. Sharpness**: the low-zoom supersample factor is now a whole number of
+    bitmap pixels per *device* pixel (1 or 2) instead of the fractional 1.5, and the
+    bitmap budget went from 4M to 6M pixels per page. A fractional factor made the
+    browser resample every glyph at a non-integer ratio, which is what looked soft.
+    2x is used while `pageArea x displayScale^2 x 4` stays inside the budget, else 1x.
+    Nothing else about the render path changed (no PDFium flag, no `image-rendering`
+    override was needed).
+  - **2. Real-mouse text selection**: the invisible link layer was an `inset: 0`
+    box that took the pointer for the *whole page* whenever the page had link
+    annotations, and it sat above the text layer. A real mouse press there never
+    reached the selection code (Step 13 only proved synthetic events dispatched
+    straight at the text layer). The link layer is now `pointer-events: none` on
+    pages that have text, and the text layer above it resolves link clicks itself:
+    a press that moves less than 4 CSS px inside a link box follows the link, a drag
+    selects text, hovering a link shows the pointer cursor. Pages without text keep
+    the link layer interactive, so scanned PDFs behave exactly as before.
+  - **3. Links**: link resolution itself (`FPDFLink_GetDest` / local GoTo action /
+    URI action) is unchanged because it was already correct; an unresolved link
+    stays `page = null` and does nothing. Added a cargo test that builds a PDF whose
+    link uses a *named* destination from the `/Names /Dests` tree (resolves to page
+    3) plus a second link with a missing name (stays unresolved).
+  - **4. Fit width / Fit page race**: `handleFit` used to return silently when
+    `fitZoomFor` could not measure the viewer yet (right after opening a PDF) and
+    never stored the fit mode, so the first click was dropped. It now stores the
+    mode immediately and retries on the next animation frames until the layout
+    exists, so the first click always fits.
+- Test: `npm run build` pass (tsc + vite, 29 modules). `cargo test`: 6 passed,
+  0 failed, 4 ignored.
+  - **1. Sharpness A/B** (`Reference 3.pdf`, page 20, Fit page 93%, viewport
+    1218x763, DPR 1.5, screenshots captured at 1848x1167 device px, one body line
+    cropped at 190x9 CSS px; sharpness = mean over the crop rows of the largest
+    neighbouring-pixel luminance step):
+    - 1.5x supersample (old): 2.251 bitmap px per CSS px, edge step 98.4,
+      contrast (p1-p99) 165, pixels below 80/255 = 0.1%.
+    - exact device pixels (1x): 1.501 bitmap px per CSS px, edge step 90.0,
+      contrast 160, dark pixels 0.1%.
+    - integer 2x device pixels: 2.999 bitmap px per CSS px, edge step **124.0**,
+      contrast **180**, dark pixels **1.9%** -> winner, and the only option whose
+      bitmap-to-device ratio is a whole number (2.000).
+    - Scroll cost of the same 40-step CDP wheel burst (two runs each, frame gaps):
+      1.5x mean 19.0/19.5 ms, p95 36.6/38.4; 1x mean 17.6/18.5, p95 35.8/39.3;
+      2x mean 20.0/20.2, p95 45.5/43.1. 2x costs about 1-2 ms mean and ~7 ms p95,
+      which is why it is capped by the 6M-pixel budget instead of being used always.
+    - Shipped rule verified live at Fit page 91%: 3.000 bitmap px per CSS px =
+      exactly 2.000 bitmap px per device px, edge step 110, contrast 170. Fit width
+      in this window is 194%, above the 2.5M-pixel region threshold, so it still
+      uses the region renderer at full device resolution (visible area 1:1 across 11
+      regions; the unrefined background preview is 0.934 bitmap px per device px).
+    - Honest note: exact device pixels scored *lower* than 2x on every edge metric.
+      PDFium's own antialiasing at ~1.4 samples per PDF point leaves glyph stems
+      grey; rendering at 2 device pixels and letting the compositor average 2:1
+      keeps the same on-screen size with darker cores and higher contrast.
+  - **2. Selection with the real input pipeline** (`Input.dispatchMouseEvent`, not
+    synthetic DOM events), `Reference 3.pdf`, annotation off:
+    - Drag over a 103-character line on page 20: one highlight box 217x10 px.
+    - Ctrl+C sent as a real key event: the "Copied" toast appeared and the system
+      clipboard contained exactly
+      `He sprayed oil droplets from an atomizer into the apparatus. ` (read back
+      with Get-Clipboard).
+    - Double-click on a word: one box 4x10 px (single word).
+    - Esc: 0 boxes and the status still `Drawing: off`.
+    - Page 16 before the fix: a press landed on `.page-link` and produced 0 boxes;
+      after the fix the same drag selects, and a press without movement on the GoTo
+      link still navigates (page 16 -> 8).
+    - Scanned `DOC-20250217-WA0007.pdf` (136 pages): `get_page_text` reports
+      has_text=false, 0 chars, 0 link annotations, so the text layer stays inert and
+      the page cannot be selected - the same guard as Step 13.
+  - **3. Links** (`Reference 3.pdf`): the TOC page 8 has 35 link annotations and
+    **0 of 35** resolve, because all 35 are `Launch` actions (an external file
+    action with no page destination and no URI) - clicking one leaves the viewer on
+    page 8 instead of jumping to page 1. Page 16 has 7 links, **1 of 7** resolves
+    (GoTo to page index 7) and it navigates 16 -> 8. The journal pre-proofs do carry
+    web links: `1-s2.0-S2590291125008101` 84 links (ORCID/mailto URLs),
+    `1-s2.0-S2665972725005148` 92, `1-s2.0-S2666592126000971` 12 including
+    `https://doi.org/10.1016/j.nhres.2026.09.007`; that path (`openUrl`) is untouched.
+    Named destinations are covered by the new `cargo test`
+    (`resolves_named_destinations_and_keeps_broken_links_inert`): the named target
+    resolves to page 3, the missing name stays `None`.
+  - **4. Fit width first click**: dropping `Reference 3.pdf` and clicking Fit width
+    as early as the toolbar existed gave 194% straight away (no second click),
+    followed by Fit page at 91% - both applied on the first click.
+- Problems/questions:
+  - The named-destination work turned out not to be the cause on `Reference 3.pdf`:
+    its TOC links are `Launch` actions, not named destinations. Resolving those
+    would mean mapping an external-file action back into this document, which no
+    mainstream viewer does, so they stay inert by design. Named destinations
+    themselves are resolved by the same `FPDFLink_GetDest` path and are now covered
+    by a test instead of only by scanning a real file.
+  - Exact-device (1x) rendering is the cheapest and the most "native" option but
+    measured softer than 2x on all three edge metrics; if Nahid still prefers the
+    1:1 look after comparing in the live app, the single constant to change is
+    `SUPERSAMPLE_MAX_FACTOR`.
+  - Fit width/ Fit page numbers differ from Step 13 (194/91 vs 196/93) because the
+    window was un-maximised differently in this session; the pixel ratios, not the
+    percentages, are what the sharpness claims rest on.
+  - Measurements are debug-build, from the app's own composited output via CDP
+    screenshots. Temp scripts and screenshots stayed outside the repo, no debug
+    hooks or logging were added to the app. The app is left open in front with
+    `Reference 3.pdf` on page 16, annotation off (I-beam), toolbar pinned, and the
+    toolbar/links/selection ready to try.

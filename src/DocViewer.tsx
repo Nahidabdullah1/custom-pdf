@@ -30,14 +30,16 @@ const MIN_ZOOM = ZOOM_STEPS[0];
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
 // Low zooms rasterize a page at only ~1.4 device pixels per PDF point, which
 // looks soft next to Edge. Rendering above the displayed size and letting the
-// browser downscale it brings the crispness back. The extra pixels cost
-// render/encode time and memory, so the factor is capped by
-// SUPERSAMPLE_MAX_FACTOR and a per-page bitmap budget; at high zoom the region
-// renderer already paints full device resolution and none is used.
-// 1.5 is the highest factor that kept fast scroll frame gaps at the
-// unsupersampled level (see docs/PROGRESS.md Step 12 measurements).
-const SUPERSAMPLE_MAX_FACTOR = 1.5;
-const SUPERSAMPLE_PIXEL_BUDGET = 4_000_000;
+// browser downscale it brings the crispness back, but only whole multiples
+// downsample cleanly: a fractional factor (the old 1.5) makes the browser
+// resample every glyph and the text looks softer than the page bitmap really is.
+// So the factor is a whole number of bitmap pixels per *device* pixel (1 or 2),
+// capped by a bitmap budget; at high zoom the region renderer already paints at
+// full device resolution and none is used.
+// Measured in docs/PROGRESS.md Step 14: 2x device pixels gave the highest edge
+// contrast (124 vs 98 at 1.5x and 90 at 1x) for ~1 ms more per scrolled frame.
+const SUPERSAMPLE_MAX_FACTOR = 2;
+const SUPERSAMPLE_PIXEL_BUDGET = 6_000_000;
 const ZOOM_RENDER_DEBOUNCE_MS = 220;
 const RENDER_AHEAD_PAGES = 2;
 // Two-page view: the gap between the two pages of a row.
@@ -331,8 +333,10 @@ function supersampleFactorFor(pageArea: number, displayScale: number): number {
   if (!(pageArea > 0) || !(displayScale > 0)) return 1;
   const displayPixels = pageArea * displayScale * displayScale;
   if (displayPixels >= REGION_MODE_PIXEL_THRESHOLD) return 1;
-  const byBudget = Math.sqrt(SUPERSAMPLE_PIXEL_BUDGET / displayPixels);
-  return clamp(Math.min(SUPERSAMPLE_MAX_FACTOR, byBudget), 1, SUPERSAMPLE_MAX_FACTOR);
+  // Whole multiples only, so the browser's downscale is 1:1 or 2:1 on the
+  // device pixel grid and never a fractional resample.
+  const byBudget = Math.floor(Math.sqrt(SUPERSAMPLE_PIXEL_BUDGET / displayPixels));
+  return clamp(byBudget, 1, SUPERSAMPLE_MAX_FACTOR);
 }
 
 function formatScale(scale: number): string {
@@ -2065,17 +2069,36 @@ function DocViewerComponent({
 
   const handleFit = useCallback(
     (mode: Exclude<FitMode, null>) => {
-      const pageIndex = Math.max(0, computeCurrentPage() - 1);
-      const nextZoom = fitZoomFor(mode, pageIndex);
-      if (nextZoom === null) return;
       cancelPendingWheelZoom();
       wheelAnchorRef.current = null;
       wheelAnchorAtRef.current = 0;
-      const anchor =
-        mode === "page"
-          ? capturePageCenterAnchor(pageIndex)
-          : captureFitWidthAnchor(pageIndex);
-      changeZoom(nextZoom, { fit: mode, anchor, immediate: true });
+
+      const apply = (): boolean => {
+        const pageIndex = Math.max(0, computeCurrentPage() - 1);
+        const nextZoom = fitZoomFor(mode, pageIndex);
+        if (nextZoom === null) return false;
+        const anchor =
+          mode === "page"
+            ? capturePageCenterAnchor(pageIndex)
+            : captureFitWidthAnchor(pageIndex);
+        changeZoom(nextZoom, { fit: mode, anchor, immediate: true });
+        return true;
+      };
+
+      if (apply()) return;
+
+      // The viewer or the page sizes are not laid out yet (for example the
+      // first click right after opening a PDF). Remember the mode, so the fit
+      // is applied as soon as the layout exists instead of being dropped.
+      fitModeRef.current = mode;
+      setFitMode(mode);
+      let tries = 0;
+      const retry = () => {
+        if (apply()) return;
+        tries += 1;
+        if (tries < 30) window.requestAnimationFrame(retry);
+      };
+      window.requestAnimationFrame(retry);
     },
     [
       changeZoom,

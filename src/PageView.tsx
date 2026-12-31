@@ -324,6 +324,23 @@ function PageViewComponent({
   const chars = text?.chars ?? [];
   const selectionAnchorRef = useRef<number | null>(null);
   const selectingRef = useRef(false);
+  /** Where the current text-layer press started, to tell a click from a drag. */
+  const downPointRef = useRef<{ x: number; y: number } | null>(null);
+
+  // The text layer sits above the link boxes (so dragging over a TOC line
+  // selects text), which means link clicks are resolved here: a press that
+  // does not move is a link click, anything longer is a text selection.
+  const linkAt = useCallback(
+    (nx: number, ny: number): PageLinkBox | null => {
+      if (!links) return null;
+      for (const link of links) {
+        const [x, y, w, h] = link.rect;
+        if (nx >= x && nx <= x + w && ny >= y && ny <= y + h) return link;
+      }
+      return null;
+    },
+    [links],
+  );
 
   const pagePointFrom = useCallback(
     (ev: { clientX: number; clientY: number }): [number, number] | null => {
@@ -399,11 +416,12 @@ function PageViewComponent({
     if (inkEnabled || chars.length === 0) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
     e.preventDefault();
+    downPointRef.current = { x: e.clientX, y: e.clientY };
     const point = pagePointFrom(e);
     if (!point) return;
     const index = charIndexAt(point[0], point[1]);
     if (index < 0) {
-      onSelectionClear?.();
+      if (e.detail <= 1) onSelectionClear?.();
       return;
     }
     if (e.detail >= 2) {
@@ -424,25 +442,48 @@ function PageViewComponent({
   }
 
   function handleTextPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
-    if (!selectingRef.current || selectionAnchorRef.current === null) return;
     const point = pagePointFrom(e);
     if (!point) return;
+    if (!selectingRef.current || selectionAnchorRef.current === null) {
+      // Hover: the text layer is above the link boxes, so it has to show the
+      // link cursor itself.
+      const next = linkAt(point[0], point[1]) ? "pointer" : "text";
+      if (e.currentTarget.style.cursor !== next) {
+        e.currentTarget.style.cursor = next;
+      }
+      return;
+    }
     const index = charIndexAt(point[0], point[1]);
     if (index < 0) return;
     onSelectionChange?.(pageIndex, selectionAnchorRef.current, index);
   }
 
   function handleTextPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
-    if (!selectingRef.current) return;
+    const down = downPointRef.current;
+    downPointRef.current = null;
+    const wasSelecting = selectingRef.current;
     selectingRef.current = false;
     selectionAnchorRef.current = null;
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+    if (wasSelecting) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore a capture that was already released.
       }
-    } catch {
-      // Ignore a capture that was already released.
     }
+    // A single click that did not move follows the link under the pointer;
+    // every drag or double-click stays a text selection. A link box can cover
+    // page area without characters, so this runs even when no character was
+    // under the press.
+    if (!down || e.detail > 1) return;
+    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 4) return;
+    const point = pagePointFrom(e);
+    const link = point ? linkAt(point[0], point[1]) : null;
+    if (!link) return;
+    onSelectionClear?.();
+    onOpenLink?.(link);
   }
 
   // Merge selected characters into one box per line run so highlighting is
@@ -673,7 +714,13 @@ function PageViewComponent({
         {links && links.length > 0 && (
           <div
             className="link-layer"
-            style={{ pointerEvents: inkEnabled ? "none" : "auto" }}
+            // Invisible link boxes only take the pointer where there is no
+            // text layer above them (scanned pages with links). With text the
+            // layer below is a click/drag target instead, so the whole page
+            // stays selectable.
+            style={{
+              pointerEvents: inkEnabled || chars.length > 0 ? "none" : "auto",
+            }}
           >
             {links.map((link, index) => (
               <div
