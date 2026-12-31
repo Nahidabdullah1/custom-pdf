@@ -885,7 +885,10 @@
       link still navigates (page 16 -> 8).
     - Scanned `DOC-20250217-WA0007.pdf` (136 pages): `get_page_text` reports
       has_text=false, 0 chars, 0 link annotations, so the text layer stays inert and
-      the page cannot be selected - the same guard as Step 13.
+      the page cannot be selected - the same guard as Step 13. Opened in a tab as
+      well: the text layer computed `pointer-events: none` / `cursor: default`, a
+      press-and-drag over the page produced 0 selection boxes, the page image
+      rendered and the viewer stayed scrollable (no freeze).
   - **3. Links** (`Reference 3.pdf`): the TOC page 8 has 35 link annotations and
     **0 of 35** resolve, because all 35 are `Launch` actions (an external file
     action with no page destination and no URI) - clicking one leaves the viewer on
