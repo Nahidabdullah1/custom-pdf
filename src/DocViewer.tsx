@@ -10,13 +10,22 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { PageView } from "./PageView";
-import type { FindHighlight, PageRegion, PdfInfo, RenderedPage } from "./PageView";
+import type {
+  FindHighlight,
+  PageLinkBox,
+  PageRegion,
+  PageText,
+  PdfInfo,
+  RenderedPage,
+  TextSelection,
+} from "./PageView";
 import type { Stroke, Tool } from "./ink";
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
-const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400, 600, 800] as const;
+const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400, 600] as const;
 const MIN_ZOOM = ZOOM_STEPS[0];
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
 // Low zooms rasterize a page at only ~1.4 device pixels per PDF point, which
@@ -1469,6 +1478,117 @@ function DocViewerComponent({
     return set;
   }, [doc, visiblePages, currentPage]);
 
+  // ---- Text selection and links -------------------------------------------
+  // Text boxes and link boxes come from PDFium per page (normalized page
+  // coordinates), so selection and links are exact at any zoom, rotation and
+  // page view. Only live pages are fetched; a scanned page simply reports
+  // has_text = false and gets no text layer.
+  const textCacheRef = useRef<Map<number, PageText>>(new Map());
+  const linkCacheRef = useRef<Map<number, PageLinkBox[]>>(new Map());
+  const textRequestedRef = useRef<Set<number>>(new Set());
+  const [, setPageTextVersion] = useState(0);
+  const [selection, setSelection] = useState<TextSelection | null>(null);
+  const selectionRef = useRef<TextSelection | null>(null);
+  const [copiedToast, setCopiedToast] = useState(false);
+
+  useEffect(() => {
+    if (!active) return;
+    for (const index of livePages) {
+      if (textRequestedRef.current.has(index)) continue;
+      textRequestedRef.current.add(index);
+      const generation = docIdRef.current;
+      invoke<PageText>("get_page_text", { docId, index })
+        .then((result) => {
+          if (docIdRef.current !== generation) return;
+          textCacheRef.current.set(index, result);
+          setPageTextVersion((version) => version + 1);
+        })
+        .catch((error) => {
+          console.error(`get_page_text(${index + 1}) failed:`, error);
+        });
+      invoke<PageLinkBox[]>("get_page_links", { docId, index })
+        .then((result) => {
+          if (docIdRef.current !== generation) return;
+          linkCacheRef.current.set(index, result);
+          setPageTextVersion((version) => version + 1);
+        })
+        .catch((error) => {
+          console.error(`get_page_links(${index + 1}) failed:`, error);
+        });
+    }
+  }, [active, docId, livePages]);
+
+  const setSelectionRange = useCallback((page: number, from: number, to: number) => {
+    const next: TextSelection = {
+      page,
+      from: Math.min(from, to),
+      to: Math.max(from, to),
+    };
+    selectionRef.current = next;
+    setSelection(next);
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    if (!selectionRef.current) return;
+    selectionRef.current = null;
+    setSelection(null);
+  }, []);
+
+  /** Selected text, with a newline where the selection changes line. */
+  const selectionText = useCallback((): string | null => {
+    const current = selectionRef.current;
+    if (!current) return null;
+    const pageText = textCacheRef.current.get(current.page);
+    if (!pageText || pageText.chars.length === 0) return null;
+    const chars = pageText.chars;
+    const from = Math.max(0, Math.min(current.from, current.to));
+    const to = Math.min(chars.length - 1, Math.max(current.from, current.to));
+    let out = "";
+    for (let index = from; index <= to; index++) {
+      const char = chars[index];
+      if (index > from) {
+        const previous = chars[index - 1];
+        const lineChanged =
+          Math.abs(char.rect[1] - previous.rect[1]) > previous.rect[3] * 0.6;
+        if (lineChanged) out += "\n";
+      }
+      out += char.ch;
+    }
+    return out;
+  }, []);
+
+  const copySelection = useCallback(() => {
+    const text = selectionText();
+    if (!text) return;
+    // A hidden textarea + execCommand works inside WebView2 without a clipboard
+    // permission prompt and keeps Ctrl+C behaviour familiar.
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    document.body.removeChild(area);
+    if (ok) {
+      setCopiedToast(true);
+      window.setTimeout(() => setCopiedToast(false), 900);
+    }
+    console.log(`copy: ${text.length} chars, ok=${ok}`);
+  }, [selectionText]);
+
+  const handleOpenLinkRef = useRef<(link: PageLinkBox) => void>(() => {});
+  const handleOpenLink = useCallback((link: PageLinkBox) => {
+    handleOpenLinkRef.current(link);
+  }, []);
+
   // Observe which page frames are on screen (root = the scroll container).
   useEffect(() => {
     const root = scrollRef.current;
@@ -2029,6 +2149,22 @@ function DocViewerComponent({
     },
     [handleScroll, topInStack],
   );
+
+  // Links: external URLs open in the system browser, internal links jump to
+  // their target page. Kept in a ref because this needs scrollToPage.
+  useEffect(() => {
+    handleOpenLinkRef.current = (link: PageLinkBox) => {
+      if (link.url) {
+        openUrl(link.url).catch((error) => {
+          console.error("openUrl failed:", error);
+        });
+        return;
+      }
+      if (typeof link.page === "number") {
+        scrollToPage(clamp(link.page + 1, 1, Math.max(1, pageCount)));
+      }
+    };
+  }, [pageCount, scrollToPage]);
 
   // Bring a search match into view. The page surface is rotated around its
   // centre, so rotate the match's centre offset into frame space first.
@@ -2665,10 +2801,33 @@ function DocViewerComponent({
           closeFind();
           return;
         }
+        // Esc clears a text selection first, then toggles drawing.
+        if (selectionRef.current) {
+          clearSelection();
+          return;
+        }
         const next = !inkEnabledRef.current;
         inkEnabledRef.current = next;
         setInkEnabled(next);
         return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c" &&
+        selectionRef.current
+      ) {
+        const target = e.target as HTMLElement | null;
+        const inField =
+          !!target &&
+          (target.isContentEditable ||
+            /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+        if (!inField) {
+          e.preventDefault();
+          copySelection();
+          return;
+        }
       }
 
       if (e.altKey || e.ctrlKey || e.metaKey) return;
@@ -2710,7 +2869,9 @@ function DocViewerComponent({
     cancelPendingWheelZoom,
     captureViewportCenterAnchor,
     changeZoom,
+    clearSelection,
     closeFind,
+    copySelection,
     doc,
     findOpen,
     handleOpenFind,
@@ -3234,7 +3395,21 @@ function DocViewerComponent({
         {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}
       </span>
 
-      <div className="viewer" ref={scrollRef} tabIndex={-1} onScroll={handleViewerScroll}>
+      {copiedToast && <span className="copy-toast">Copied</span>}
+
+      <div
+        className="viewer"
+        ref={scrollRef}
+        tabIndex={-1}
+        onScroll={handleViewerScroll}
+        onPointerDown={(e) => {
+          const target = e.target as HTMLElement;
+          // Clicking outside the text/link layers clears the selection.
+          if (!target.closest(".text-layer") && !target.closest(".page-link")) {
+            clearSelection();
+          }
+        }}
+      >
         <div
           className="pages-stack"
           ref={stackRef}
@@ -3279,6 +3454,12 @@ function DocViewerComponent({
                         ? findHighlightsByPage.get(index)
                         : undefined
                     }
+                    text={textCacheRef.current.get(index) ?? null}
+                    links={linkCacheRef.current.get(index)}
+                    selection={selection?.page === index ? selection : null}
+                    onSelectionChange={setSelectionRange}
+                    onSelectionClear={clearSelection}
+                    onOpenLink={handleOpenLink}
                     tool={tool}
                     inkEnabled={inkEnabled}
                     inkVersion={inkVersion}

@@ -562,6 +562,43 @@ body {
   box-shadow: 0 0 0 1px rgba(255, 120, 0, 0.8);
 }
 
+/* Text selection (same normalized boxes as the find highlights) and the text
+   hit layer that only takes the pointer while annotation is off. */
+.text-selection-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.text-selection {
+  position: absolute;
+  background-color: rgba(60, 130, 235, 0.35);
+  border-radius: 1px;
+}
+
+.text-layer {
+  position: absolute;
+  inset: 0;
+  touch-action: none;
+}
+
+.link-layer {
+  position: absolute;
+  inset: 0;
+}
+
+.page-link {
+  position: absolute;
+  cursor: pointer;
+  border-radius: 2px;
+}
+
+.page-link:hover {
+  background-color: rgba(60, 130, 235, 0.12);
+  box-shadow: 0 0 0 1px rgba(60, 130, 235, 0.45);
+}
+
 .ink-actions {
   position: fixed;
   top: calc(60px + var(--chrome-offset));
@@ -631,6 +668,20 @@ body {
   color: rgba(255, 255, 255, 0.55);
   font-size: 12px;
   letter-spacing: 0.2px;
+  pointer-events: none;
+}
+
+.copy-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 5px 12px;
+  border-radius: 6px;
+  background-color: rgba(0, 0, 0, 0.75);
+  color: #f2f2f2;
+  font-size: 12px;
   pointer-events: none;
 }
 

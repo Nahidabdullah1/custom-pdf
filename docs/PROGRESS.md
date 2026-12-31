@@ -723,3 +723,94 @@
     logging were added to the app code. The app is left open in front with
     `Reference 3.pdf` at Fit page 93% and the toolbar pinned, so the zoom box, the
     crisp low zoom and 800% can be tried immediately.
+
+## Step 13 - Text selection, copy, links, 600% ceiling, ink smoothness (2027-01-01)
+
+- Status: Done (all four items self-tested in the visible app; Nahid's own live check is still pending)
+- What changed (`src/DocViewer.tsx`, `src/PageView.tsx`, `src/App.css`, `src-tauri/src/lib.rs`):
+  - **1. Zoom ceiling 600%**: `ZOOM_STEPS` now ends at 600, so the `+` button, the
+    editable zoom box clamp, Ctrl+wheel/pinch zoom and the fit calculations all stop
+    at 600%. Nothing else about the zoom pipeline changed; 600% still uses the region
+    renderer (viewport-sized sharp region plus background tiles).
+  - **2. Text selection** (`get_page_text` command + a text hit layer per page): new
+    backend command returns every PDFium character of a page with its normalized box
+    and the page text. The frontend builds selection from those boxes, so it is exact
+    at any zoom, rotation and page view. While annotation is off, the page shows an
+    invisible text layer: the cursor is an I-beam over pages with text, drag selects a
+    range (merged into one highlight box per line), double-click selects the word
+    under the pointer, Ctrl+C copies the real text through a hidden textarea
+    (with a "Copied" toast), a click outside the text or Esc clears the selection.
+    Scanned pages report `has_text = false`: the layer never takes the pointer, keeps
+    the default cursor and cannot be selected. With annotation on, the ink canvas is
+    above the text layer and nothing about pen/highlighter changes.
+  - **3. Links** (`get_page_links` command + link boxes): link annotations are read
+    with their boxes, internal target page (from `/Dest` or a local GoTo action) and
+    external URI. With annotation off, each link is a hoverable box with a pointer
+    cursor: an internal link scrolls to its page, an external URL is opened in the
+    system browser with `openUrl`. Links sit above the text layer only inside their
+    own boxes, so they do not block selecting text around them, and annotation mode
+    disables them (the canvas gets the pointer).
+  - **4. Ink smoothness at high zoom**: the ink canvases (dry, wet and highlighter
+    scratch buffer) were sized to the page in device pixels, which at 600% is ~39M
+    pixels per layer and made every wet-layer frame slow. They are now capped at
+    24M backing pixels (`INK_MAX_CANVAS_PIXELS`); the cap is inactive at 100% and
+    300%, and stroke data, coordinates and ink width are untouched (vectors are still
+    page-normalized), only the raster resolution at extreme zoom is bounded.
+- Test:
+  - `npm run build`: pass (tsc + vite, 29 modules). `cargo test`: exit code 0 -
+    5 passed, 0 failed, 3 ignored.
+  - **1. 600%**: zoom box typed `1000` -> clamped to `600` and `+` is disabled at 600;
+    at 600% the page is covered by 27 sharp regions with viewport coverage 1.000,
+    upright, nothing blurry left after the zoom stops (same region path as before).
+  - **2. Text selection** (`Reference 3.pdf`, 1166 pages, DPR 1.5):
+    - Text layer on a text page: `pointer-events: auto`, `cursor: text`. On the
+      scanned 136-page `DOC-20250217-WA0007.pdf`: `pointer-events: none`,
+      `cursor: default`, a drag produced 0 selection boxes and the app stayed
+      responsive.
+    - Drag over a 103-character line: one merged highlight box, 396x11 px, over the
+      line; Ctrl+C showed the "Copied" toast and the system clipboard then contained
+      the real text of that line (`He sprayed oil droplets from an atomizer into the
+      apparatus. An oil droplet falls through a hole in the` - read back with
+      `Get-Clipboard`).
+    - Double-click on a word: single-word box 12x11 px.
+    - Esc clears the selection (0 boxes) without changing the drawing state; a
+      pointer-down outside the text layer also clears it (2 -> 0 boxes).
+    - Rotation 90 degrees: the selected box went from 200x11 px to 11x200 px and
+      stayed on the same page text (the surface transform was
+      `matrix(0, 1, -1, 0, -306, -396)`).
+    - Two-page view: selecting on a page of the row produced a 359x10 px box on that
+      page (107-character line), correct for the side-by-side layout.
+  - **3. Links**: on `Reference 3.pdf` page 16 the page has 30 link boxes; clicking one
+    titled `Go to page 8` moved the page box from 16 to 8 and the link reported
+    `cursor: pointer`. Scanning both test PDFs: the 942-page `CN Shankar Rao ...pdf`
+    has no link annotations at all; `Reference 3.pdf` has 80 link annotations in its
+    first 120 pages, of which 4 resolve to a page target, and scanning all 1166 pages
+    found no URI link (0 external links). The URI path was therefore verified
+    directly: `openUrl` opened `https://example.com/` in the system browser.
+    Known limitation: the 35 TOC links on page 8 use PDF *named* destinations, which
+    PDFium's link API does not resolve, so they show the pointer cursor but have no
+    page target and do nothing.
+  - **4. Ink frame time** (60-step synthetic stroke per measurement, rAF frame gaps,
+    debug build, `Reference 3.pdf`):
+    - Pen before -> after: 100% mean 16.6 -> 16.7 ms, p95 17.5 -> 17.4, max 24.3 -> 17.8;
+      300% mean 17.5 -> 16.7, p95 17.4 -> 17.1, max 68.3 -> 19.7;
+      600% mean 27.8 -> 16.6, p95 116.1 -> 17.9, max 185.1 -> 18.3 ms
+      (frames over 20 ms at 600%: 19 -> 0).
+    - Highlighter after the fix: 100% mean 16.6 / p95 17.7 / max 18.2;
+      300% 16.7 / 18.0 / 18.4; 600% 16.7 / 17.9 / 18.3 ms; no frame over 20 ms.
+    - Canvas backing store at 600%: 5508x7128 -> 4306x5573 px; at 100% (918x1188) and
+      300% (2754x3564) it is unchanged because the cap only applies above 24M pixels.
+- Problems/questions:
+  - External links could not be clicked in a real document because neither test PDF
+    contains a URI link; only the `openUrl` step was exercised directly. A PDF with
+    web links (or a future test file) will confirm the last hop.
+  - PDF named destinations (the common TOC flavour) are not resolved by PDFium's link
+    API, so those links are inert. Resolving them needs a separate name-tree lookup.
+  - Selection is per page (dragging across a page boundary does not extend it) and
+    there is no "select all"; both were out of scope here.
+  - Ink resolution at extreme zoom is now capped, so at 600% the ink raster is
+    slightly softer than a 1:1 device-pixel canvas would be; stroke geometry, colour
+    and stored vector data are unchanged, which is what keeps drawing at 60 fps.
+  - Measurements are debug-build; temp test scripts and screenshots stayed outside the
+    repo, no debug hooks or logging were added to the app. The app is left open in
+    front with `Reference 3.pdf` on page 16, annotation off (I-beam), toolbar pinned.

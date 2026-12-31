@@ -38,6 +38,39 @@ export type FindHighlight = {
   current: boolean;
 };
 
+/** One selectable character with its normalized box. */
+export type TextChar = {
+  ch: string;
+  rect: [number, number, number, number];
+};
+
+export type PageText = {
+  page: number;
+  has_text: boolean;
+  text: string;
+  chars: TextChar[];
+};
+
+/** A clickable link box: internal page target or external URL. */
+export type PageLinkBox = {
+  rect: [number, number, number, number];
+  page: number | null;
+  url: string | null;
+};
+
+/** Selected character range on one page (inclusive). */
+export type TextSelection = {
+  page: number;
+  from: number;
+  to: number;
+};
+
+// Ink canvases are resized to the page in device pixels, which gets very large
+// at high zoom (a 600% page is ~39M pixels per layer). Strokes are stored as
+// vectors, so the backing store can be capped: the default limit keeps 100%
+// and 300% untouched and only shrinks the raster scale at extreme zoom.
+const INK_MAX_CANVAS_PIXELS = 24_000_000;
+
 /** A sharp, partially rendered rectangle of the page (high-zoom region). */
 export type PageRegion = {
   key: string;
@@ -60,6 +93,15 @@ type PageViewProps = {
   /** Sharp high-zoom regions drawn over the (stretched) page preview. */
   regions?: PageRegion[];
   highlights?: FindHighlight[];
+  /** Text of this page (null while loading or when the page has no text). */
+  text?: PageText | null;
+  /** Links of this page. */
+  links?: PageLinkBox[];
+  /** Selection, only passed to the page it belongs to. */
+  selection?: TextSelection | null;
+  onSelectionChange?: (pageIndex: number, from: number, to: number) => void;
+  onSelectionClear?: () => void;
+  onOpenLink?: (link: PageLinkBox) => void;
   tool: Tool;
   inkEnabled: boolean;
   inkVersion: number;
@@ -94,6 +136,12 @@ function PageViewComponent({
   mountCanvas,
   regions,
   highlights,
+  text,
+  links,
+  selection,
+  onSelectionChange,
+  onSelectionClear,
+  onOpenLink,
   tool,
   inkEnabled,
   inkVersion,
@@ -205,8 +253,15 @@ function PageViewComponent({
       if (width <= 0 || height <= 0) return;
 
       const dpr = window.devicePixelRatio || 1;
-      const pixelWidth = Math.max(1, Math.round(width * dpr));
-      const pixelHeight = Math.max(1, Math.round(height * dpr));
+      // Cap the backing store at very high zoom (see INK_MAX_CANVAS_PIXELS);
+      // below the cap this is exactly the device pixel ratio, so nothing about
+      // the stroke rendering changes at normal zoom.
+      const capScale = Math.sqrt(
+        INK_MAX_CANVAS_PIXELS / Math.max(1, width * height),
+      );
+      const ratio = Math.max(0.25, Math.min(dpr, capScale));
+      const pixelWidth = Math.max(1, Math.round(width * ratio));
+      const pixelHeight = Math.max(1, Math.round(height * ratio));
       sizeRef.current = { width, height };
 
       for (const canvas of [dry, wet, scratch]) {
@@ -215,7 +270,7 @@ function PageViewComponent({
           canvas.height = pixelHeight;
         }
         const ctx = canvas.getContext("2d");
-        if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (ctx) ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       }
 
       dryCtxRef.current = dry.getContext("2d");
@@ -261,6 +316,164 @@ function PageViewComponent({
       clearCanvas(wetCtxRef.current);
     }
   }, [inkVersion, redrawDry, drawingRef]);
+
+  // ---- Text selection and links -------------------------------------------
+  // Selection works on PDFium text boxes, so it stays exact at any zoom,
+  // rotation and page view: the boxes are normalized page coordinates, exactly
+  // like the find highlights. Only active while annotation is off.
+  const chars = text?.chars ?? [];
+  const selectionAnchorRef = useRef<number | null>(null);
+  const selectingRef = useRef(false);
+
+  const pagePointFrom = useCallback(
+    (ev: { clientX: number; clientY: number }): [number, number] | null => {
+      const surface = surfaceRef.current;
+      if (!surface) return null;
+      const mapping = mappingFor(surface, rotation);
+      if (!mapping) return null;
+      const dx = ev.clientX - mapping.centerX;
+      const dy = ev.clientY - mapping.centerY;
+      const localX = dx * mapping.cos + dy * mapping.sin + mapping.width / 2;
+      const localY = -dx * mapping.sin + dy * mapping.cos + mapping.height / 2;
+      return [localX / mapping.width, localY / mapping.height];
+    },
+    [rotation],
+  );
+
+  const charIndexAt = useCallback(
+    (nx: number, ny: number): number => {
+      let best = -1;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (let index = 0; index < chars.length; index++) {
+        const [x, y, w, h] = chars[index].rect;
+        if (
+          nx >= x - 0.002 &&
+          nx <= x + w + 0.002 &&
+          ny >= y - h * 0.4 &&
+          ny <= y + h * 1.4
+        ) {
+          return index;
+        }
+        const dx = x + w / 2 - nx;
+        const dy = y + h / 2 - ny;
+        const distance = dx * dx + dy * dy;
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = index;
+        }
+      }
+      // Only snap to a character that is close to the pointer (about a line).
+      return bestDistance < 0.004 ? best : -1;
+    },
+    [chars],
+  );
+
+  const wordRange = useCallback(
+    (index: number): [number, number] => {
+      const line = chars[index].rect[1];
+      const sameLine = (other: number) =>
+        Math.abs(chars[other].rect[1] - line) < 0.01;
+      const isSpace = (other: number) => /^\s$/.test(chars[other].ch);
+      let from = index;
+      let to = index;
+      while (
+        from > 0 &&
+        !isSpace(from - 1) &&
+        sameLine(from - 1)
+      ) {
+        from--;
+      }
+      while (
+        to < chars.length - 1 &&
+        !isSpace(to + 1) &&
+        sameLine(to + 1)
+      ) {
+        to++;
+      }
+      return [from, to];
+    },
+    [chars],
+  );
+
+  function handleTextPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
+    if (inkEnabled || chars.length === 0) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    const point = pagePointFrom(e);
+    if (!point) return;
+    const index = charIndexAt(point[0], point[1]);
+    if (index < 0) {
+      onSelectionClear?.();
+      return;
+    }
+    if (e.detail >= 2) {
+      const [from, to] = wordRange(index);
+      selectingRef.current = false;
+      selectionAnchorRef.current = null;
+      onSelectionChange?.(pageIndex, from, to);
+      return;
+    }
+    selectingRef.current = true;
+    selectionAnchorRef.current = index;
+    onSelectionChange?.(pageIndex, index, index);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Selection still works while the pointer stays on this page.
+    }
+  }
+
+  function handleTextPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!selectingRef.current || selectionAnchorRef.current === null) return;
+    const point = pagePointFrom(e);
+    if (!point) return;
+    const index = charIndexAt(point[0], point[1]);
+    if (index < 0) return;
+    onSelectionChange?.(pageIndex, selectionAnchorRef.current, index);
+  }
+
+  function handleTextPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    if (!selectingRef.current) return;
+    selectingRef.current = false;
+    selectionAnchorRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore a capture that was already released.
+    }
+  }
+
+  // Merge selected characters into one box per line run so highlighting is
+  // cheap even for a whole page.
+  const selectionRects: [number, number, number, number][] = [];
+  if (selection && chars.length > 0) {
+    const from = Math.max(0, Math.min(selection.from, selection.to));
+    const to = Math.min(chars.length - 1, Math.max(selection.from, selection.to));
+    let current: [number, number, number, number] | null = null;
+    for (let index = from; index <= to; index++) {
+      const [x, y, w, h] = chars[index].rect;
+      if (
+        current &&
+        Math.abs(y - current[1]) < h * 0.4 &&
+        Math.abs(h - current[3]) < h * 0.8 &&
+        x <= current[0] + current[2] + 0.005
+      ) {
+        const right = Math.max(current[0] + current[2], x + w);
+        current = [
+          current[0],
+          Math.min(current[1], y),
+          right - current[0],
+          Math.max(current[3], h),
+        ];
+      } else {
+        if (current) selectionRects.push(current);
+        current = [x, y, w, h];
+      }
+    }
+    if (current) selectionRects.push(current);
+  }
 
   function handlePointerDown(e: ReactPointerEvent<HTMLCanvasElement>) {
     if (!inkEnabled) return;
@@ -423,6 +636,65 @@ function PageViewComponent({
             onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
             onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
           />
+        )}
+        {selectionRects.length > 0 && (
+          <div className="text-selection-layer" aria-hidden="true">
+            {selectionRects.map((rect, index) => (
+              <div
+                key={index}
+                className="text-selection"
+                style={{
+                  left: `${rect[0] * 100}%`,
+                  top: `${rect[1] * 100}%`,
+                  width: `${rect[2] * 100}%`,
+                  height: `${rect[3] * 100}%`,
+                }}
+              />
+            ))}
+          </div>
+        )}
+        {mountCanvas && (
+          // Text layer: only takes the pointer while annotation is off, and
+          // only on pages that really have text, so a scanned page keeps the
+          // normal cursor and never blocks scrolling or drawing.
+          <div
+            className="text-layer"
+            aria-hidden="true"
+            style={{
+              pointerEvents: inkEnabled || chars.length === 0 ? "none" : "auto",
+              cursor: chars.length > 0 ? "text" : "default",
+            }}
+            onPointerDown={handleTextPointerDown}
+            onPointerMove={handleTextPointerMove}
+            onPointerUp={handleTextPointerUp}
+            onPointerCancel={handleTextPointerUp}
+          />
+        )}
+        {links && links.length > 0 && (
+          <div
+            className="link-layer"
+            style={{ pointerEvents: inkEnabled ? "none" : "auto" }}
+          >
+            {links.map((link, index) => (
+              <div
+                key={index}
+                className="page-link"
+                role="link"
+                tabIndex={-1}
+                title={link.url ?? `Go to page ${(link.page ?? 0) + 1}`}
+                style={{
+                  left: `${link.rect[0] * 100}%`,
+                  top: `${link.rect[1] * 100}%`,
+                  width: `${link.rect[2] * 100}%`,
+                  height: `${link.rect[3] * 100}%`,
+                }}
+                onClick={(e) => {
+                  e.preventDefault();
+                  onOpenLink?.(link);
+                }}
+              />
+            ))}
+          </div>
         )}
       </div>
     </div>

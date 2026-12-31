@@ -53,6 +53,31 @@ struct PageSearchResult {
     matches: Vec<SearchMatch>,
 }
 
+/// One selectable character of a page with its normalized box.
+#[derive(Serialize)]
+struct TextCharBox {
+    ch: String,
+    /// Normalized [x, y, width, height], CSS top-left origin.
+    rect: [f32; 4],
+}
+
+#[derive(Serialize)]
+struct PageTextResult {
+    page: usize,
+    has_text: bool,
+    text: String,
+    chars: Vec<TextCharBox>,
+}
+
+/// A clickable link box on a page: internal page target or external URL.
+#[derive(Serialize)]
+struct PageLinkBox {
+    /// Normalized [x, y, width, height], CSS top-left origin.
+    rect: [f32; 4],
+    page: Option<usize>,
+    url: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RenderFormat {
     Png,
@@ -246,7 +271,7 @@ fn render_page_image(
 
     // Scale = CSS zoom × devicePixelRatio (× supersample at low zoom).
     // Rendering at the final device resolution (rather than enlarging a fixed
-    // bitmap) keeps text crisp up to the 800% zoom ceiling.
+    // bitmap) keeps text crisp up to the 600% zoom ceiling.
     let render_config = PdfRenderConfig::new().scale_page_by_factor(scale as f32);
 
     let render_start = Instant::now();
@@ -562,12 +587,12 @@ fn search_open_page(
             let mut rects = Vec::new();
             for segment in segments.iter() {
                 let bounds = segment.bounds();
-                let left = (bounds.left().value / page_width).clamp(0.0, 1.0);
-                let right = (bounds.right().value / page_width).clamp(0.0, 1.0);
+                let left: f32 = (bounds.left().value / page_width).clamp(0.0, 1.0);
+                let right: f32 = (bounds.right().value / page_width).clamp(0.0, 1.0);
                 // PDF user space has its origin at the bottom-left; CSS uses the
                 // top-left, so flip the vertical axis while normalizing.
-                let top = (1.0 - bounds.top().value / page_height).clamp(0.0, 1.0);
-                let bottom = (1.0 - bounds.bottom().value / page_height).clamp(0.0, 1.0);
+                let top: f32 = (1.0 - bounds.top().value / page_height).clamp(0.0, 1.0);
+                let bottom: f32 = (1.0 - bounds.bottom().value / page_height).clamp(0.0, 1.0);
                 let width = right - left;
                 let height = bottom - top;
                 if width > 0.0005 && height > 0.0005 {
@@ -585,6 +610,133 @@ fn search_open_page(
         has_text,
         matches,
     })
+}
+
+/// Every character on a page with its box, for text selection and copying.
+fn read_page_text(open: &OpenPdf, index: usize) -> Result<PageTextResult, String> {
+    if index >= open.page_count {
+        return Err(format!(
+            "Page index {index} is out of range (0..{})",
+            open.page_count
+        ));
+    }
+
+    let page = open
+        .document
+        .pages()
+        .get(index as i32)
+        .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
+    let text = page
+        .text()
+        .map_err(|e| format!("Could not read text on page {}: {e}", index + 1))?;
+    let page_width = page.width().value.max(1.0);
+    let page_height = page.height().value.max(1.0);
+
+    let mut chars = Vec::new();
+    let mut collected = String::new();
+    for character in text.chars().iter() {
+        let Some(ch) = character.unicode_char() else {
+            continue;
+        };
+        let Ok(bounds) = character.loose_bounds() else {
+            continue;
+        };
+        let left: f32 = (bounds.left().value / page_width).clamp(0.0, 1.0);
+        let right: f32 = (bounds.right().value / page_width).clamp(0.0, 1.0);
+        // PDF user space starts at the bottom-left; CSS at the top-left.
+        let top: f32 = (1.0 - bounds.top().value / page_height).clamp(0.0, 1.0);
+        let bottom: f32 = (1.0 - bounds.bottom().value / page_height).clamp(0.0, 1.0);
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        collected.push(ch);
+        chars.push(TextCharBox {
+            ch: ch.to_string(),
+            rect: [left, top, width, height],
+        });
+    }
+
+    let has_text = !chars.is_empty();
+    Ok(PageTextResult {
+        page: index,
+        has_text,
+        text: collected,
+        chars,
+    })
+}
+
+/// Internal page links (by page index) and external URLs on a page.
+fn read_page_links(open: &OpenPdf, index: usize) -> Result<Vec<PageLinkBox>, String> {
+    if index >= open.page_count {
+        return Err(format!(
+            "Page index {index} is out of range (0..{})",
+            open.page_count
+        ));
+    }
+
+    let page = open
+        .document
+        .pages()
+        .get(index as i32)
+        .map_err(|e| format!("Could not get page {}: {e}", index + 1))?;
+    let page_width = page.width().value.max(1.0);
+    let page_height = page.height().value.max(1.0);
+
+    let mut links = Vec::new();
+    for annotation in page.annotations().iter() {
+        let Some(link_annotation) = annotation.as_link_annotation() else {
+            continue;
+        };
+        let Ok(link) = link_annotation.link() else {
+            continue;
+        };
+        let Ok(rect) = link.rect() else {
+            continue;
+        };
+
+        let left: f32 = (rect.left().value / page_width).clamp(0.0, 1.0);
+        let right: f32 = (rect.right().value / page_width).clamp(0.0, 1.0);
+        let top: f32 = (1.0 - rect.top().value / page_height).clamp(0.0, 1.0);
+        let bottom: f32 = (1.0 - rect.bottom().value / page_height).clamp(0.0, 1.0);
+        let width = right - left;
+        let height = bottom - top;
+        if width <= 0.0005 || height <= 0.0005 {
+            continue;
+        }
+
+        let mut target_page = None;
+        let mut url = None;
+        if let Some(destination) = link.destination() {
+            if let Ok(page_index) = destination.page_index() {
+                target_page = Some(page_index as usize);
+            }
+        }
+        if let Some(action) = link.action() {
+            if let Some(uri_action) = action.as_uri_action() {
+                if let Ok(uri) = uri_action.uri() {
+                    if !uri.trim().is_empty() {
+                        url = Some(uri);
+                    }
+                }
+            } else if let Some(local) = action.as_local_destination_action() {
+                if let Ok(destination) = local.destination() {
+                    if let Ok(page_index) = destination.page_index() {
+                        target_page = Some(page_index as usize);
+                    }
+                }
+            }
+        }
+
+        links.push(PageLinkBox {
+            rect: [left, top, width, height],
+            page: target_page,
+            url,
+        });
+    }
+
+    Ok(links)
 }
 
 fn resolve_pdfium_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -639,6 +791,24 @@ fn search_page(
     query: String,
 ) -> Result<PageSearchResult, String> {
     state.with_doc(doc_id, |open| search_open_page(open, index, &query))
+}
+
+#[tauri::command(async)]
+fn get_page_text(
+    state: State<'_, PdfState>,
+    doc_id: u64,
+    index: usize,
+) -> Result<PageTextResult, String> {
+    state.with_doc(doc_id, |open| read_page_text(open, index))
+}
+
+#[tauri::command(async)]
+fn get_page_links(
+    state: State<'_, PdfState>,
+    doc_id: u64,
+    index: usize,
+) -> Result<Vec<PageLinkBox>, String> {
+    state.with_doc(doc_id, |open| read_page_links(open, index))
 }
 
 #[tauri::command(async)]
@@ -1089,6 +1259,8 @@ pub fn run() {
             render_page_region,
             get_outline,
             search_page,
+            get_page_text,
+            get_page_links,
             set_window_fullscreen
         ])
         .run(tauri::generate_context!())
