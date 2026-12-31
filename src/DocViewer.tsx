@@ -22,6 +22,7 @@ import type {
   TextSelection,
 } from "./PageView";
 import type { Stroke, Tool } from "./ink";
+import { readLastPage, writeLastPage } from "./settings";
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
@@ -437,6 +438,13 @@ export type DocViewerProps = {
   /** Tab id, so presentation callbacks stay stable across re-renders. */
   tabId: number;
   info: PdfInfo;
+  /** Full path, used as the key for "remember the last page". */
+  filePath: string;
+  /** Settings that control how this document opens. */
+  settings: { openMode: "fit-page" | "fit-width" | "zoom"; openZoom: number; rememberPage: boolean };
+  theme: "light" | "dark";
+  onToggleTheme: () => void;
+  onOpenSettings: () => void;
   /** Only the tab on screen reacts to keyboard input and pumps renders. */
   active: boolean;
   /** True while the window is in F11 fullscreen (chrome is a hover overlay). */
@@ -458,6 +466,11 @@ function DocViewerComponent({
   docId,
   tabId,
   info,
+  filePath,
+  settings,
+  theme,
+  onToggleTheme,
+  onOpenSettings,
   active,
   fullscreen,
   presenting,
@@ -472,7 +485,8 @@ function DocViewerComponent({
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [inkVersion, setInkVersion] = useState(0);
-  const [zoom, setZoom] = useState(100);
+  const initialZoomRef = useRef(clamp(settings.openZoom, MIN_ZOOM, MAX_ZOOM));
+  const [zoom, setZoom] = useState(initialZoomRef.current);
   const [anchorTick, setAnchorTick] = useState(0);
   const [fitMode, setFitMode] = useState<FitMode>(null);
   // Supersampling is part of the render scale, so the first paint already uses
@@ -486,7 +500,7 @@ function DocViewerComponent({
   const [toolbarPinned, setToolbarPinned] = useState(false);
   const [toolbarOpen, setToolbarOpen] = useState(true);
   const [pageInput, setPageInput] = useState("1");
-  const [zoomInput, setZoomInput] = useState("100");
+  const [zoomInput, setZoomInput] = useState(() => String(initialZoomRef.current));
   const [, setCacheVersion] = useState(0);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
   const [contentsOpen, setContentsOpen] = useState(false);
@@ -2561,6 +2575,45 @@ function DocViewerComponent({
     fitZoomFor,
   ]);
 
+  // Opening view: the settings decide whether a document starts at Fit page,
+  // Fit width or a fixed zoom, and whether it returns to the last page. Both run
+  // once per opened document, after the first layout exists.
+  const openedOnceRef = useRef(false);
+  useEffect(() => {
+    if (openedOnceRef.current) return;
+    openedOnceRef.current = true;
+    const mode = settings.openMode;
+    if (mode === "fit-page" || mode === "fit-width") {
+      window.requestAnimationFrame(() => {
+        handleFit(mode === "fit-page" ? "page" : "width");
+      });
+    }
+    if (settings.rememberPage) {
+      const saved = readLastPage(filePath);
+      if (saved && saved > 1) {
+        let tries = 0;
+        const restore = () => {
+          if (pageElsRef.current.length > 0) {
+            scrollToPage(Math.min(saved, pageElsRef.current.length));
+            return;
+          }
+          tries += 1;
+          if (tries < 20) window.setTimeout(restore, 250);
+        };
+        window.setTimeout(restore, 300);
+      }
+    }
+    // Deliberately mount-only: settings changes apply to documents opened later.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Remember the page this file was left on (only when the setting is on).
+  useEffect(() => {
+    if (!settings.rememberPage) return;
+    if (currentPage < 1) return;
+    writeLastPage(filePath, currentPage);
+  }, [currentPage, filePath, settings.rememberPage]);
+
   // Ctrl + wheel zooms smoothly around the cursor. A touchpad pinch arrives on
   // the same path: Chromium turns it into a stream of small Ctrl+wheel deltas
   // (and a preventDefault here also stops the browser's own page-scale zoom).
@@ -3207,6 +3260,24 @@ function DocViewerComponent({
             >
               {toolbarPinned ? "Pinned" : "Pin"}
             </button>
+            <span className="toolbar-separator" aria-hidden="true" />
+            <button
+              className="toolbar-icon"
+              onClick={onToggleTheme}
+              aria-pressed={theme === "dark"}
+              aria-label="Toggle dark theme"
+              title={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            >
+              {theme === "dark" ? "☾" : "☀"}
+            </button>
+            <button
+              className="toolbar-icon"
+              onClick={onOpenSettings}
+              aria-label="Settings"
+              title="Settings"
+            >
+              ⚙
+            </button>
           </div>
         </div>
       </div>
@@ -3427,8 +3498,13 @@ function DocViewerComponent({
         onScroll={handleViewerScroll}
         onPointerDown={(e) => {
           const target = e.target as HTMLElement;
-          // Clicking outside the text/link layers clears the selection.
-          if (!target.closest(".text-layer") && !target.closest(".page-link")) {
+          // Clicking outside the text/link layers clears the selection. The
+          // selection highlight itself is a drag handle, so it must not clear.
+          if (
+            !target.closest(".text-layer") &&
+            !target.closest(".page-link") &&
+            !target.closest(".text-selection")
+          ) {
             clearSelection();
           }
         }}
@@ -3480,6 +3556,9 @@ function DocViewerComponent({
                     text={textCacheRef.current.get(index) ?? null}
                     links={linkCacheRef.current.get(index)}
                     selection={selection?.page === index ? selection : null}
+                    selectionText={
+                      selection?.page === index ? selectionText() ?? undefined : undefined
+                    }
                     onSelectionChange={setSelectionRange}
                     onSelectionClear={clearSelection}
                     onOpenLink={handleOpenLink}

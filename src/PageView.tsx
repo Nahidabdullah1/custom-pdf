@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useLayoutEffect,
+  useMemo,
   useRef,
   type PointerEvent as ReactPointerEvent,
 } from "react";
@@ -102,6 +103,8 @@ type PageViewProps = {
   onSelectionChange?: (pageIndex: number, from: number, to: number) => void;
   onSelectionClear?: () => void;
   onOpenLink?: (link: PageLinkBox) => void;
+  /** Plain text of the current selection, used for drag-and-drop out of the app. */
+  selectionText?: string;
   tool: Tool;
   inkEnabled: boolean;
   inkVersion: number;
@@ -142,6 +145,7 @@ function PageViewComponent({
   onSelectionChange,
   onSelectionClear,
   onOpenLink,
+  selectionText,
   tool,
   inkEnabled,
   inkVersion,
@@ -326,6 +330,8 @@ function PageViewComponent({
   const selectingRef = useRef(false);
   /** Where the current text-layer press started, to tell a click from a drag. */
   const downPointRef = useRef<{ x: number; y: number } | null>(null);
+  /** True while the selection is being dragged out, so the trailing click is ignored. */
+  const dragOutRef = useRef(false);
 
   // The text layer sits above the link boxes (so dragging over a TOC line
   // selects text), which means link clicks are resolved here: a press that
@@ -412,6 +418,105 @@ function PageViewComponent({
     [chars],
   );
 
+  /**
+   * Lines of this page as index ranges, in reading order. Used by triple-click
+   * to grow a selection into the whole paragraph (a contiguous text block).
+   */
+  const lineRanges = useMemo(() => {
+    const lines: { from: number; to: number; y: number; bottom: number; height: number }[] = [];
+    let from = 0;
+    for (let index = 1; index <= chars.length; index++) {
+      const previous = chars[index - 1];
+      if (
+        index === chars.length ||
+        Math.abs(chars[index].rect[1] - previous.rect[1]) > previous.rect[3] * 0.5
+      ) {
+        lines.push({
+          from,
+          to: index - 1,
+          y: previous.rect[1],
+          bottom: previous.rect[1] + previous.rect[3],
+          height: previous.rect[3],
+        });
+        from = index;
+      }
+    }
+    return lines;
+  }, [chars]);
+
+  /** Triple-click: the paragraph, i.e. the run of lines without a blank gap. */
+  const paragraphRange = useCallback(
+    (indexStart: number): [number, number] => {
+      if (lineRanges.length === 0) return [indexStart, indexStart];
+      let line = lineRanges.findIndex((range) => indexStart >= range.from && indexStart <= range.to);
+      if (line < 0) return [indexStart, indexStart];
+      // Paragraph breaks are gaps noticeably larger than this page's normal
+      // line pitch, which keeps the rule working for tiny OCR pages as well as
+      // for full-size body text.
+      const pitches: number[] = [];
+      for (let i = 1; i < lineRanges.length; i++) {
+        const pitch = lineRanges[i].y - lineRanges[i - 1].y;
+        if (pitch > 0) pitches.push(pitch);
+      }
+      pitches.sort((a, b) => a - b);
+      const medianPitch = pitches.length > 0 ? pitches[Math.floor(pitches.length / 2)] : 0;
+      const breaks = (from: number, to: number): boolean => {
+        const pitch = lineRanges[to].y - lineRanges[from].y;
+        const base = medianPitch > 0 ? medianPitch : lineRanges[from].height * 1.2;
+        return pitch > base * 1.35;
+      };
+      let first = line;
+      let last = line;
+      // A paragraph is at most this many lines; without the cap a page whose
+      // lines all touch (scan/OCR) would select the whole column.
+      const MAX_PARAGRAPH_LINES = 40;
+      while (first > 0 && last - first < MAX_PARAGRAPH_LINES && !breaks(first - 1, first)) {
+        first--;
+      }
+      while (
+        last < lineRanges.length - 1 &&
+        last - first < MAX_PARAGRAPH_LINES &&
+        !breaks(last, last + 1)
+      ) {
+        last++;
+      }
+      return [lineRanges[first].from, lineRanges[last].to];
+    },
+    [lineRanges],
+  );
+
+  // Our own double/triple-click detection. WebView2 does not reliably report
+  // detail >= 2 on pointerdown for a real mouse (a real double click arrives as
+  // two presses with detail 1), so the click count is derived from time and
+  // position instead: same spot within 500 ms.
+  const clickRef = useRef({ at: 0, x: 0, y: 0, count: 0 });
+  const clickCountRef = useRef(1);
+
+  function trackClick(e: ReactPointerEvent<HTMLDivElement> | ReactPointerEvent): number {
+    const now = performance.now();
+    const last = clickRef.current;
+    const samePlace = Math.hypot(e.clientX - last.x, e.clientY - last.y) <= 5;
+    const soon = now - last.at <= 500;
+    const count = soon && samePlace ? Math.min(last.count + 1, 3) : 1;
+    clickRef.current = { at: now, x: e.clientX, y: e.clientY, count };
+    clickCountRef.current = Math.max(count, e.detail >= 2 ? Math.min(e.detail, 3) : 1);
+    return clickCountRef.current;
+  }
+
+  /** Word (2 clicks) / paragraph (3 clicks) selection at a client point. */
+  function selectWordOrParagraph(clientX: number, clientY: number): boolean {
+    const point = pagePointFrom({ clientX, clientY });
+    if (!point) return false;
+    const index = charIndexAt(point[0], point[1]);
+    if (index < 0) return false;
+    const [from, to] =
+      clickCountRef.current >= 3 ? paragraphRange(index) : wordRange(index);
+    selectingRef.current = false;
+    selectionAnchorRef.current = null;
+    onSelectionChange?.(pageIndex, from, to);
+    return true;
+  }
+
   function handleTextPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     if (inkEnabled || chars.length === 0) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -420,15 +525,12 @@ function PageViewComponent({
     const point = pagePointFrom(e);
     if (!point) return;
     const index = charIndexAt(point[0], point[1]);
-    if (index < 0) {
-      if (e.detail <= 1) onSelectionClear?.();
+    if (clickCountRef.current >= 2) {
+      if (index >= 0) selectWordOrParagraph(e.clientX, e.clientY);
       return;
     }
-    if (e.detail >= 2) {
-      const [from, to] = wordRange(index);
-      selectingRef.current = false;
-      selectionAnchorRef.current = null;
-      onSelectionChange?.(pageIndex, from, to);
+    if (index < 0) {
+      onSelectionClear?.();
       return;
     }
     selectingRef.current = true;
@@ -473,11 +575,19 @@ function PageViewComponent({
         // Ignore a capture that was already released.
       }
     }
+    const moved = down ? Math.hypot(e.clientX - down.x, e.clientY - down.y) : 0;
+    // A plain click is not a selection: it clears, exactly like clicking empty
+    // paper. Also keeps the highlight out of the way of the next click of a
+    // double/triple click.
+    if (wasSelecting && clickRef.current.count === 1 && moved < 4) {
+      onSelectionClear?.();
+      return;
+    }
     // A single click that did not move follows the link under the pointer;
-    // every drag or double-click stays a text selection. A link box can cover
-    // page area without characters, so this runs even when no character was
-    // under the press.
-    if (!down || e.detail > 1) return;
+    // every drag or double/triple click stays a text selection. A link box can
+    // cover page area without characters, so this runs even when no character
+    // was under the press.
+    if (!down || clickRef.current.count > 1) return;
     if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 4) return;
     const point = pagePointFrom(e);
     const link = point ? linkAt(point[0], point[1]) : null;
@@ -602,6 +712,9 @@ function PageViewComponent({
       <div
         ref={surfaceRef}
         className="page-surface"
+        // Click count is tracked here so a press on a selection highlight and a
+        // press on the text layer take part in the same double/triple click.
+        onPointerDownCapture={trackClick}
         style={{
           width: `${Math.max(1, widthCss)}px`,
           height: `${Math.max(1, pageHeightCss)}px`,
@@ -684,6 +797,45 @@ function PageViewComponent({
               <div
                 key={index}
                 className="text-selection"
+                // The selected text can be dragged out of the app like normal
+                // text: the highlight boxes are draggable and carry the plain
+                // text, while a click without movement clears the selection.
+                draggable={!!selectionText}
+                onPointerDown={(e) => {
+                  // A second/third press on a highlight is a word or paragraph
+                  // click, not the start of a drag.
+                  if (clickCountRef.current < 2) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  selectWordOrParagraph(e.clientX, e.clientY);
+                }}
+                onDragStart={(e) => {
+                  if (!selectionText) return;
+                  e.dataTransfer.setData("text/plain", selectionText);
+                  e.dataTransfer.effectAllowed = "copy";
+                  dragOutRef.current = true;
+                  const ghost = document.createElement("div");
+                  ghost.textContent = selectionText.slice(0, 400);
+                  ghost.style.cssText =
+                    "position:fixed;top:-1000px;left:0;max-width:420px;padding:4px 6px;" +
+                    "background:#fff;color:#111;font:13px/1.35 sans-serif;border-radius:3px;" +
+                    "box-shadow:0 2px 8px rgba(0,0,0,.35);white-space:pre-wrap;";
+                  document.body.appendChild(ghost);
+                  e.dataTransfer.setDragImage(ghost, 8, 8);
+                  window.setTimeout(() => ghost.remove(), 0);
+                }}
+                onDragEnd={() => {
+                  window.setTimeout(() => {
+                    dragOutRef.current = false;
+                  }, 0);
+                }}
+                onClick={(e) => {
+                  // A plain click clears the selection; the click that ends a
+                  // double/triple click must not throw away the word or
+                  // paragraph selection it just made.
+                  if (dragOutRef.current || e.detail > 1) return;
+                  onSelectionClear?.();
+                }}
                 style={{
                   left: `${rect[0] * 100}%`,
                   top: `${rect[1] * 100}%`,

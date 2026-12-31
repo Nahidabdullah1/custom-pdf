@@ -10,6 +10,14 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { DocViewer } from "./DocViewer";
 import type { PdfInfo } from "./PageView";
+import {
+  applyTheme,
+  loadSettings,
+  saveSettings,
+  type OpenMode,
+  type Settings,
+  type ThemeName,
+} from "./settings";
 import "./App.css";
 
 // Recent files live in localStorage, which WebView2 keeps in the app's own
@@ -76,6 +84,8 @@ function App() {
   const [fullscreen, setFullscreen] = useState(false);
   const [presentingTabId, setPresentingTabId] = useState<number | null>(null);
   const [chromeRevealed, setChromeRevealed] = useState(false);
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   // Mirrors of the state that async handlers and the key handler read, so two
   // quick actions never work from a stale render.
@@ -102,7 +112,26 @@ function App() {
   // fullscreen while either is on and returns to its saved geometry after both
   // are off.
   const wantWindowFullscreen = fullscreen || presentingTabId !== null;
+  // Theme and settings: applied immediately and persisted, so a restart opens
+  // with the same look and the same default view.
   useEffect(() => {
+    applyTheme(settings.theme);
+    saveSettings(settings);
+  }, [settings]);
+
+  const updateSettings = useCallback((patch: Partial<Settings>) => {
+    setSettings((current) => ({ ...current, ...patch }));
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setSettings((current) => ({
+      ...current,
+      theme: current.theme === "dark" ? "light" : "dark",
+    }));
+  }, []);
+
+  const closeSettings = useCallback(() => setSettingsOpen(false), []);
+  const openSettingsPanel = useCallback(() => setSettingsOpen(true), []);  useEffect(() => {
     if (windowFullscreenRef.current === wantWindowFullscreen) return;
     windowFullscreenRef.current = wantWindowFullscreen;
     setChromeRevealed(false);
@@ -430,6 +459,11 @@ function App() {
                 docId={tab.docId}
                 tabId={tab.tabId}
                 info={tab.info}
+                filePath={tab.path}
+                settings={settings}
+                theme={settings.theme}
+                onToggleTheme={toggleTheme}
+                onOpenSettings={openSettingsPanel}
                 active={tab.tabId === activeTabId}
                 fullscreen={fullscreen}
                 presenting={tab.tabId === presentingTabId}
@@ -444,6 +478,102 @@ function App() {
       )}
 
       {dropActive && <div className="drop-overlay">Drop PDF files to open them</div>}
+
+      {settingsOpen && (
+        <div className="settings-backdrop" onClick={closeSettings}>
+          <div
+            className="settings-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Settings"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="settings-header">
+              <h2 className="settings-title">Settings</h2>
+              <button
+                type="button"
+                className="settings-close"
+                title="Close settings"
+                onClick={closeSettings}
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="settings-row">
+              <span className="settings-label">Theme</span>
+              <div className="settings-choice" role="group" aria-label="Theme">
+                {(["light", "dark"] as ThemeName[]).map((name) => (
+                  <button
+                    key={name}
+                    type="button"
+                    className="settings-option"
+                    aria-pressed={settings.theme === name}
+                    onClick={() => updateSettings({ theme: name })}
+                  >
+                    {name === "light" ? "Light" : "Dark"}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <span className="settings-label">When a PDF opens</span>
+              <div className="settings-choice" role="group" aria-label="Default view">
+                {(
+                  [
+                    ["fit-page", "Fit page"],
+                    ["fit-width", "Fit width"],
+                    ["zoom", "Zoom"],
+                  ] as [OpenMode, string][]
+                ).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    className="settings-option"
+                    aria-pressed={settings.openMode === mode}
+                    onClick={() => updateSettings({ openMode: mode })}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {settings.openMode === "zoom" && (
+                  <label className="settings-zoom">
+                    <input
+                      className="settings-zoom-input"
+                      type="text"
+                      inputMode="numeric"
+                      value={settings.openZoom}
+                      aria-label="Default zoom percentage"
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/[^\d]/g, "");
+                        const value = digits === "" ? 100 : Number(digits);
+                        updateSettings({
+                          openZoom: Math.min(600, Math.max(25, value)),
+                        });
+                      }}
+                    />
+                    <span className="settings-zoom-suffix">%</span>
+                  </label>
+                )}
+              </div>
+            </div>
+
+            <label className="settings-row settings-row--check">
+              <input
+                type="checkbox"
+                checked={settings.rememberPage}
+                onChange={(e) => updateSettings({ rememberPage: e.target.checked })}
+              />
+              <span className="settings-label">Remember the last page of each file</span>
+            </label>
+
+            <p className="settings-hint">
+              Settings are saved on this computer and used the next time the app starts.
+            </p>
+          </div>
+        </div>
+      )}
     </main>
   );
 }

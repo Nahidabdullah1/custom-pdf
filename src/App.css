@@ -569,12 +569,19 @@ body {
   inset: 0;
   overflow: hidden;
   pointer-events: none;
+  /* Above the text layer, so the highlight itself is the drag handle. */
+  z-index: 3;
 }
 
 .text-selection {
   position: absolute;
   background-color: rgba(60, 130, 235, 0.35);
   border-radius: 1px;
+  /* The highlight is the drag handle for dragging the selected text out of the
+     app; a click without movement clears the selection instead. */
+  pointer-events: auto;
+  cursor: text;
+  -webkit-user-drag: element;
 }
 
 .text-layer {
@@ -1207,4 +1214,417 @@ body {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   pointer-events: none;
+}
+
+/* ---- Settings panel ----------------------------------------------------- */
+.settings-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.45);
+}
+
+.settings-panel {
+  width: 360px;
+  max-width: calc(100vw - 40px);
+  padding: 16px 18px 14px;
+  border-radius: 10px;
+  background-color: #2a2a2a;
+  color: #e8e8e8;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  font-size: 13px;
+}
+
+.settings-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.settings-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.settings-close {
+  border: 0;
+  width: 26px;
+  height: 26px;
+  border-radius: 4px;
+  background-color: transparent;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.settings-close:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+  color: #ffffff;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+}
+
+.settings-row--check {
+  justify-content: flex-start;
+  gap: 9px;
+  cursor: pointer;
+}
+
+.settings-label {
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.settings-choice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-option {
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 5px;
+  background-color: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.86);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.settings-option:hover {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
+.settings-option[aria-pressed="true"] {
+  background-color: #ffd43b;
+  border-color: #ffd43b;
+  color: #1a1a1a;
+  font-weight: 600;
+}
+
+.settings-zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 5px;
+  background-color: rgba(0, 0, 0, 0.3);
+}
+
+.settings-zoom-input {
+  width: 42px;
+  border: 0;
+  background-color: transparent;
+  color: #f2f2f2;
+  font-size: 12px;
+  text-align: right;
+  outline: none;
+}
+
+.settings-zoom-suffix {
+  color: rgba(255, 255, 255, 0.65);
+  font-size: 12px;
+}
+
+.settings-hint {
+  margin: 12px 0 0;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* ---- Light theme -------------------------------------------------------- */
+/* Edge-like light chrome: light grey bars, dark text, white pages. The theme
+   is a document attribute, so html/body change in the same frame and nothing
+   flashes white while toggling. */
+html[data-theme="light"] body,
+html[data-theme="light"] .app {
+  background-color: #f3f3f3;
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .tab-bar {
+  background-color: #e6e6e6;
+}
+
+html[data-theme="light"] .tab {
+  background-color: rgba(0, 0, 0, 0.04);
+}
+
+html[data-theme="light"] .tab:hover {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+html[data-theme="light"] .tab--active {
+  background-color: #fbfbfb;
+}
+
+html[data-theme="light"] .tab-label {
+  color: rgba(0, 0, 0, 0.7);
+}
+
+html[data-theme="light"] .tab--active .tab-label {
+  color: #111111;
+}
+
+html[data-theme="light"] .tab-close {
+  color: rgba(0, 0, 0, 0.6);
+}
+
+html[data-theme="light"] .tab-close:hover {
+  background-color: rgba(0, 0, 0, 0.12);
+  color: #111111;
+}
+
+html[data-theme="light"] .viewer {
+  background-color: #e4e4e4;
+}
+
+html[data-theme="light"] .toolbar {
+  background-color: rgba(250, 250, 250, 0.97);
+}
+
+html[data-theme="light"] .toolbar-icon {
+  color: rgba(0, 0, 0, 0.82);
+}
+
+html[data-theme="light"] .toolbar-icon:hover:not(:disabled) {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+html[data-theme="light"] .toolbar-button--strong {
+  background-color: #0f6cbd;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
+  background-color: #115ea3;
+  color: #ffffff;
+}
+
+html[data-theme="light"] .toolbar-separator {
+  background-color: rgba(0, 0, 0, 0.18);
+}
+
+html[data-theme="light"] .page-box,
+html[data-theme="light"] .zoom-box {
+  background-color: rgba(0, 0, 0, 0.07);
+}
+
+html[data-theme="light"] .page-box-input,
+html[data-theme="light"] .zoom-value--input,
+html[data-theme="light"] .zoom-value {
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .page-box-total,
+html[data-theme="light"] .zoom-box-suffix {
+  color: rgba(0, 0, 0, 0.62);
+}
+
+html[data-theme="light"] .ink-status {
+  color: rgba(0, 0, 0, 0.58);
+}
+
+html[data-theme="light"] .contents-pane {
+  background-color: rgba(248, 248, 248, 0.98);
+}
+
+html[data-theme="light"] .contents-tab {
+  color: rgba(0, 0, 0, 0.62);
+}
+
+html[data-theme="light"] .contents-tab:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+  color: rgba(0, 0, 0, 0.92);
+}
+
+html[data-theme="light"] .contents-tab--active {
+  color: #111111;
+}
+
+html[data-theme="light"] .contents-close {
+  color: rgba(0, 0, 0, 0.7);
+}
+
+html[data-theme="light"] .contents-close:hover {
+  background-color: rgba(0, 0, 0, 0.1);
+  color: #111111;
+}
+
+html[data-theme="light"] .contents-resize-handle::after {
+  background-color: rgba(0, 0, 0, 0.16);
+}
+
+html[data-theme="light"] .contents-item {
+  color: rgba(0, 0, 0, 0.86);
+}
+
+html[data-theme="light"] .contents-item:hover:not(:disabled) {
+  background-color: rgba(0, 0, 0, 0.07);
+  color: #111111;
+}
+
+html[data-theme="light"] .contents-item:disabled,
+html[data-theme="light"] .contents-empty,
+html[data-theme="light"] .thumb-size-label {
+  color: rgba(0, 0, 0, 0.5);
+}
+
+html[data-theme="light"] .thumb-card {
+  color: rgba(0, 0, 0, 0.7);
+}
+
+html[data-theme="light"] .thumb-card:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+html[data-theme="light"] .thumb-number {
+  color: rgba(0, 0, 0, 0.65);
+}
+
+html[data-theme="light"] .thumb-card--active .thumb-number {
+  color: #8a5a00;
+}
+
+html[data-theme="light"] .find-bar {
+  background-color: rgba(250, 250, 250, 0.97);
+}
+
+html[data-theme="light"] .find-input {
+  background-color: rgba(0, 0, 0, 0.06);
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .find-status {
+  color: rgba(0, 0, 0, 0.72);
+}
+
+html[data-theme="light"] .recent-title,
+html[data-theme="light"] .recent-dir,
+html[data-theme="light"] .recent-empty {
+  color: rgba(0, 0, 0, 0.55);
+}
+
+html[data-theme="light"] .recent-item {
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .recent-item:hover {
+  background-color: rgba(0, 0, 0, 0.06);
+}
+
+html[data-theme="light"] .error {
+  color: #b3261e;
+}
+
+html[data-theme="light"] .error--floating {
+  background-color: rgba(255, 255, 255, 0.94);
+}
+
+html[data-theme="light"] .drop-overlay {
+  background-color: rgba(255, 255, 255, 0.72);
+  color: #111111;
+}
+
+html[data-theme="light"] .copy-toast {
+  background-color: rgba(32, 32, 32, 0.86);
+  color: #f2f2f2;
+}
+
+html[data-theme="light"] .settings-panel {
+  background-color: #ffffff;
+  color: #1d1d1d;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.3);
+}
+
+html[data-theme="light"] .settings-close {
+  color: rgba(0, 0, 0, 0.7);
+}
+
+html[data-theme="light"] .settings-close:hover {
+  background-color: rgba(0, 0, 0, 0.1);
+  color: #111111;
+}
+
+html[data-theme="light"] .settings-label {
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .settings-option {
+  border-color: rgba(0, 0, 0, 0.18);
+  background-color: rgba(0, 0, 0, 0.04);
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .settings-option:hover {
+  background-color: rgba(0, 0, 0, 0.1);
+}
+
+html[data-theme="light"] .settings-option[aria-pressed="true"] {
+  background-color: #ffd43b;
+  border-color: #ffd43b;
+  color: #1a1a1a;
+}
+
+html[data-theme="light"] .settings-zoom {
+  border-color: rgba(0, 0, 0, 0.18);
+  background-color: rgba(0, 0, 0, 0.05);
+}
+
+html[data-theme="light"] .settings-zoom-input {
+  color: #1d1d1d;
+}
+
+html[data-theme="light"] .settings-zoom-suffix,
+html[data-theme="light"] .settings-hint {
+  color: rgba(0, 0, 0, 0.55);
+}
+
+/* The document element paints the theme colour too, so a toggle never leaves a
+   white or black frame behind the body. */
+html[data-theme="dark"] {
+  background-color: #2b2b2b;
+}
+
+html[data-theme="light"] {
+  background-color: #f3f3f3;
+}
+
+/* Light theme: plain toolbar buttons need dark labels (they inherit white for
+   the dark theme). */
+html[data-theme="light"] .toolbar-button,
+html[data-theme="light"] .toolbar-icon {
+  color: rgba(0, 0, 0, 0.85);
+}
+
+html[data-theme="light"] .toolbar-button:hover:not(:disabled),
+html[data-theme="light"] .toolbar-icon:hover:not(:disabled) {
+  background-color: rgba(0, 0, 0, 0.08);
+}
+
+html[data-theme="light"] .toolbar-button[aria-pressed="true"] {
+  background-color: #ffd43b;
+  color: #1a1a1a;
+}
+
+html[data-theme="light"] .ink-status,
+html[data-theme="light"] .thumb-size-button {
+  color: rgba(0, 0, 0, 0.62);
+}
+
+html[data-theme="light"] .toolbar-button--strong,
+html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
+  color: #ffffff;
 }

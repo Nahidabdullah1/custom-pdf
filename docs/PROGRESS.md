@@ -922,3 +922,86 @@
     hooks or logging were added to the app. The app is left open in front with
     `Reference 3.pdf` on page 16, annotation off (I-beam), toolbar pinned, and the
     toolbar/links/selection ready to try.
+
+## Step 15 - Selection polish, dark/light theme, settings (2027-01-01)
+
+- Status: Done for all four items, with one honest limitation on the OCR'd 942-page book (see below)
+- What changed (`src/PageView.tsx`, `src/DocViewer.tsx`, `src/App.tsx`, `src/App.css`, `src/settings.ts`):
+  - **1. Double-click word + triple-click paragraph**: the click count is no longer
+    read from `event.detail`. WebView2 delivers a real mouse double click as two
+    *pointerdowns with detail 1*, so the word branch never ran (Step 14 only passed
+    because CDP was told `clickCount: 2`). The count is now derived from time and
+    position (same spot within 500 ms, tracked in a capture-phase handler on the
+    page surface so presses on the highlight and on the text layer count together),
+    2 clicks = word, 3 clicks = paragraph. Triple-click selects the contiguous text
+    block: it walks the page's lines and stops at a gap wider than the page's median
+    line pitch (x1.35), capped at 40 lines.
+  - **2. Drag selected text out**: the selection highlight boxes are now real drag
+    handles (`draggable`, `pointer-events: auto`, `z-index` above the text layer) and
+    carry the selected text as `text/plain`, so the selection can be dragged into
+    another app like normal text. A plain click on the highlight still clears the
+    selection, and a click that ends a double/triple click does not throw the new
+    selection away. The viewer's outside-click clear now ignores the highlight.
+  - **3. Dark mode**: the whole chrome follows a `data-theme` attribute on the
+    document element, with an Edge-like light palette (light grey bars, dark labels,
+    blue "Open PDF", yellow pressed states, page still white). A toolbar button
+    (moon/sun) toggles it instantly; `html` and `body` both paint the theme colour,
+    so there is no white frame behind the body while switching. The choice is saved.
+  - **4. Settings**: a small Settings panel (toolbar gear) with theme, "When a PDF
+    opens" (Fit page / Fit width / Zoom + percentage) and "Remember the last page of
+    each file". Stored in `localStorage` (`cpdf.settings`, `cpdf.lastPageByFile`) and
+    re-applied on start; the default view is applied on the next opened document.
+- Test: `npm run build` pass (tsc + vite, 30 modules). `cargo test`: 6 passed,
+  0 failed, 4 ignored. All mouse work used `Input.dispatchMouseEvent` with human
+  pacing: 25-45 ms presses and 170-220 ms between the clicks of a multi-click.
+  - **Reproduced first**: with that timing, a double click on page 20 of
+    `Reference 3.pdf` selected **one character (5x10 px)**, not a word - the same
+    thing Nahid saw.
+  - **1. After the fix** (`Reference 3.pdf`, page 20, Fit page 93%, DPR 1.5,
+    annotation off): double click -> one word box **38x10 px**; repeating the double
+    click on top of the existing highlight selects the word again. Triple click ->
+    **17 merged highlight boxes = 15 text lines, 1199 characters**, from
+    `DETERMINATION OF THE CHARGE ON AN ELECTRON` to
+    `...the charge - 1.60 x 10-19 coulombs.` Ctrl+C shows the "Copied" toast;
+    Esc clears (0 boxes, drawing still off).
+  - **2. Drag out**: after a double click, pressing the highlight and moving starts a
+    real native drag - verified through CDP drag interception
+    (`Input.setInterceptDrags` -> `Input.dragIntercepted`), payload
+    `text/plain` = `apparatus.` for the word and 1199 characters / 15 lines for the
+    paragraph, i.e. exactly the selected text. A plain click on the highlight clears
+    it (0 boxes), and dragging over unselected text still selects (7 boxes, 19-197 px).
+  - **3. Theme**: measured computed colours in both themes - dark: body #2b2b2b /
+    text #e6e6e6, toolbar rgba(32,32,32,.94), tab bar #1a1a1a, viewer #262626;
+    light: body #f3f3f3 / text #1d1d1d, toolbar rgba(250,250,250,.97), tab bar
+    #e6e6e6, viewer #e4e4e4, toolbar labels rgba(0,0,0,.85), "Open PDF" white on
+    #0f6cbd. The page itself stayed #ffffff in both. Contents pane
+    rgba(248,248,248,.98) with #1d1d1d items, find bar rgba(250,250,250,.97) with
+    #1d1d1d input/status - all readable.
+  - **4. Settings persistence**: the panel showed the defaults (Dark, Zoom 100%,
+    remember off), switching to Light + Fit page + remember on stored
+    `{"theme":"light","openMode":"fit-page","openZoom":100,"rememberPage":true}`.
+    After leaving the file on page 30, `cpdf.lastPageByFile` held
+    `reference 3.pdf: 30`. A full page reload then reopened the app with theme
+    light, the document at **Fit page 93%** and **page 30** restored.
+  - **942-page CN Shankar Rao PDF** (page 60, dense OCR text, Fit page): double click
+    -> 3 small boxes totalling ~30 px (the word is split by irregular OCR boxes);
+    triple click -> 31 line boxes (hits the 40-line cap). Honest note: that page has
+    no detectable paragraph gap (all line pitches are equal), so triple-click selects
+    the whole text block of the column rather than a visual paragraph.
+- Problems/questions:
+  - The OS clipboard could not be read back in this session: `Get-Clipboard` and
+    `[Windows.Forms.Clipboard]::GetText()` both failed with "Requested Clipboard
+    operation did not succeed", and Ctrl+V into the Find box pasted nothing. The
+    copy *content* was therefore verified through the same `selectionText()` value
+    that drag-and-drop exposes (word and paragraph payloads above) plus the "Copied"
+    toast; Step 14 did read the clipboard successfully in the same app, so the copy
+    path itself is unchanged.
+  - Triple-click "paragraph" is a heuristic: it uses line pitch, so a page whose
+    lines all touch (scans/OCR) yields the whole block up to the 40-line cap instead
+    of a visual paragraph.
+  - Settings apply to documents opened after the change (the open document keeps its
+    current zoom/page); theme applies immediately everywhere.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or
+    logging were added. The app is left open in front in the **light** theme with
+    `Reference 3.pdf` page 20 at Fit page 93%, annotation off, toolbar pinned, and
+    the moon/sun and gear buttons ready to try.

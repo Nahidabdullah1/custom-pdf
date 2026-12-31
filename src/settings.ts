@@ -1,0 +1,103 @@
+// App settings: theme and how a document opens. Stored in localStorage, which
+// WebView2 keeps in the app's own profile directory, so choices survive a
+// restart.
+
+export type ThemeName = "dark" | "light";
+export type OpenMode = "fit-page" | "fit-width" | "zoom";
+
+export type Settings = {
+  theme: ThemeName;
+  openMode: OpenMode;
+  /** Zoom percentage used when openMode is "zoom". */
+  openZoom: number;
+  /** Jump back to the page a file was last left on. */
+  rememberPage: boolean;
+};
+
+export const DEFAULT_SETTINGS: Settings = {
+  theme: "dark",
+  openMode: "zoom",
+  openZoom: 100,
+  rememberPage: false,
+};
+
+const SETTINGS_KEY = "cpdf.settings";
+const LAST_PAGE_KEY = "cpdf.lastPageByFile";
+const MAX_LAST_PAGES = 200;
+
+function clampZoom(value: number): number {
+  if (!Number.isFinite(value)) return 100;
+  return Math.min(600, Math.max(25, Math.round(value)));
+}
+
+export function loadSettings(): Settings {
+  try {
+    const raw = window.localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return { ...DEFAULT_SETTINGS };
+    const parsed = JSON.parse(raw) as Partial<Settings>;
+    const theme: ThemeName = parsed.theme === "light" ? "light" : "dark";
+    const openMode: OpenMode =
+      parsed.openMode === "fit-page" || parsed.openMode === "fit-width"
+        ? parsed.openMode
+        : "zoom";
+    return {
+      theme,
+      openMode,
+      openZoom: clampZoom(Number(parsed.openZoom)),
+      rememberPage: parsed.rememberPage === true,
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+export function saveSettings(settings: Settings): void {
+  try {
+    window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Storage unavailable: the settings still work for this session.
+  }
+}
+
+/** Theme is a document-level attribute so body/html colours change at once. */
+export function applyTheme(theme: ThemeName): void {
+  document.documentElement.dataset.theme = theme;
+  document.documentElement.style.colorScheme = theme;
+}
+
+type LastPageMap = Record<string, number>;
+
+function readLastPages(): LastPageMap {
+  try {
+    const raw = window.localStorage.getItem(LAST_PAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    return parsed as LastPageMap;
+  } catch {
+    return {};
+  }
+}
+
+function fileKey(path: string): string {
+  return path.replace(/\//g, "\\").toLowerCase();
+}
+
+export function readLastPage(path: string): number | null {
+  const page = readLastPages()[fileKey(path)];
+  return typeof page === "number" && page >= 1 ? page : null;
+}
+
+export function writeLastPage(path: string, page: number): void {
+  try {
+    const map = readLastPages();
+    map[fileKey(path)] = page;
+    const keys = Object.keys(map);
+    if (keys.length > MAX_LAST_PAGES) {
+      for (const key of keys.slice(0, keys.length - MAX_LAST_PAGES)) delete map[key];
+    }
+    window.localStorage.setItem(LAST_PAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Storage unavailable: remembering the page is skipped for this session.
+  }
+}
