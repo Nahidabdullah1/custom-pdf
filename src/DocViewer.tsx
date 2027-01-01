@@ -30,9 +30,15 @@ import {
   type TextPoint,
   type TextSelection,
 } from "./textLayout";
-import { mappingFor, type AnnotationTool, type Stroke, type Tool } from "./ink";
+import {
+  mappingFor,
+  type AnnotationTool,
+  type PenOptions,
+  type Stroke,
+  type Tool,
+} from "./ink";
 import { InkPill } from "./InkPill";
-import { readLastPage, writeLastPage } from "./settings";
+import { loadPenOptions, readLastPage, savePenOptions, writeLastPage } from "./settings";
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
@@ -476,6 +482,8 @@ export type DocViewerProps = {
   onPresentEnd: () => void;
   /** The toolbar's "Open PDF" always opens another tab (never replaces this one). */
   onOpenNew: () => void;
+  /** Reports the active tool so the window can time the F11 hover reveal. */
+  onToolChange?: (tool: AnnotationTool) => void;
 };
 
 /**
@@ -501,11 +509,17 @@ function DocViewerComponent({
   onPresent,
   onPresentEnd,
   onOpenNew,
+  onToolChange,
 }: DocViewerProps) {
   const doc = useMemo<PdfDocState>(() => ({ key: docId, info }), [docId, info]);
   const [error, setError] = useState<string | null>(null);
   const [activeTool, setActiveTool] = useState<AnnotationTool>("read");
   const [pillCollapsed, setPillCollapsed] = useState(true);
+  const [penOptions, setPenOptions] = useState<PenOptions>(loadPenOptions);
+  // Pen options popover: owned here so Esc closes it before any other action.
+  const [penOpen, setPenOpen] = useState(false);
+  const penOpenRef = useRef(false);
+  penOpenRef.current = penOpen;
   const tool: Tool = activeTool === "highlighter" ? "highlighter" : "pen";
   const inkEnabled = activeTool !== "read";
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
@@ -1866,6 +1880,18 @@ function DocViewerComponent({
 
   useEffect(() => () => stopAutoScroll(), [stopAutoScroll]);
 
+  // Pen choices apply to the next stroke only; finished strokes keep the
+  // values they were drawn with.
+  useEffect(() => {
+    savePenOptions(penOptions);
+  }, [penOptions]);
+
+  // The window needs the active tab's tool to time the F11 hover reveal
+  // (drawing tools wait longer than Read-only).
+  useEffect(() => {
+    if (active) onToolChange?.(activeTool);
+  }, [active, activeTool, onToolChange]);
+
   // Switching tools from the floating pill (and Esc returning to Read-only).
   // Read-only keeps a text selection; drawing tools clear it so the ink canvas
   // is never blocked by selection highlight boxes.
@@ -1873,6 +1899,7 @@ function DocViewerComponent({
     (next: AnnotationTool) => {
       if (drawingRef.current) return;
       if (next !== "read") clearSelection();
+      if (next !== "pen") setPenOpen(false);
       inkEnabledRef.current = next !== "read";
       setActiveTool(next);
       setPillCollapsed(next === "read");
@@ -3173,6 +3200,12 @@ function DocViewerComponent({
       if (!activeRef.current) return;
       // Presentation mode owns the keyboard while it is on.
       if (presentingRef.current) return;
+      // The pen options popover takes the first Esc, in fullscreen too.
+      if (e.key === "Escape" && penOpenRef.current) {
+        e.preventDefault();
+        setPenOpen(false);
+        return;
+      }
       // In fullscreen, Esc leaves fullscreen (App handles it).
       if (e.key === "Escape" && fullscreenRef.current) return;
       if (
@@ -3837,6 +3870,13 @@ function DocViewerComponent({
         active={active}
         fullscreen={fullscreen}
         chromeRevealed={chromeRevealed}
+        toolbarVisible={toolbarVisible}
+        penOptions={penOptions}
+        penOpen={penOpen}
+        onPenOpenChange={setPenOpen}
+        onPenOptionsChange={(patch) =>
+          setPenOptions((current) => ({ ...current, ...patch }))
+        }
         onDragChange={onPillDragChange}
         onSelectTool={applyTool}
         onExpand={() => setPillCollapsed(false)}
@@ -3925,6 +3965,7 @@ function DocViewerComponent({
                     onSelectionClear={clearSelection}
                     onOpenLink={handleOpenLink}
                     tool={tool}
+                    penOptions={penOptions}
                     inkEnabled={inkEnabled}
                     inkVersion={inkVersion}
                     strokesByPageRef={strokesByPageRef}

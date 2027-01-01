@@ -10,6 +10,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { DocViewer } from "./DocViewer";
 import type { PdfInfo } from "./PageView";
+import type { AnnotationTool } from "./ink";
 import {
   applyTheme,
   loadSettings,
@@ -24,6 +25,14 @@ import "./App.css";
 // profile directory, so the list is still there after a restart.
 const RECENTS_STORAGE_KEY = "cpdf.recentFiles";
 const MAX_RECENTS = 12;
+
+// Fullscreen hover reveal: the pointer must rest in the very top strip for
+// this long. Drawing tools wait longer so a stroke that reaches the top edge
+// does not pull the bars down.
+const CHROME_REVEAL_DWELL_MS = 800;
+const CHROME_REVEAL_DWELL_DRAW_MS = 1200;
+const CHROME_REVEAL_TOP_PX = 24;
+const CHROME_HIDE_TOP_PX = 96;
 
 /** open_pdf returns the page list plus the backend document handle. */
 type OpenedPdf = PdfInfo & { doc_id: number };
@@ -110,6 +119,24 @@ function App() {
   // True while the floating pill is being pressed/dragged: F11 hover-reveal
   // waits until the drag ends so the top bars never drop over a drag.
   const pillDragRef = useRef(false);
+  // Tool of the active tab (updated by DocViewer) and pointer-down state, both
+  // read by the hover-reveal timer.
+  const activeToolRef = useRef<AnnotationTool>("read");
+  const pointerDownRef = useRef(false);
+  const chromeRevealedRef = useRef(false);
+  chromeRevealedRef.current = chromeRevealed;
+  const revealTimerRef = useRef<number | null>(null);
+
+  const cancelChromeReveal = useCallback(() => {
+    if (revealTimerRef.current !== null) {
+      window.clearTimeout(revealTimerRef.current);
+      revealTimerRef.current = null;
+    }
+  }, []);
+
+  const handleToolChange = useCallback((tool: AnnotationTool) => {
+    activeToolRef.current = tool;
+  }, []);
 
   // Presentation mode and F11 both need the window borderless; the window goes
   // fullscreen while either is on and returns to its saved geometry after both
@@ -137,11 +164,12 @@ function App() {
   const openSettingsPanel = useCallback(() => setSettingsOpen(true), []);  useEffect(() => {
     if (windowFullscreenRef.current === wantWindowFullscreen) return;
     windowFullscreenRef.current = wantWindowFullscreen;
+    cancelChromeReveal();
     setChromeRevealed(false);
     invoke("set_window_fullscreen", { enabled: wantWindowFullscreen }).catch((err) => {
       console.error(`set_window_fullscreen(${wantWindowFullscreen}) failed:`, err);
     });
-  }, [wantWindowFullscreen]);
+  }, [wantWindowFullscreen, cancelChromeReveal]);
 
   const handlePresent = useCallback((tabId: number) => {
     setPresentingTabId(tabId);
@@ -359,27 +387,71 @@ function App() {
     };
   }, [openPath]);
 
-  // In fullscreen the chrome is an overlay: moving the pointer into the very
-  // top strip reveals the tabs and toolbar, moving it back down hides them.
-  // The page never moves, because both are fixed overlays.
+  // In fullscreen the chrome is an overlay: the pointer must rest in the very
+  // top strip before the tabs and toolbar slide down, and moving away before
+  // the dwell ends cancels the reveal. The page never moves, because both are
+  // fixed overlays.
   const handleAppPointerMove = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
       if (!fullscreenRef.current || presentingTabIdRef.current !== null) return;
       if (pillDragRef.current) return;
       const y = e.clientY;
-      if (y <= 24) {
-        setChromeRevealed((value) => (value ? value : true));
-      } else if (y >= 96) {
-        setChromeRevealed((value) => (value ? false : value));
+      if (y > CHROME_REVEAL_TOP_PX) {
+        cancelChromeReveal();
+        if (y >= CHROME_HIDE_TOP_PX) {
+          setChromeRevealed((value) => (value ? false : value));
+        }
+        return;
       }
+      // Never reveal while a button is held (drawing or drag-selecting).
+      if (pointerDownRef.current) {
+        cancelChromeReveal();
+        return;
+      }
+      if (chromeRevealedRef.current || revealTimerRef.current !== null) return;
+      const dwell =
+        activeToolRef.current === "read"
+          ? CHROME_REVEAL_DWELL_MS
+          : CHROME_REVEAL_DWELL_DRAW_MS;
+      revealTimerRef.current = window.setTimeout(() => {
+        revealTimerRef.current = null;
+        if (pointerDownRef.current) return;
+        if (!fullscreenRef.current || presentingTabIdRef.current !== null) return;
+        if (pillDragRef.current) return;
+        setChromeRevealed(true);
+      }, dwell);
     },
-    [],
+    [cancelChromeReveal],
   );
 
   const handleAppPointerLeave = useCallback(() => {
+    cancelChromeReveal();
     if (!fullscreenRef.current || pillDragRef.current) return;
     setChromeRevealed(false);
-  }, []);
+  }, [cancelChromeReveal]);
+
+  // Any press anywhere cancels a pending reveal; the release simply re-arms
+  // the next pointer move.
+  useEffect(() => {
+    const down = () => {
+      pointerDownRef.current = true;
+      cancelChromeReveal();
+    };
+    const up = () => {
+      pointerDownRef.current = false;
+    };
+    window.addEventListener("pointerdown", down, true);
+    window.addEventListener("pointerup", up, true);
+    window.addEventListener("pointercancel", up, true);
+    window.addEventListener("blur", up);
+    return () => {
+      cancelChromeReveal();
+      window.removeEventListener("pointerdown", down, true);
+      window.removeEventListener("pointerup", up, true);
+      window.removeEventListener("pointercancel", up, true);
+      window.removeEventListener("blur", up);
+    };
+  }, [cancelChromeReveal]);
 
   return (
     <main
@@ -492,6 +564,7 @@ function App() {
                 onPresent={handlePresent}
                 onPresentEnd={handlePresentEnd}
                 onOpenNew={handleOpenNew}
+                onToolChange={handleToolChange}
               />
             </div>
           ))}

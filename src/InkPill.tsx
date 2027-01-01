@@ -6,7 +6,8 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import type { AnnotationTool } from "./ink";
+import type { AnnotationTool, PenOptions } from "./ink";
+import { PEN_COLORS, PEN_SIZE_MAX, PEN_SIZE_MIN } from "./ink";
 
 // The floating annotation pill remembers where it was left and whether it is
 // horizontal or vertical. Stored in localStorage so it survives a restart.
@@ -15,20 +16,32 @@ const PILL_EDGE_MARGIN = 20;
 const PILL_DEFAULT_TOP = 98;
 const DRAG_SLOP = 4;
 // Bottom edge of the top chrome: tab strip (38px) + toolbar (44px). The pill
-// stays below it whenever that bar is on screen (always in the window, and in
-// F11 while the hover-revealed chrome is open).
+// stays below whatever part of the top bar is on screen: the whole bar when the
+// toolbar is visible, only the tab strip when the toolbar has auto-hidden (and
+// nothing in fullscreen while the chrome is hidden).
+const TAB_BAR_BOTTOM = 38;
 const TOP_BAR_BOTTOM = 82;
 
-function topBoundary(fullscreen: boolean, chromeRevealed: boolean): number {
-  return !fullscreen || chromeRevealed ? TOP_BAR_BOTTOM : 0;
+function topBoundary(
+  fullscreen: boolean,
+  chromeRevealed: boolean,
+  toolbarVisible: boolean,
+): number {
+  if (fullscreen) return chromeRevealed ? TOP_BAR_BOTTOM : 0;
+  return toolbarVisible ? TOP_BAR_BOTTOM : TAB_BAR_BOTTOM;
 }
 
-function baseTopBoundary(fullscreen: boolean): number {
-  return fullscreen ? 0 : TOP_BAR_BOTTOM;
+function baseTopBoundary(fullscreen: boolean, toolbarVisible: boolean): number {
+  return fullscreen ? 0 : toolbarVisible ? TOP_BAR_BOTTOM : TAB_BAR_BOTTOM;
 }
 
-function displayedTop(y: number, fullscreen: boolean, chromeRevealed: boolean): number {
-  return Math.max(y, topBoundary(fullscreen, chromeRevealed));
+function displayedTop(
+  y: number,
+  fullscreen: boolean,
+  chromeRevealed: boolean,
+  toolbarVisible: boolean,
+): number {
+  return Math.max(y, topBoundary(fullscreen, chromeRevealed, toolbarVisible));
 }
 
 type StoredPill = {
@@ -90,6 +103,14 @@ type InkPillProps = {
   active: boolean;
   fullscreen: boolean;
   chromeRevealed: boolean;
+  /** The toolbar part of the top bar is on screen (normal window). */
+  toolbarVisible: boolean;
+  /** Pen type, colour and size used by the next stroke. */
+  penOptions: PenOptions;
+  onPenOptionsChange: (patch: Partial<PenOptions>) => void;
+  /** Pen options popover, owned by the viewer so Esc can close it first. */
+  penOpen: boolean;
+  onPenOpenChange: (open: boolean) => void;
   onDragChange?: (dragging: boolean, pointer?: { x: number; y: number }) => void;
   onSelectTool: (tool: AnnotationTool) => void;
   onExpand: () => void;
@@ -124,11 +145,34 @@ function CursorIcon() {
   );
 }
 
-function PenIcon() {
+function PenIcon({ color }: { color: string }) {
   return (
     <Icon>
-      <path d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z" />
+      <path
+        d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z"
+        fill={color}
+        fillOpacity="0.9"
+      />
       <path d="M13.5 7.5l3 3" />
+    </Icon>
+  );
+}
+
+/** Ballpoint: an even-width ribbon. */
+function BallpointIcon() {
+  return (
+    <Icon>
+      <path d="M3 12h18" strokeWidth="4" strokeLinecap="round" />
+      <path d="M6 16.5h12" strokeWidth="1" strokeOpacity="0.55" />
+    </Icon>
+  );
+}
+
+/** Fountain: a tapered ribbon that thins towards the tip. */
+function FountainIcon() {
+  return (
+    <Icon>
+      <path d="M3 10.5c7 0 12-2.5 18-5-2 6-7 12-15 13z" fill="currentColor" stroke="none" />
     </Icon>
   );
 }
@@ -177,6 +221,11 @@ export function InkPill({
   active,
   fullscreen,
   chromeRevealed,
+  toolbarVisible,
+  penOptions,
+  onPenOptionsChange,
+  penOpen,
+  onPenOpenChange,
   onDragChange,
   onSelectTool,
   onExpand,
@@ -201,6 +250,11 @@ export function InkPill({
   fullscreenRef.current = fullscreen;
   const chromeRevealedRef = useRef(chromeRevealed);
   chromeRevealedRef.current = chromeRevealed;
+  const toolbarVisibleRef = useRef(toolbarVisible);
+  toolbarVisibleRef.current = toolbarVisible;
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const penButtonRef = useRef<HTMLSpanElement | null>(null);
+  const [penPos, setPenPos] = useState<{ left: number; top: number } | null>(null);
   const onDragChangeRef = useRef(onDragChange);
   onDragChangeRef.current = onDragChange;
 
@@ -214,6 +268,41 @@ export function InkPill({
   } | null>(null);
   const suppressClickRef = useRef(false);
   const mini = collapsed && tool === "read";
+
+  const shownTop = pos
+    ? displayedTop(pos.y, fullscreen, chromeRevealed, toolbarVisible)
+    : 0;
+  // Live pen-size preview: the dot grows with the slider, 3..18 CSS px.
+  const dotSize =
+    3 + ((penOptions.size - PEN_SIZE_MIN) / (PEN_SIZE_MAX - PEN_SIZE_MIN)) * 15;
+
+  // The pill follows the top bar. While it is flush against the bar, hiding
+  // the toolbar (normal window) or the whole chrome (fullscreen) lifts it by
+  // the same amount, and revealing the bar puts it back below the bar.
+  const boundaryRef = useRef(
+    topBoundary(fullscreen, chromeRevealed, toolbarVisible),
+  );
+  useLayoutEffect(() => {
+    const next = topBoundary(fullscreen, chromeRevealed, toolbarVisible);
+    const previous = boundaryRef.current;
+    boundaryRef.current = next;
+    if (next === previous) return;
+    setPos((current) => {
+      if (!current) return current;
+      // Only a pill parked on the bar follows it; one moved further down stays.
+      if (current.y > previous + 0.5) return current;
+      const rect = pillRef.current?.getBoundingClientRect();
+      const width = rect && rect.width > 0 ? rect.width : 36;
+      const height = rect && rect.height > 0 ? rect.height : 36;
+      return clampPosition(
+        current.x,
+        current.y + (next - previous),
+        width,
+        height,
+        baseTopBoundary(fullscreen, toolbarVisible),
+      );
+    });
+  }, [fullscreen, chromeRevealed, toolbarVisible]);
 
   // Pick up changes made by another tab when this one becomes visible.
   useEffect(() => {
@@ -240,7 +329,7 @@ export function InkPill({
     const rect = el.getBoundingClientRect();
     const width = rect.width > 0 ? rect.width : 36;
     const height = rect.height > 0 ? rect.height : 36;
-    const minTop = baseTopBoundary(fullscreen);
+    const minTop = baseTopBoundary(fullscreen, toolbarVisible);
     setPos((previous) => {
       if (!previous) {
         return clampPosition(
@@ -287,7 +376,11 @@ export function InkPill({
       const rect = pillRef.current?.getBoundingClientRect();
       const width = rect && rect.width > 0 ? rect.width : 36;
       const height = rect && rect.height > 0 ? rect.height : 36;
-      const minTop = topBoundary(fullscreenRef.current, chromeRevealedRef.current);
+      const minTop = topBoundary(
+        fullscreenRef.current,
+        chromeRevealedRef.current,
+        toolbarVisibleRef.current,
+      );
       setPos(
         clampPosition(drag.origX + dx, drag.origY + dy, width, height, minTop),
       );
@@ -332,6 +425,48 @@ export function InkPill({
     };
   }, []);
 
+  // Pen options popover: measure after opening, then park it beside the pill.
+  // It flips above/below and left/right so it always stays on screen.
+  useLayoutEffect(() => {
+    if (!penOpen) return;
+    const pill = pillRef.current;
+    const pop = popoverRef.current;
+    if (!pill || !pop) return;
+    const pr = pill.getBoundingClientRect();
+    const pw = pop.offsetWidth || 196;
+    const ph = pop.offsetHeight || 176;
+    const gap = 8;
+    const edge = 8;
+    let left = vertical ? pr.right + gap : pr.left;
+    let top = vertical ? pr.top : pr.bottom + gap;
+    if (left + pw > window.innerWidth - edge) {
+      left = vertical ? pr.left - pw - gap : window.innerWidth - pw - edge;
+    }
+    if (left < edge) left = edge;
+    if (top + ph > window.innerHeight - edge) {
+      top = pr.top - ph - gap;
+    }
+    if (top < edge) top = edge;
+    // The pill's backdrop-filter makes it the containing block for its fixed
+    // children, so store the offset relative to the pill itself.
+    setPenPos({ left: left - pr.left, top: top - pr.top });
+  }, [penOpen, vertical, resizeTick, pos, shownTop]);
+
+  // Outside click closes the popover; a press inside it must not start a pill
+  // drag or reach the page.
+  useEffect(() => {
+    if (!penOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target)) return;
+      if (penButtonRef.current?.contains(target)) return;
+      onPenOpenChange(false);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [penOpen, onPenOpenChange]);
+
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (dragRef.current || !posRef.current) return;
@@ -340,7 +475,12 @@ export function InkPill({
       startX: e.clientX,
       startY: e.clientY,
       origX: posRef.current.x,
-      origY: displayedTop(posRef.current.y, fullscreenRef.current, chromeRevealedRef.current),
+      origY: displayedTop(
+        posRef.current.y,
+        fullscreenRef.current,
+        chromeRevealedRef.current,
+        toolbarVisibleRef.current,
+      ),
       moved: false,
     };
     onDragChangeRef.current?.(true);
@@ -367,8 +507,7 @@ export function InkPill({
     </button>
   );
 
-  const shownTop = pos ? displayedTop(pos.y, fullscreen, chromeRevealed) : 0;
-
+  // Keep the tooltip of the mini pill inside the window.
   if (mini) {
     // Keep the single tooltip inside the window: align its right edge to the
     // button when the pill sits on the right half, its left edge otherwise.
@@ -436,14 +575,41 @@ export function InkPill({
         () => onSelectTool("read"),
         <CursorIcon />,
       )}
-      {renderButton(
-        "pen",
-        "Pen",
-        "Pen",
-        tool === "pen",
-        () => onSelectTool("pen"),
-        <PenIcon />,
-      )}
+      <span className="ink-pill-pen" ref={penButtonRef}>
+        <button
+          type="button"
+          className="ink-pill-btn"
+          aria-label="Pen"
+          aria-pressed={tool === "pen"}
+          data-tooltip="Pen"
+          onClick={() => onSelectTool("pen")}
+          onDoubleClick={() => onPenOpenChange(!penOpen)}
+        >
+          <PenIcon color={penOptions.color} />
+        </button>
+        <button
+          type="button"
+          className="ink-pill-tick"
+          aria-label="Pen options"
+          title="Pen options"
+          aria-expanded={penOpen}
+          onClick={(e) => {
+            e.stopPropagation();
+            onPenOpenChange(!penOpen);
+          }}
+        >
+          <svg viewBox="0 0 8 8" width="8" height="8" aria-hidden="true">
+            <path
+              d="M1 2.5L4 6l3-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
+        </button>
+      </span>
       {renderButton(
         "highlighter",
         "Highlighter",
@@ -475,11 +641,83 @@ export function InkPill({
               previous.y,
               width,
               height,
-              baseTopBoundary(fullscreenRef.current),
+              baseTopBoundary(fullscreenRef.current, toolbarVisibleRef.current),
             );
           });
         },
         <RotateIcon />,
+      )}
+      {penOpen && (
+        <div
+          ref={popoverRef}
+          className={`ink-pen-popover${vertical ? " ink-pen-popover--vertical" : ""}`}
+          role="dialog"
+          aria-label="Pen options"
+          style={{
+            left: `${penPos?.left ?? 0}px`,
+            top: `${penPos?.top ?? 0}px`,
+            visibility: penPos ? "visible" : "hidden",
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="ink-pen-row" role="group" aria-label="Pen type">
+            <button
+              type="button"
+              className="ink-pen-type"
+              aria-pressed={penOptions.type === "ballpoint"}
+              aria-label="Ballpoint"
+              title="Ballpoint (even width)"
+              onClick={() => onPenOptionsChange({ type: "ballpoint" })}
+            >
+              <BallpointIcon />
+            </button>
+            <button
+              type="button"
+              className="ink-pen-type"
+              aria-pressed={penOptions.type === "fountain"}
+              aria-label="Fountain"
+              title="Fountain (thinning)"
+              onClick={() => onPenOptionsChange({ type: "fountain" })}
+            >
+              <FountainIcon />
+            </button>
+          </div>
+          <div className="ink-pen-swatches" role="group" aria-label="Pen colour">
+            {PEN_COLORS.map((entry) => (
+              <button
+                key={entry.value}
+                type="button"
+                className="ink-pen-swatch"
+                title={entry.name}
+                aria-label={entry.name}
+                aria-pressed={penOptions.color === entry.value}
+                style={{ backgroundColor: entry.value }}
+                onClick={() => onPenOptionsChange({ color: entry.value })}
+              />
+            ))}
+          </div>
+          <div className="ink-pen-size">
+            <input
+              className="ink-pen-range"
+              type="range"
+              min={PEN_SIZE_MIN}
+              max={PEN_SIZE_MAX}
+              step={0.2}
+              value={penOptions.size}
+              aria-label="Pen size"
+              onChange={(e) => onPenOptionsChange({ size: Number(e.target.value) })}
+            />
+            <span
+              className="ink-pen-dot"
+              aria-hidden="true"
+              style={{
+                width: `${dotSize}px`,
+                height: `${dotSize}px`,
+                backgroundColor: penOptions.color,
+              }}
+            />
+          </div>
+        </div>
       )}
     </div>
   );

@@ -2,6 +2,15 @@
 // WebView2 keeps in the app's own profile directory, so choices survive a
 // restart.
 
+import {
+  DEFAULT_PEN_OPTIONS,
+  PEN_COLORS,
+  PEN_SIZE_MAX,
+  PEN_SIZE_MIN,
+  type PenOptions,
+  type PenType,
+} from "./ink";
+
 export type ThemeName = "dark" | "light";
 export type OpenMode = "fit-page" | "fit-width" | "zoom";
 
@@ -99,5 +108,42 @@ export function writeLastPage(path: string, page: number): void {
     window.localStorage.setItem(LAST_PAGE_KEY, JSON.stringify(map));
   } catch {
     // Storage unavailable: remembering the page is skipped for this session.
+  }
+}
+
+// Pen type, colour and size are shared by every tab and survive a restart.
+const PEN_OPTIONS_KEY = "cpdf.penOptions";
+
+function isPenType(value: unknown): value is PenType {
+  return value === "ballpoint" || value === "fountain";
+}
+
+export function loadPenOptions(): PenOptions {
+  try {
+    const raw = window.localStorage.getItem(PEN_OPTIONS_KEY);
+    if (!raw) return { ...DEFAULT_PEN_OPTIONS };
+    const parsed = JSON.parse(raw) as Partial<PenOptions>;
+    const color =
+      typeof parsed.color === "string" && PEN_COLORS.some((c) => c.value === parsed.color)
+        ? parsed.color
+        : DEFAULT_PEN_OPTIONS.color;
+    const size = Number(parsed.size);
+    return {
+      type: isPenType(parsed.type) ? parsed.type : DEFAULT_PEN_OPTIONS.type,
+      color,
+      size: Number.isFinite(size)
+        ? Math.min(PEN_SIZE_MAX, Math.max(PEN_SIZE_MIN, size))
+        : DEFAULT_PEN_OPTIONS.size,
+    };
+  } catch {
+    return { ...DEFAULT_PEN_OPTIONS };
+  }
+}
+
+export function savePenOptions(options: PenOptions): void {
+  try {
+    window.localStorage.setItem(PEN_OPTIONS_KEY, JSON.stringify(options));
+  } catch {
+    // Storage unavailable: the choice still applies to this session.
   }
 }

@@ -2,6 +2,35 @@ import { getStroke, type StrokeOptions } from "perfect-freehand";
 
 export type Tool = "pen" | "highlighter";
 
+/** Pen nib behaviour: ballpoint is uniform, fountain thins with speed. */
+export type PenType = "ballpoint" | "fountain";
+
+/** Pen look chosen in the pill popover; stored with every new stroke. */
+export type PenOptions = {
+  type: PenType;
+  color: string;
+  /** Width in the same units as PEN_SIZE (3.2 = the original pen). */
+  size: number;
+};
+
+export const PEN_COLORS: { name: string; value: string }[] = [
+  { name: "Black", value: "#111111" },
+  { name: "Blue", value: "#1f5fd6" },
+  { name: "Red", value: "#d42a2a" },
+  { name: "Green", value: "#1d8a3c" },
+  { name: "Purple", value: "#7a3cc4" },
+  { name: "Orange", value: "#e07a1f" },
+];
+
+export const PEN_SIZE_MIN = 1.2;
+export const PEN_SIZE_MAX = 9;
+
+export const DEFAULT_PEN_OPTIONS: PenOptions = {
+  type: "ballpoint",
+  color: PEN_COLORS[0].value,
+  size: 3.2,
+};
+
 /** Tool selected in the floating annotation pill. */
 export type AnnotationTool = "read" | Tool;
 
@@ -11,7 +40,12 @@ export type PagePoint = [number, number];
 export type Stroke = {
   tool: Tool;
   points: PagePoint[];
+  /** Pen only; missing means the original fountain pen in the ink colour. */
+  penType?: PenType;
+  color?: string;
+  size?: number;
 };
+
 
 export const INK_COLOR = "#111111";
 // Ink widths are tuned at a 680 CSS px page width. At any zoom the width is
@@ -61,12 +95,23 @@ export function clearCanvas(ctx: CanvasRenderingContext2D): void {
   ctx.restore();
 }
 
-export function buildPenPath(points: PagePoint[], pageWidthCss: number): Path2D | null {
+export function buildPenPath(
+  points: PagePoint[],
+  pageWidthCss: number,
+  penType: PenType = "fountain",
+  penSize: number = PEN_SIZE,
+): Path2D | null {
   if (points.length === 0 || pageWidthCss <= 0) return null;
   const scaled = points.map(([nx, ny]) => [nx * pageWidthCss, ny * pageWidthCss]);
+  // Ballpoint keeps one thickness for the whole stroke; fountain keeps the
+  // original pressure/velocity thinning.
+  const options: StrokeOptions =
+    penType === "ballpoint"
+      ? { ...PEN_OPTIONS, thinning: 0, simulatePressure: false, streamline: 0.7 }
+      : PEN_OPTIONS;
   const outline = getStroke(scaled, {
-    ...PEN_OPTIONS,
-    size: PEN_SIZE * (pageWidthCss / INK_REFERENCE_WIDTH),
+    ...options,
+    size: penSize * (pageWidthCss / INK_REFERENCE_WIDTH),
   });
   if (outline.length === 0) return null;
   return new Path2D(getSvgPathFromStroke(outline));

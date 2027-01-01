@@ -11,6 +11,7 @@ import {
 import {
   INK_COLOR,
   buildPenPath,
+  type PenOptions,
   clearCanvas,
   compositeHighlight,
   mappingFor,
@@ -100,6 +101,8 @@ type PageViewProps = {
   /** Plain text of the current selection, used for drag-and-drop out of the app. */
   selectionText?: string;
   tool: Tool;
+  /** Pen type, colour and size used by new strokes. */
+  penOptions: PenOptions;
   inkEnabled: boolean;
   inkVersion: number;
   strokesByPageRef: RefLike<Map<number, Stroke[]>>;
@@ -145,6 +148,7 @@ function PageViewComponent({
   onOpenLink,
   selectionText,
   tool,
+  penOptions,
   inkEnabled,
   inkVersion,
   strokesByPageRef,
@@ -192,9 +196,9 @@ function PageViewComponent({
     const scratchCtx = scratchCtxRef.current;
     for (const stroke of strokes) {
       if (stroke.tool === "pen") {
-        const path = buildPenPath(stroke.points, width);
+        const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
         if (path) {
-          ctx.fillStyle = INK_COLOR;
+          ctx.fillStyle = stroke.color ?? INK_COLOR;
           ctx.fill(path);
         }
       } else if (scratch && scratchCtx) {
@@ -216,9 +220,9 @@ function PageViewComponent({
     if (!stroke || stroke.points.length === 0) return;
 
     if (stroke.tool === "pen") {
-      const path = buildPenPath(stroke.points, width);
+      const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
       if (!path) return;
-      ctx.fillStyle = INK_COLOR;
+      ctx.fillStyle = stroke.color ?? INK_COLOR;
       ctx.fill(path);
     } else {
       const scratch = scratchCanvasRef.current;
@@ -682,6 +686,9 @@ function PageViewComponent({
     currentStrokeRef.current = {
       tool,
       points: [pointFromEvent(e, mapping)],
+      ...(tool === "pen"
+        ? { penType: penOptions.type, color: penOptions.color, size: penOptions.size }
+        : {}),
     };
     drawingRef.current = true;
     try {

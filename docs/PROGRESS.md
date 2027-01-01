@@ -1538,3 +1538,71 @@
     scroll is native, not app code (the auto-scroll frame counter stayed
     flat), and it stops on release.
 - Problems/questions: none.
+## Step 21 - F11 hover dwell, pen options popover, pill top boundary (2027-01-02)
+
+- Fullscreen hover dwell (`src/App.tsx`):
+  - The top bars no longer appear as soon as the pointer touches the top strip.
+    The pointer must rest inside the 24 px strip for 800 ms; with Pen or
+    Highlighter active the dwell is 1200 ms. Leaving the strip, pressing any
+    mouse button, dragging the pill or losing focus cancels a pending reveal.
+  - While any pointer button is held (drawing or drag-selecting) the chrome is
+    never revealed, even if the pointer sits at the very top edge.
+  - `DocViewer` reports the active tab's tool to the window through a new
+    `onToolChange` prop, so the dwell follows the real tool of the active tab.
+- Pen options popover (`src/InkPill.tsx`, `src/ink.ts`, `src/settings.ts`):
+  - A small tick on the Pen button (or a double-click on Pen) opens a compact
+    card beside the pill: two pen types (Ballpoint, the new default, and
+    Fountain, the previous thinning feel), six 18x18 colour swatches (black,
+    blue, red, green, purple, orange) and a size slider with a live dot
+    preview. The Pen icon itself is filled with the current colour.
+  - The card is measured after opening and placed beside the pill; it flips
+    left/right for the vertical orientation and above/below for the horizontal
+    one so it always stays on screen.
+  - It closes on an outside click or Esc; Esc is handled before Read-only /
+    fullscreen so it only closes the card. Switching away from Pen also closes
+    it.
+  - New strokes carry `penType`, `color` and `size`; existing strokes keep the
+    values they were drawn with (missing fields fall back to the original
+    fountain pen in black at size 3.2). Choices are stored under
+    `cpdf.penOptions` and shared by every tab.
+- Pill top boundary (`src/InkPill.tsx`):
+  - Outside fullscreen the pill's top boundary now follows the real top bar:
+    with the toolbar auto-hidden it stops at the tab bar's bottom edge (38 px),
+    when the toolbar is revealed it moves below the full bar (82 px), and it
+    follows the bar up and down while it is parked flush against it. A pinned
+    toolbar keeps the lower boundary. Fullscreen behaves as before (0 / 82).
+- Test:
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 296 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+  - Live CDP tests (`Input.dispatchMouseEvent`, human pacing, 1232x778,
+    `Reference 3.pdf`, page 20, Fit page):
+    - Read-only dwell: hidden at 350 ms after entering the top strip, revealed
+      by 1000 ms. Drawing tools (Pen active): hidden at 1000 ms, revealed by
+      1400 ms. Moving away at 400 ms kept it hidden. Holding the button at the
+      top edge for 1600 ms never revealed the bars; after release the reveal
+      ran again on the next hover.
+    - Popover: the tick opened it at (695, 127) sized 196x105, fully inside the
+      window, with 6 swatches and Ballpoint/ Fountain buttons (Ballpoint
+      pressed by default). Choosing Blue + Fountain + size 6 changed the live
+      dot from 6.8 to 12.2 px and stored
+      `{"type":"fountain","color":"#1f5fd6","size":6}`. Esc closed the card and
+      kept Pen active. Double-click on Pen reopened it; a click outside closed
+      it. Vertical pill at the right edge flipped the card to the pill's left
+      (x 982, inside); horizontal pill at the bottom flipped it above
+      (pill top 742, card top 630); both stayed on screen.
+    - Drawing: a blue fountain stroke (1242 coloured canvas pixels) stayed
+      unchanged after a red ballpoint stroke was added (1843 pixels) on the
+      same page, so new choices apply immediately and old strokes are kept.
+      After a reload the card still showed red/ballpoint/size 6 and the Pen
+      icon was filled `#d42a2a`.
+    - Pill boundary: toolbar hidden -> pill top 38; hover the 38-48 px strip ->
+      toolbar open and pill top 82; move away -> 38; hover again -> 82. With
+      the toolbar pinned, scrolling away kept 82; unpinning and moving away
+      returned it to 38.
+- Problems/questions:
+  - The popover initially rendered off-screen because the pill's
+    `backdrop-filter` makes it the containing block for fixed children; it is
+    now positioned relative to the pill with screen-space clamping.
+  - Handover state: light theme, only `Reference 3.pdf`, page 20/1166 at Fit
+    page, windowed, Read-only mini-pill at (1176, 98), no selection, drawing
+    off, pen options reset to the defaults (black ballpoint, size 3.2).
