@@ -1,9 +1,11 @@
 import {
   memo,
   useCallback,
+  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
@@ -81,6 +83,11 @@ export type PageRegion = {
 };
 
 type RefLike<T> = { current: T };
+
+type SelectionDrag =
+  | { mode: "char"; anchor: number }
+  | { mode: "word"; anchorFrom: number; anchorTo: number }
+  | { mode: "paragraph"; anchorFrom: number; anchorTo: number };
 
 type PageViewProps = {
   pageIndex: number;
@@ -326,26 +333,45 @@ function PageViewComponent({
   // rotation and page view: the boxes are normalized page coordinates, exactly
   // like the find highlights. Only active while annotation is off.
   const chars = text?.chars ?? [];
-  const selectionAnchorRef = useRef<number | null>(null);
-  const selectingRef = useRef(false);
-  /** Where the current text-layer press started, to tell a click from a drag. */
+  const dragRef = useRef<SelectionDrag | null>(null);
+  /** A single press that has not moved yet: it selects nothing until it drags. */
+  const pendingRef = useRef<{ x: number; y: number; index: number } | null>(null);
+  /** Character index a Shift+click extends from; kept after the mouse is up. */
+  const extendAnchorRef = useRef<number | null>(null);
+  /** Where the current text-layer/selection press started, to tell a click from a drag. */
   const downPointRef = useRef<{ x: number; y: number } | null>(null);
   /** True while the selection is being dragged out, so the trailing click is ignored. */
   const dragOutRef = useRef(false);
+  const shiftClickRef = useRef(false);
+  const suppressHighlightClickRef = useRef(false);
+  const [linkTip, setLinkTip] = useState<{ x: number; y: number } | null>(null);
+  const hoverRef = useRef<{
+    el: HTMLElement;
+    link: PageLinkBox;
+    baseCursor: "text" | "default";
+  } | null>(null);
+
+  /** Distance the pointer must travel before a press becomes a drag. */
+  const MOVE_SLOP = 4;
 
   // The text layer sits above the link boxes (so dragging over a TOC line
   // selects text), which means link clicks are resolved here: a press that
   // does not move is a link click, anything longer is a text selection.
+  // Only real destinations count as links; PDFs also contain annotation boxes
+  // with no usable target, and those should behave like plain page text.
+  const activeLinks = useMemo(
+    () => (links ?? []).filter((link) => !!link.url || typeof link.page === "number"),
+    [links],
+  );
   const linkAt = useCallback(
     (nx: number, ny: number): PageLinkBox | null => {
-      if (!links) return null;
-      for (const link of links) {
+      for (const link of activeLinks) {
         const [x, y, w, h] = link.rect;
         if (nx >= x && nx <= x + w && ny >= y && ny <= y + h) return link;
       }
       return null;
     },
-    [links],
+    [activeLinks],
   );
 
   const pagePointFrom = useCallback(
@@ -419,6 +445,29 @@ function PageViewComponent({
   );
 
   /**
+   * Whole word at a character index. If the pointer is on whitespace, use the
+   * nearest word on that line so word-by-word dragging never selects just a
+   * space or half a word.
+   */
+  const wordRangeNear = useCallback(
+    (index: number): [number, number] => {
+      if (index < 0 || index >= chars.length) return [index, index];
+      const isSpace = (at: number) => /^\s$/.test(chars[at].ch);
+      if (!isSpace(index)) return wordRange(index);
+      const line = chars[index].rect[1];
+      const sameLine = (at: number) => Math.abs(chars[at].rect[1] - line) < 0.01;
+      let next = index + 1;
+      while (next < chars.length && sameLine(next) && isSpace(next)) next++;
+      if (next < chars.length && sameLine(next)) return wordRange(next);
+      let previous = index - 1;
+      while (previous >= 0 && sameLine(previous) && isSpace(previous)) previous--;
+      if (previous >= 0 && sameLine(previous)) return wordRange(previous);
+      return wordRange(index);
+    },
+    [chars, wordRange],
+  );
+
+  /**
    * Lines of this page as index ranges, in reading order. Used by triple-click
    * to grow a selection into the whole paragraph (a contiguous text block).
    */
@@ -485,36 +534,92 @@ function PageViewComponent({
     [lineRanges],
   );
 
-  // Our own double/triple-click detection. WebView2 does not reliably report
-  // detail >= 2 on pointerdown for a real mouse (a real double click arrives as
-  // two presses with detail 1), so the click count is derived from time and
-  // position instead: same spot within 500 ms.
-  const clickRef = useRef({ at: 0, x: 0, y: 0, count: 0 });
+  // Our own multi-click counter. WebView2 does not reliably report detail >= 2
+  // on pointerdown for a real mouse, so the count comes from timing and
+  // position: the next press must land within 350 ms and within 4 px of the
+  // previous one. Any press that moves (a drag) resets the chain, and so does
+  // the click that completes a triple click.
+  const clickRef = useRef({ at: Number.NEGATIVE_INFINITY, x: 0, y: 0, count: 0 });
   const clickCountRef = useRef(1);
 
-  function trackClick(e: ReactPointerEvent<HTMLDivElement> | ReactPointerEvent): number {
-    const now = performance.now();
-    const last = clickRef.current;
-    const samePlace = Math.hypot(e.clientX - last.x, e.clientY - last.y) <= 5;
-    const soon = now - last.at <= 500;
-    const count = soon && samePlace ? Math.min(last.count + 1, 3) : 1;
-    clickRef.current = { at: now, x: e.clientX, y: e.clientY, count };
-    clickCountRef.current = Math.max(count, e.detail >= 2 ? Math.min(e.detail, 3) : 1);
-    return clickCountRef.current;
+  function resetClickSequence(): void {
+    clickRef.current = { at: Number.NEGATIVE_INFINITY, x: 0, y: 0, count: 0 };
+    clickCountRef.current = 1;
   }
 
-  /** Word (2 clicks) / paragraph (3 clicks) selection at a client point. */
-  function selectWordOrParagraph(clientX: number, clientY: number): boolean {
-    const point = pagePointFrom({ clientX, clientY });
-    if (!point) return false;
-    const index = charIndexAt(point[0], point[1]);
-    if (index < 0) return false;
-    const [from, to] =
-      clickCountRef.current >= 3 ? paragraphRange(index) : wordRange(index);
-    selectingRef.current = false;
-    selectionAnchorRef.current = null;
+  function trackClick(e: ReactPointerEvent<HTMLDivElement>): void {
+    if (inkEnabled) {
+      resetClickSequence();
+      return;
+    }
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    const now = performance.now();
+    const last = clickRef.current;
+    const samePlace = Math.hypot(e.clientX - last.x, e.clientY - last.y) <= 4;
+    const soon = now - last.at <= 350;
+    const count = soon && samePlace ? Math.min(last.count + 1, 3) : 1;
+    clickRef.current = { at: now, x: e.clientX, y: e.clientY, count };
+    clickCountRef.current = count;
+  }
+
+  function capturePointer(target: HTMLElement, pointerId: number): void {
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      // Selection still works while the pointer stays on this page.
+    }
+  }
+
+  function startBlockSelection(mode: "word" | "paragraph", index: number): void {
+    const [from, to] = mode === "paragraph" ? paragraphRange(index) : wordRangeNear(index);
+    extendAnchorRef.current = from;
     onSelectionChange?.(pageIndex, from, to);
-    return true;
+    dragRef.current = { mode, anchorFrom: from, anchorTo: to };
+  }
+
+  function extendBlockSelection(
+    drag: Extract<SelectionDrag, { mode: "word" | "paragraph" }>,
+    index: number,
+  ): void {
+    const [from, to] = drag.mode === "paragraph" ? paragraphRange(index) : wordRangeNear(index);
+    onSelectionChange?.(pageIndex, Math.min(drag.anchorFrom, from), Math.max(drag.anchorTo, to));
+  }
+
+  function updateLinkHover(
+    e: { clientX: number; clientY: number; ctrlKey: boolean; metaKey: boolean },
+    link: PageLinkBox | null,
+    el: HTMLElement,
+    baseCursor: "text" | "default",
+  ): void {
+    const withCtrl = e.ctrlKey || e.metaKey;
+    const cursor = link ? (withCtrl ? "pointer" : "text") : baseCursor;
+    if (el.style.cursor !== cursor) el.style.cursor = cursor;
+    if (!link) {
+      if (hoverRef.current) {
+        hoverRef.current = null;
+        setLinkTip(null);
+      }
+      return;
+    }
+    const previous = hoverRef.current;
+    if (previous && previous.el === el && previous.link === link) return;
+    hoverRef.current = { el, link, baseCursor };
+    const frame = frameRef.current;
+    if (!frame) return;
+    const rect = frame.getBoundingClientRect();
+    const maxX = Math.max(4, rect.width - 210);
+    setLinkTip({
+      x: Math.min(Math.max(4, e.clientX - rect.left + 14), maxX),
+      y: e.clientY - rect.top + 18,
+    });
+  }
+
+  function clearLinkHover(el: HTMLElement, baseCursor: "text" | "default"): void {
+    el.style.cursor = baseCursor;
+    if (hoverRef.current) {
+      hoverRef.current = null;
+      setLinkTip(null);
+    }
   }
 
   function handleTextPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
@@ -523,78 +628,175 @@ function PageViewComponent({
     e.preventDefault();
     downPointRef.current = { x: e.clientX, y: e.clientY };
     const point = pagePointFrom(e);
-    if (!point) return;
-    const index = charIndexAt(point[0], point[1]);
-    if (clickCountRef.current >= 2) {
-      if (index >= 0) selectWordOrParagraph(e.clientX, e.clientY);
+    const index = point ? charIndexAt(point[0], point[1]) : -1;
+    const count = clickCountRef.current;
+
+    // Ctrl+click is reserved for links (resolved on pointer up).
+    if (e.ctrlKey || e.metaKey) {
+      dragRef.current = null;
+      pendingRef.current = null;
       return;
     }
-    if (index < 0) {
+
+    // Shift+click extends an existing selection from its anchor.
+    if (e.shiftKey && selection && index >= 0) {
+      const anchor = extendAnchorRef.current ?? selection.from;
+      extendAnchorRef.current = anchor;
+      onSelectionChange?.(pageIndex, anchor, index);
+      dragRef.current = null;
+      pendingRef.current = null;
+      shiftClickRef.current = true;
+      capturePointer(e.currentTarget, e.pointerId);
+      return;
+    }
+
+    if (count >= 2) {
+      if (index < 0) return;
+      startBlockSelection(count >= 3 ? "paragraph" : "word", index);
+      capturePointer(e.currentTarget, e.pointerId);
+      return;
+    }
+
+    // Single press: select nothing until the pointer actually moves, so a
+    // plain click never leaves a stray character selected.
+    dragRef.current = null;
+    if (index >= 0) {
+      pendingRef.current = { x: e.clientX, y: e.clientY, index };
+      capturePointer(e.currentTarget, e.pointerId);
+    } else {
+      pendingRef.current = null;
       onSelectionClear?.();
-      return;
-    }
-    selectingRef.current = true;
-    selectionAnchorRef.current = index;
-    onSelectionChange?.(pageIndex, index, index);
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      // Selection still works while the pointer stays on this page.
     }
   }
 
   function handleTextPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
-    const point = pagePointFrom(e);
-    if (!point) return;
-    if (!selectingRef.current || selectionAnchorRef.current === null) {
-      // Hover: the text layer is above the link boxes, so it has to show the
-      // link cursor itself.
-      const next = linkAt(point[0], point[1]) ? "pointer" : "text";
-      if (e.currentTarget.style.cursor !== next) {
-        e.currentTarget.style.cursor = next;
+    const down = downPointRef.current;
+    if (down) {
+      if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > MOVE_SLOP) {
+        // Moving the press turns it into a drag, which ends the click chain.
+        resetClickSequence();
+        const pending = pendingRef.current;
+        if (pending) {
+          pendingRef.current = null;
+          dragRef.current = { mode: "char", anchor: pending.index };
+          extendAnchorRef.current = pending.index;
+        }
+      }
+    }
+    const drag = dragRef.current;
+    if (down && drag) {
+      const point = pagePointFrom(e);
+      const index = point ? charIndexAt(point[0], point[1]) : -1;
+      if (index >= 0) {
+        if (drag.mode === "char") {
+          onSelectionChange?.(pageIndex, drag.anchor, index);
+        } else {
+          extendBlockSelection(drag, index);
+        }
       }
       return;
     }
-    const index = charIndexAt(point[0], point[1]);
-    if (index < 0) return;
-    onSelectionChange?.(pageIndex, selectionAnchorRef.current, index);
+    if (down) return;
+    // Hover: the text layer sits above the link boxes, so it resolves the link
+    // under the pointer itself for the cursor and tooltip.
+    const point = pagePointFrom(e);
+    if (!point) return;
+    updateLinkHover(e, linkAt(point[0], point[1]), e.currentTarget, "text");
   }
 
   function handleTextPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
     const down = downPointRef.current;
     downPointRef.current = null;
-    const wasSelecting = selectingRef.current;
-    selectingRef.current = false;
-    selectionAnchorRef.current = null;
-    if (wasSelecting) {
-      try {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      } catch {
-        // Ignore a capture that was already released.
+    const drag = dragRef.current;
+    dragRef.current = null;
+    pendingRef.current = null;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
       }
+    } catch {
+      // Ignore a capture that was already released.
     }
-    const moved = down ? Math.hypot(e.clientX - down.x, e.clientY - down.y) : 0;
-    // A plain click is not a selection: it clears, exactly like clicking empty
-    // paper. Also keeps the highlight out of the way of the next click of a
-    // double/triple click.
-    if (wasSelecting && clickRef.current.count === 1 && moved < 4) {
-      onSelectionClear?.();
+    if (suppressHighlightClickRef.current) {
+      // The click event fires right after pointerup; clear the guard after it.
+      window.setTimeout(() => {
+        suppressHighlightClickRef.current = false;
+      }, 0);
+    }
+    if (shiftClickRef.current) {
+      shiftClickRef.current = false;
+      resetClickSequence();
       return;
     }
-    // A single click that did not move follows the link under the pointer;
-    // every drag or double/triple click stays a text selection. A link box can
-    // cover page area without characters, so this runs even when no character
-    // was under the press.
-    if (!down || clickRef.current.count > 1) return;
-    if (Math.hypot(e.clientX - down.x, e.clientY - down.y) >= 4) return;
+    const moved = down ? Math.hypot(e.clientX - down.x, e.clientY - down.y) : 0;
+    if (moved > MOVE_SLOP) {
+      resetClickSequence();
+      return;
+    }
     const point = pagePointFrom(e);
     const link = point ? linkAt(point[0], point[1]) : null;
-    if (!link) return;
-    onSelectionClear?.();
-    onOpenLink?.(link);
+    // Links only open with Ctrl held; a plain click never follows a link.
+    if ((e.ctrlKey || e.metaKey) && link) {
+      resetClickSequence();
+      onSelectionClear?.();
+      onOpenLink?.(link);
+      return;
+    }
+    // The click that completes a triple click ends the chain.
+    if (clickCountRef.current >= 3) {
+      resetClickSequence();
+      return;
+    }
+    if (drag !== null) {
+      // A word or paragraph press with fewer than three clicks keeps its
+      // selection so the next click can still complete a triple click.
+      return;
+    }
+    // A plain single click selects nothing and clears an old selection.
+    if (clickCountRef.current === 1) {
+      onSelectionClear?.();
+    }
   }
+
+  function handleTextPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    downPointRef.current = null;
+    dragRef.current = null;
+    pendingRef.current = null;
+    shiftClickRef.current = false;
+    suppressHighlightClickRef.current = false;
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore a capture that was already released.
+    }
+    resetClickSequence();
+  }
+
+  // Ctrl key pressed or released while the pointer rests on a link: switch
+  // between the I-beam and the hand without waiting for the next mouse move.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Control" && event.key !== "Meta") return;
+      const hover = hoverRef.current;
+      if (!hover) return;
+      hover.el.style.cursor =
+        event.type === "keydown" ? "pointer" : hover.baseCursor;
+    };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("keyup", onKey, true);
+    return () => {
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("keyup", onKey, true);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!inkEnabled) return;
+    hoverRef.current = null;
+    setLinkTip(null);
+  }, [inkEnabled]);
 
   // Merge selected characters into one box per line run so highlighting is
   // cheap even for a whole page.
@@ -802,15 +1004,56 @@ function PageViewComponent({
                 // text, while a click without movement clears the selection.
                 draggable={!!selectionText}
                 onPointerDown={(e) => {
+                  if (e.pointerType === "mouse" && e.button !== 0) return;
+                  // Shift+click on the highlight extends the selection too.
+                  if (e.shiftKey && selection) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const point = pagePointFrom(e);
+                    const index = point ? charIndexAt(point[0], point[1]) : -1;
+                    if (index >= 0) {
+                      const anchor = extendAnchorRef.current ?? selection.from;
+                      extendAnchorRef.current = anchor;
+                      onSelectionChange?.(pageIndex, anchor, index);
+                      suppressHighlightClickRef.current = true;
+                      shiftClickRef.current = true;
+                      capturePointer(e.currentTarget, e.pointerId);
+                    }
+                    return;
+                  }
                   // A second/third press on a highlight is a word or paragraph
-                  // click, not the start of a drag.
+                  // press (which can turn into a word/paragraph drag), not the
+                  // start of dragging the text out.
                   if (clickCountRef.current < 2) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  selectWordOrParagraph(e.clientX, e.clientY);
+                  const point = pagePointFrom(e);
+                  const index = point ? charIndexAt(point[0], point[1]) : -1;
+                  if (index < 0) return;
+                  suppressHighlightClickRef.current = true;
+                  downPointRef.current = { x: e.clientX, y: e.clientY };
+                  startBlockSelection(
+                    clickCountRef.current >= 3 ? "paragraph" : "word",
+                    index,
+                  );
+                  capturePointer(e.currentTarget, e.pointerId);
+                }}
+                onPointerMove={(e) => {
+                  if (dragRef.current) handleTextPointerMove(e);
+                }}
+                onPointerUp={(e) => {
+                  if (dragRef.current || downPointRef.current || shiftClickRef.current) {
+                    handleTextPointerUp(e);
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  if (dragRef.current || downPointRef.current || shiftClickRef.current) {
+                    handleTextPointerCancel(e);
+                  }
                 }}
                 onDragStart={(e) => {
                   if (!selectionText) return;
+                  resetClickSequence();
                   e.dataTransfer.setData("text/plain", selectionText);
                   e.dataTransfer.effectAllowed = "copy";
                   dragOutRef.current = true;
@@ -829,11 +1072,14 @@ function PageViewComponent({
                     dragOutRef.current = false;
                   }, 0);
                 }}
-                onClick={(e) => {
+                onClick={() => {
                   // A plain click clears the selection; the click that ends a
-                  // double/triple click must not throw away the word or
-                  // paragraph selection it just made.
-                  if (dragOutRef.current || e.detail > 1) return;
+                  // word/paragraph press handled above must not clear it.
+                  if (suppressHighlightClickRef.current) {
+                    suppressHighlightClickRef.current = false;
+                    return;
+                  }
+                  if (dragOutRef.current) return;
                   onSelectionClear?.();
                 }}
                 style={{
@@ -855,15 +1101,17 @@ function PageViewComponent({
             aria-hidden="true"
             style={{
               pointerEvents: inkEnabled || chars.length === 0 ? "none" : "auto",
-              cursor: chars.length > 0 ? "text" : "default",
             }}
             onPointerDown={handleTextPointerDown}
             onPointerMove={handleTextPointerMove}
             onPointerUp={handleTextPointerUp}
-            onPointerCancel={handleTextPointerUp}
+            onPointerCancel={handleTextPointerCancel}
+            onPointerLeave={(e) => {
+              if (!dragRef.current) clearLinkHover(e.currentTarget, "text");
+            }}
           />
         )}
-        {links && links.length > 0 && (
+        {activeLinks.length > 0 && (
           <div
             className="link-layer"
             // Invisible link boxes only take the pointer where there is no
@@ -873,14 +1121,20 @@ function PageViewComponent({
             style={{
               pointerEvents: inkEnabled || chars.length > 0 ? "none" : "auto",
             }}
+            onPointerMove={(e) => {
+              const point = pagePointFrom(e);
+              const link = point ? linkAt(point[0], point[1]) : null;
+              updateLinkHover(e, link, e.currentTarget, "default");
+            }}
+            onPointerLeave={(e) => clearLinkHover(e.currentTarget, "default")}
           >
-            {links.map((link, index) => (
+            {activeLinks.map((link, index) => (
               <div
                 key={index}
                 className="page-link"
                 role="link"
                 tabIndex={-1}
-                title={link.url ?? `Go to page ${(link.page ?? 0) + 1}`}
+                aria-label={link.url ?? `Go to page ${(link.page ?? 0) + 1}`}
                 style={{
                   left: `${link.rect[0] * 100}%`,
                   top: `${link.rect[1] * 100}%`,
@@ -889,13 +1143,22 @@ function PageViewComponent({
                 }}
                 onClick={(e) => {
                   e.preventDefault();
-                  onOpenLink?.(link);
+                  if (e.ctrlKey || e.metaKey) onOpenLink?.(link);
                 }}
               />
             ))}
           </div>
         )}
       </div>
+      {linkTip && (
+        <div
+          className="link-tooltip"
+          role="tooltip"
+          style={{ left: `${linkTip.x}px`, top: `${linkTip.y}px` }}
+        >
+          Ctrl+click to enter the link
+        </div>
+      )}
     </div>
   );
 }

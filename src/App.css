@@ -588,17 +588,33 @@ body {
   position: absolute;
   inset: 0;
   touch-action: none;
+  cursor: text;
 }
 
 .link-layer {
   position: absolute;
   inset: 0;
+  cursor: default;
 }
 
 .page-link {
   position: absolute;
-  cursor: pointer;
+  cursor: inherit;
   border-radius: 2px;
+}
+
+/* Shown while the pointer is over a link: links only open with Ctrl. */
+.link-tooltip {
+  position: absolute;
+  z-index: 6;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background-color: rgba(20, 20, 20, 0.94);
+  color: #ffffff;
+  font: 500 12px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
 
 .page-link:hover {

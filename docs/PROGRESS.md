@@ -1005,3 +1005,98 @@
     logging were added. The app is left open in front in the **light** theme with
     `Reference 3.pdf` page 20 at Fit page 93%, annotation off, toolbar pinned, and
     the moon/sun and gear buttons ready to try.
+
+## Step 16 - Click timing, word/paragraph drag, Shift+click, Ctrl+click links, theme restart (2027-01-02)
+
+- Status: Done for all five items
+- What changed (`src/PageView.tsx`, `src/App.css`):
+  - **1. Tighter click counter**: replaced the 500 ms / 5 px chain with 350 ms /
+    4 px and stopped reading `event.detail`. A press that moves (a drag), the click
+    that completes a triple click, a link follow, a Shift+click and drawing mode all
+    reset the chain. A single click alone selects nothing now: pointerdown only arms
+    a pending press, the selection starts on pointer move past 4 px, and pointerup
+    without movement clears any old selection.
+  - **2. Word-by-word and paragraph-by-paragraph drag**: a double-click press
+    selects the whole word at once; dragging while held extends the selection as the
+    union of the anchor word and the word under the pointer (whitespace snaps to the
+    nearest word on the same line, forward or backward). A triple-click press selects
+    the paragraph block; dragging extends it by whole paragraph blocks (union of the
+    anchor block and the block under the pointer). Pressing and dragging on an
+    existing highlight with 2+ clicks also starts block selection via pointer
+    capture; single-click highlight drag-out (Step 15) still works.
+  - **3. Shift+click**: Shift+click extends an existing selection from its anchor to
+    the clicked character, forward or backward, on both the text layer and the
+    selection highlights. The anchor is the character where a drag started, or the
+    start of a word/paragraph selection, and is kept across repeated Shift+clicks.
+  - **4. Ctrl+click links**: links are followed only on Ctrl+click (or Cmd+click);
+    a plain click does nothing (it only clears the selection). Hovering a link shows
+    the tooltip `Ctrl+click to enter the link`; the cursor over a link becomes the
+    pointer only while Ctrl/Meta is held and switches back to the I-beam when the
+    key is released, even without moving the mouse. Elsewhere it is the I-beam on
+    text and the default arrow on the link layer. Link annotations with no URL and
+    no page number ("dead links", present on Reference 3 pages 8-17) are filtered
+    out so they no longer show a tooltip, pointer cursor or swallow clicks.
+  - **5. Theme persistence across a real restart**: no code change needed; verified
+    end to end (see Test).
+- Test: `npx tsc --noEmit` clean; `npm run build` pass (30 modules, 249 ms);
+  `cargo test`: 6 passed, 0 failed, 4 ignored. Mouse work used CDP
+  `Input.dispatchMouseEvent` with human pacing (25-32 ms presses, 150-185 ms between
+  multi-click presses, 12-25 ms between drag moves), annotation off, `Reference 3.pdf`
+  page 20 at Fit page 91% unless noted.
+  - **Click counter**: single click -> 0 boxes during press and after release. Slow
+    double click (second press 400+ ms later) -> 0 boxes, slow third -> 0 boxes. Two
+    clicks 150 ms apart but 12 px apart -> 0 boxes. Real double click -> 1 box,
+    `magnetic` (chars 30-37). Triple click -> 3 boxes, chars 0-86; a quick 4th click
+    cleared to 0 boxes. Press, drag 48 px and release, then click the same start
+    point quickly -> the word selection stayed (1 box, 56 px wide) during and after
+    the press instead of becoming a paragraph, and the release of that single click
+    cleared to 0 boxes.
+  - **Word drag**: press on `magnetic` (30-37, 1 box), drag to `electron` -> chars
+    30-59, `magnetic force on the electron`, 1 box, matching while held and after
+    release. Backward: press on `electron` (52-59), drag to `magnetic` -> same
+    30-59 range and text, 1 box, hold and after release matched.
+  - **Paragraph drag**: triple-click press on block 284-552; dragging to the next
+    block 553-566 gave 284-566 (the expected union), 13 highlight boxes, matching
+    during hold and after release.
+  - **Shift+click**: after double-clicking `magnetic` (30-37), Shift+click on char 52
+    -> 30-52 `magnetic force on the e`; Shift+click on char 24 (before the anchor)
+    -> 24-30 `ating m`, so the anchor stayed at 30. Shift+click on an existing
+    highlight near its end also extended (1 box, 27 px wide).
+  - **Drag-out still works**: with a word selected, intercepting the native drag
+    still delivered `text/plain` = `magnetic`.
+  - **Links on page 16** (internal link to page 8, rect
+    [0.82587254, 0.87264645, 0.094986916, 0.02140832]): plain hover -> tooltip
+    `Ctrl+click to enter the link`, cursor `text`; Ctrl hover -> same tooltip, cursor
+    `pointer`; pressing/releasing Ctrl without moving the mouse -> pointer, then
+    `text`; moving away -> no tooltip, cursor `text` (the dead-link area no longer
+    shows anything). Plain click stayed on page 16; Ctrl+click navigated to page 8.
+  - **External link**: `1-s2.0-S2590291125008101-main.pdf` page 1 has an external
+    link `https://orcid.org/0000-0001-6882-0177`. Plain hover gave the tooltip with
+    cursor `text`, Ctrl hover gave the tooltip with cursor `pointer`; plain click
+    did not open anything; Ctrl+click opened the URL in the system default browser
+    (see Problems). The test tab was closed and its entry removed from
+    `cpdf.lastPageByFile`.
+  - **Theme across full restart**: set Light (`cpdf.settings` theme `light`, body
+    rgb(243,243,243)), killed the `custom-pdf.exe` process, restarted
+    `npm run tauri dev`: before opening any file the app came up Light with body
+    rgb(243,243,243). Set Dark, killed and restarted again: before opening any file
+    it came up Dark with body rgb(43,43,43), and opening Reference 3 restored page
+    20. Then set back to Light. The Settings panel showed the active theme after
+    each change.
+- Problems/questions:
+  - The external-link automation could not intercept Tauri IPC: `window.__TAURI_INTERNALS__.invoke`
+    and `postMessage` are non-writable/non-configurable in this build, so the
+    temporary JS stub had no effect and the Ctrl+click really opened the ORCID URL
+    in the default browser (a new Chrome process appeared at that moment). Nothing
+    broke, but an ORCID page from the test may still be open in the browser.
+  - Annotations without a URL or page number are now ignored as links everywhere.
+    All 27 real links in Reference 3 are internal and unaffected; this just stops
+    empty annotation boxes from behaving like links.
+  - Triple-click paragraph blocks still use the Step 15 line-pitch heuristic (no
+    change); scanned pages with uniform line pitch select the whole block.
+  - The restart opened the window at a slightly different size, so Fit page is 91%
+    now instead of 93%.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or
+    logging were added. The app is left open in front in the **light** theme with
+    `Reference 3.pdf` page 20 at Fit page 91%, annotation off, toolbar pinned, only
+    Reference 3 open, no selection or tooltip.
