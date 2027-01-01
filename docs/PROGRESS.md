@@ -1481,3 +1481,60 @@
     drawing off, no selection/tooltip/Find bar, windowed (no F11);
     `cpdf.inkPill` default and remembered pages restored (`dr.pdf` 24,
     `Reference 3.pdf` 20).
+## Urgent fix - Stuck edge auto-scroll and headings in drag selection (2027-01-02)
+
+- Problem: while drag-selecting across pages, edge auto-scroll kept scrolling
+  after the mouse was released, and headings/captions that sit between the
+  anchor and the pointer were sometimes not selected.
+- Cause:
+  - Edge auto-scroll lived in the page where the drag started. That page's
+    text layer was gated by `mountCanvas`, so it unmounted as soon as
+    auto-scroll pushed it out of view; pointer capture was lost and the
+    animation loop kept running with no way to stop it.
+  - Selection used raw PDFium character indexes. PDFium does not always
+    extract text in visual order (captions and some headings come last), so
+    an index range missed lines that are visually inside the drag.
+- Changes:
+  - `src/DocViewer.tsx`: edge auto-scroll (zone/speed constants, RAF loop and
+    pointer state) moved out of `PageView` into `DocViewer`, so its lifetime
+    follows the whole selection drag. Added window-level `pointerup`,
+    `pointercancel`, `blur` and `Esc` guards that stop the loop and clear the
+    drag state even when pointer capture is lost. Selection highlighting and
+    copying now go through the visual-line helpers; `clearSelection`,
+    `beginTextSelection` and `extendSelectionTo` also stop the loop.
+  - `src/PageView.tsx`: removed the local auto-scroll loop; the text layer is
+    now rendered for every live page that has text instead of only the pages
+    that mount their canvas, so the start page keeps pointer capture while it
+    scrolls offscreen. Selection highlights are built per visual line run
+    from a list of selected character indexes.
+  - `src/textLayout.ts`: text analysis now exposes visual lines (`lines`,
+    `lineForIndex`) sorted top-to-bottom, plus `pageSelectionIndices` and
+    `selectedPageText`, which include every complete visual line between the
+    anchor and the pointer in reading order.
+- Test:
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 298 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+  - Live CDP tests on the running app with `Reference 3.pdf`, page 20,
+    Fit page (window 1232x778):
+    - Cross-page char drag from page 20 into page 21 with edge auto-scroll
+      (604 px scrolled while held): after release the scroll position stayed
+      at 14834.67 through 10 samples over 2 s (drift 0), the start page kept
+      40 highlight boxes and the next page 26, and Ctrl+C copied 57 lines
+      including the `Mass of Electron` heading and the late-extracted
+      `Milikan's apparatus` caption.
+    - Single-page drag from the page title down to `Mass of Electron`:
+      the `Figure 1.3` / `Milikan's apparatus for the Oil-drop experiment.`
+      caption is extracted at character index 832 (after the drag end at
+      index 45) but sits visually above the heading; it was highlighted and
+      copied, proving visual-order inclusion.
+    - Esc during a held edge drag stopped it immediately (0 px drift over
+      1.2 s, same for window blur).
+    - No regression: double-click copies exactly one word (`strength`);
+      triple-click still selects the whole sentence (145 chars); a
+      right-to-left drag copies in top-to-bottom reading order.
+  - Note: pressing on an existing highlight and dragging starts the
+    browser's own drag-and-drop of the selected text (trusted `dragstart`),
+    and Chromium auto-scrolls the viewer while the button is held. That
+    scroll is native, not app code (the auto-scroll frame counter stayed
+    flat), and it stops on release.
+- Problems/questions: none.

@@ -67,11 +67,6 @@ type RefLike<T> = { current: T };
 
 type SelectionDrag = { mode: "char" | "word" | "sentence" };
 
-/** Edge auto-scroll while drag-selecting: zone from the viewport top/bottom. */
-const EDGE_SCROLL_ZONE_PX = 64;
-const EDGE_SCROLL_MIN_SPEED = 90;
-const EDGE_SCROLL_MAX_SPEED = 1100;
-
 type PageViewProps = {
   pageIndex: number;
   info: PageInfo;
@@ -88,8 +83,8 @@ type PageViewProps = {
   text?: PageText | null;
   /** Links of this page. */
   links?: PageLinkBox[];
-  /** Selected character range on this page (inclusive), if any. */
-  selection?: { from: number; to: number } | null;
+  /** Character indexes selected on this page (visual reading order), if any. */
+  selection?: readonly number[] | null;
   /** True when any page has a selection (for Shift+click extension). */
   hasSelection?: boolean;
   onSelectionStart?: (
@@ -338,15 +333,9 @@ function PageViewComponent({
   const dragOutRef = useRef(false);
   const shiftClickRef = useRef(false);
   const suppressHighlightClickRef = useRef(false);
-  // Edge auto-scroll while drag-selecting: the pointer stays where it is
-  // while the viewport scrolls, so selection is re-evaluated every frame.
-  const autoScrollPointerRef = useRef<{ x: number; y: number } | null>(null);
-  const autoScrollRafRef = useRef<number | null>(null);
-  const autoScrollLastRef = useRef(0);
   const updateSelectionAtClientRef = useRef<(clientX: number, clientY: number) => void>(
     () => {},
   );
-  const autoScrollTickRef = useRef<(now: number) => void>(() => {});
   const [linkTip, setLinkTip] = useState<{ x: number; y: number } | null>(null);
   const hoverRef = useRef<{
     el: HTMLElement;
@@ -439,101 +428,10 @@ function PageViewComponent({
     dragRef.current = { mode };
   }
 
-  function stopAutoScroll(): void {
-    if (autoScrollRafRef.current !== null) {
-      window.cancelAnimationFrame(autoScrollRafRef.current);
-      autoScrollRafRef.current = null;
-    }
-    autoScrollPointerRef.current = null;
-  }
-
   updateSelectionAtClientRef.current = (clientX: number, clientY: number) => {
     if (!dragRef.current) return;
     onSelectionDrag?.(clientX, clientY);
   };
-
-  autoScrollTickRef.current = (now: number) => {
-    autoScrollRafRef.current = null;
-    const pointer = autoScrollPointerRef.current;
-    if (!pointer || !dragRef.current) {
-      autoScrollPointerRef.current = null;
-      return;
-    }
-    const root = frameRef.current?.closest(".viewer") as HTMLElement | null;
-    if (!root) {
-      autoScrollPointerRef.current = null;
-      return;
-    }
-    const rect = root.getBoundingClientRect();
-    const zone = Math.min(EDGE_SCROLL_ZONE_PX, Math.max(1, rect.height * 0.25));
-    let direction = 0;
-    let depth = 0;
-    if (pointer.y < rect.top + zone) {
-      direction = -1;
-      depth = (rect.top + zone - pointer.y) / zone;
-    } else if (pointer.y > rect.bottom - zone) {
-      direction = 1;
-      depth = (pointer.y - (rect.bottom - zone)) / zone;
-    }
-    if (direction === 0) {
-      autoScrollPointerRef.current = null;
-      return;
-    }
-    depth = Math.max(0, Math.min(1, depth));
-    const elapsed = Math.min(
-      0.05,
-      Math.max(0.001, (now - autoScrollLastRef.current) / 1000),
-    );
-    autoScrollLastRef.current = now;
-    const speed =
-      EDGE_SCROLL_MIN_SPEED +
-      (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MIN_SPEED) * depth * depth;
-    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
-    const before = root.scrollTop;
-    const next = Math.max(0, Math.min(maxTop, before + direction * speed * elapsed));
-    if (next !== before) root.scrollTop = next;
-    // The page moved under the fixed pointer; extend the selection again.
-    updateSelectionAtClientRef.current(pointer.x, pointer.y);
-    autoScrollRafRef.current = window.requestAnimationFrame((time) =>
-      autoScrollTickRef.current(time),
-    );
-  };
-
-  function updateAutoScroll(clientX: number, clientY: number): void {
-    if (!dragRef.current) {
-      stopAutoScroll();
-      return;
-    }
-    const root = frameRef.current?.closest(".viewer") as HTMLElement | null;
-    if (!root) {
-      stopAutoScroll();
-      return;
-    }
-    const rect = root.getBoundingClientRect();
-    const zone = Math.min(EDGE_SCROLL_ZONE_PX, Math.max(1, rect.height * 0.25));
-    if (clientY < rect.top + zone || clientY > rect.bottom - zone) {
-      autoScrollPointerRef.current = { x: clientX, y: clientY };
-      if (autoScrollRafRef.current === null) {
-        autoScrollLastRef.current = performance.now();
-        autoScrollRafRef.current = window.requestAnimationFrame((time) =>
-          autoScrollTickRef.current(time),
-        );
-      }
-    } else {
-      stopAutoScroll();
-    }
-  }
-
-  useEffect(
-    () => () => {
-      if (autoScrollRafRef.current !== null) {
-        window.cancelAnimationFrame(autoScrollRafRef.current);
-        autoScrollRafRef.current = null;
-      }
-      autoScrollPointerRef.current = null;
-    },
-    [],
-  );
 
   function updateLinkHover(
     e: { clientX: number; clientY: number; ctrlKey: boolean; metaKey: boolean },
@@ -634,7 +532,6 @@ function PageViewComponent({
     const drag = dragRef.current;
     if (down && drag) {
       updateSelectionAtClientRef.current(e.clientX, e.clientY);
-      updateAutoScroll(e.clientX, e.clientY);
       return;
     }
     if (down) return;
@@ -646,7 +543,6 @@ function PageViewComponent({
   }
 
   function handleTextPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
-    stopAutoScroll();
     const down = downPointRef.current;
     downPointRef.current = null;
     const drag = dragRef.current;
@@ -702,7 +598,6 @@ function PageViewComponent({
   }
 
   function handleTextPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
-    stopAutoScroll();
     downPointRef.current = null;
     const drag = dragRef.current;
     dragRef.current = null;
@@ -744,34 +639,30 @@ function PageViewComponent({
     setLinkTip(null);
   }, [inkEnabled]);
 
-  // Merge selected characters into one box per line run so highlighting is
-  // cheap even for a whole page.
+  // Merge selected characters into one box per visual line run so highlighting
+  // is cheap even for a whole page. Lines come from visual order, so headings
+  // and captions extracted out of sequence are highlighted where they appear.
   const selectionRects: [number, number, number, number][] = [];
-  if (selection && chars.length > 0) {
-    const from = Math.max(0, Math.min(selection.from, selection.to));
-    const to = Math.min(chars.length - 1, Math.max(selection.from, selection.to));
-    let current: [number, number, number, number] | null = null;
-    for (let index = from; index <= to; index++) {
-      const [x, y, w, h] = chars[index].rect;
-      if (
-        current &&
-        Math.abs(y - current[1]) < h * 0.4 &&
-        Math.abs(h - current[3]) < h * 0.8 &&
-        x <= current[0] + current[2] + 0.005
-      ) {
-        const right = Math.max(current[0] + current[2], x + w);
-        current = [
-          current[0],
-          Math.min(current[1], y),
-          right - current[0],
-          Math.max(current[3], h),
-        ];
-      } else {
-        if (current) selectionRects.push(current);
-        current = [x, y, w, h];
+  if (selection && selection.length > 0 && chars.length > 0) {
+    const chosen = new Set(selection);
+    for (const line of textAnalysis.lines) {
+      let current: [number, number, number, number] | null = null;
+      for (const index of line.indices) {
+        if (!chosen.has(index)) continue;
+        const [x, y, w, h] = chars[index].rect;
+        const gap = current ? x - (current[0] + current[2]) : 0;
+        if (current && gap <= h * 0.6) {
+          const right = Math.max(current[0] + current[2], x + w);
+          const top = Math.min(current[1], y);
+          const bottom = Math.max(current[1] + current[3], y + h);
+          current = [current[0], top, right - current[0], bottom - top];
+        } else {
+          if (current) selectionRects.push(current);
+          current = [x, y, w, h];
+        }
       }
+      if (current) selectionRects.push(current);
     }
-    if (current) selectionRects.push(current);
   }
 
   function handlePointerDown(e: ReactPointerEvent<HTMLCanvasElement>) {
@@ -1036,15 +927,16 @@ function PageViewComponent({
             ))}
           </div>
         )}
-        {mountCanvas && (
-          // Text layer: only takes the pointer while annotation is off, and
-          // only on pages that really have text, so a scanned page keeps the
-          // normal cursor and never blocks scrolling or drawing.
+        {chars.length > 0 ? (
+          // Text layer: only takes the pointer while annotation is off. It stays
+          // mounted for every live text page (not only visible ones) so a
+          // cross-page drag keeps its pointer capture when the start page
+          // scrolls out of view.
           <div
             className="text-layer"
             aria-hidden="true"
             style={{
-              pointerEvents: inkEnabled || chars.length === 0 ? "none" : "auto",
+              pointerEvents: inkEnabled ? "none" : "auto",
             }}
             onPointerDown={handleTextPointerDown}
             onPointerMove={handleTextPointerMove}
@@ -1054,7 +946,7 @@ function PageViewComponent({
               if (!dragRef.current) clearLinkHover(e.currentTarget, "text");
             }}
           />
-        )}
+        ) : null}
         {activeLinks.length > 0 && (
           <div
             className="link-layer"

@@ -40,6 +40,22 @@ export type TextAnalysis = {
   wordRangeNear: (index: number) => [number, number];
   sentenceRange: (index: number) => [number, number];
   charIndexAt: (nx: number, ny: number) => number;
+  /** Text lines in visual reading order (top to bottom, then left to right). */
+  lines: TextLine[];
+  /** Character index -> index in `lines`. */
+  lineForIndex: Int32Array;
+};
+
+export type TextLine = {
+  from: number;
+  to: number;
+  y: number;
+  bottom: number;
+  height: number;
+  minX: number;
+  maxX: number;
+  /** Character indexes on this line, ordered left to right. */
+  indices: number[];
 };
 
 /** Gap between two characters, as a fraction of font height, that breaks a word. */
@@ -304,6 +320,33 @@ export function createTextAnalysis(
     }
   }
 
+  // Visual lines, sorted top-to-bottom. PDF text is not guaranteed to be
+  // extracted in visual order (captions and some headings often come last),
+  // so selection works from this order instead of raw character indexes.
+  const visualLines: TextLine[] = lineRanges
+    .map((line) => {
+      const indices: number[] = [];
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      for (let index = line.from; index <= line.to; index++) {
+        const [x, , w] = chars[index].rect;
+        indices.push(index);
+        minX = Math.min(minX, x);
+        maxX = Math.max(maxX, x + w);
+      }
+      indices.sort((a, b) => {
+        const ax = chars[a].rect[0] + chars[a].rect[2] / 2;
+        const bx = chars[b].rect[0] + chars[b].rect[2] / 2;
+        return ax - bx || a - b;
+      });
+      return { ...line, minX, maxX, indices };
+    })
+    .sort((a, b) => a.y - b.y || a.minX - b.minX || a.from - b.from);
+  const lineForIndex = new Int32Array(chars.length);
+  visualLines.forEach((line, lineIndex) => {
+    for (const index of line.indices) lineForIndex[index] = lineIndex;
+  });
+
   /**
    * Paragraphs as index ranges. A paragraph break is a larger vertical gap
    * than the page's normal line pitch (or lines that go back up the page).
@@ -408,5 +451,129 @@ export function createTextAnalysis(
     return [chosen.from, chosen.to];
   };
 
-  return { isWordBreak, wordRange, wordRangeNear, sentenceRange, charIndexAt };
+  return {
+    isWordBreak,
+    wordRange,
+    wordRangeNear,
+    sentenceRange,
+    charIndexAt,
+    lines: visualLines,
+    lineForIndex,
+  };
+}
+
+function charCenterX(chars: TextChar[], index: number): number {
+  const [x, , w] = chars[index].rect;
+  return x + w / 2;
+}
+
+/**
+ * Character indexes selected on one page. `start` is set on the page where the
+ * selection begins, `end` on the page where it ends, and both are null for a
+ * fully covered middle page. Lines are taken in visual order, so headings and
+ * captions extracted out of sequence are still included when they lie between
+ * the anchor and the pointer.
+ */
+export function pageSelectionIndices(
+  chars: TextChar[],
+  analysis: TextAnalysis,
+  start: number | null,
+  end: number | null,
+): number[] {
+  if (chars.length === 0) return [];
+  const lines = analysis.lines;
+  const lineOf = (index: number): number =>
+    index >= 0 && index < chars.length ? analysis.lineForIndex[index] : -1;
+  const out: number[] = [];
+  const addLine = (line: TextLine, minX: number | null, maxX: number | null): void => {
+    for (const index of line.indices) {
+      const x = charCenterX(chars, index);
+      if (minX !== null && x < minX - 1e-6) continue;
+      if (maxX !== null && x > maxX + 1e-6) continue;
+      out.push(index);
+    }
+  };
+
+  if (start === null && end === null) {
+    for (const line of lines) addLine(line, null, null);
+    return out;
+  }
+
+  if (start !== null && end === null) {
+    const first = lineOf(start);
+    if (first < 0) {
+      for (const line of lines) addLine(line, null, null);
+      return out;
+    }
+    for (let lineIndex = first; lineIndex < lines.length; lineIndex++) {
+      addLine(
+        lines[lineIndex],
+        lineIndex === first ? charCenterX(chars, start) : null,
+        null,
+      );
+    }
+    return out;
+  }
+
+  if (start === null && end !== null) {
+    const last = lineOf(end);
+    if (last < 0) {
+      for (const line of lines) addLine(line, null, null);
+      return out;
+    }
+    for (let lineIndex = 0; lineIndex <= last; lineIndex++) {
+      addLine(
+        lines[lineIndex],
+        null,
+        lineIndex === last ? charCenterX(chars, end) : null,
+      );
+    }
+    return out;
+  }
+
+  // Both endpoints are on this page. Compare visual positions because the
+  // extracted character order can differ from what is on screen.
+  const startLine = lineOf(start as number);
+  const endLine = lineOf(end as number);
+  if (startLine < 0 || endLine < 0) return out;
+  const startX = charCenterX(chars, start as number);
+  const endX = charCenterX(chars, end as number);
+  const startFirst =
+    startLine < endLine || (startLine === endLine && startX <= endX);
+  const firstLine = startFirst ? startLine : endLine;
+  const lastLine = startFirst ? endLine : startLine;
+  const firstX = startFirst ? startX : endX;
+  const lastX = startFirst ? endX : startX;
+  if (firstLine === lastLine) {
+    addLine(lines[firstLine], firstX, lastX);
+    return out;
+  }
+  for (let lineIndex = firstLine; lineIndex <= lastLine; lineIndex++) {
+    addLine(
+      lines[lineIndex],
+      lineIndex === firstLine ? firstX : null,
+      lineIndex === lastLine ? lastX : null,
+    );
+  }
+  return out;
+}
+
+/** Selected text of one page, with a newline between the visual text lines. */
+export function selectedPageText(
+  chars: TextChar[],
+  analysis: TextAnalysis,
+  start: number | null,
+  end: number | null,
+): string | null {
+  const chosen = new Set(pageSelectionIndices(chars, analysis, start, end));
+  if (chosen.size === 0) return null;
+  const parts: string[] = [];
+  for (const line of analysis.lines) {
+    let text = "";
+    for (const index of line.indices) {
+      if (chosen.has(index)) text += chars[index].ch;
+    }
+    if (text.length > 0) parts.push(text);
+  }
+  return parts.length > 0 ? parts.join("\n") : null;
 }

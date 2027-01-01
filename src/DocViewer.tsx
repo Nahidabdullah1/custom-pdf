@@ -23,6 +23,8 @@ import {
   compareTextPoints,
   createTextAnalysis,
   normalizeTextRange,
+  pageSelectionIndices,
+  selectedPageText,
   type PageText,
   type TextAnalysis,
   type TextPoint,
@@ -103,6 +105,11 @@ const MAX_CACHED_REGIONS = 12;
 // the DOM, which keeps zoom re-layout in the tens of milliseconds instead of
 // hundreds.
 const LIVE_PAGE_WINDOW = 4;
+// Drag-selection auto-scroll: inside this zone the viewport scrolls, with the
+// speed growing with how far the pointer is into the zone.
+const EDGE_SCROLL_ZONE_PX = 64;
+const EDGE_SCROLL_MIN_SPEED = 90;
+const EDGE_SCROLL_MAX_SPEED = 1100;
 
 function storedThumbSize(): ThumbSize {
   try {
@@ -1563,6 +1570,16 @@ function DocViewerComponent({
     anchorTo: number;
     anchorPoint: TextPoint;
   } | null>(null);
+  // Edge auto-scroll is owned here, not by a PageView, so it keeps running
+  // while the start page scrolls out of view and can always be stopped by the
+  // document-level pointerup/blur/Esc guards.
+  const autoScrollPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const autoScrollLastRef = useRef(0);
+  const updateSelectionDragRef = useRef<(clientX: number, clientY: number) => void>(
+    () => {},
+  );
+  const autoScrollTickRef = useRef<(now: number) => void>(() => {});
 
   const analysisForPage = useCallback(
     (page: number): TextAnalysis | null => {
@@ -1584,12 +1601,21 @@ function DocViewerComponent({
     setSelection(next);
   }, []);
 
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+    autoScrollPointerRef.current = null;
+  }, []);
+
   const clearSelection = useCallback(() => {
+    stopAutoScroll();
     textDragRef.current = null;
     if (!selectionRef.current) return;
     selectionRef.current = null;
     setSelection(null);
-  }, []);
+  }, [stopAutoScroll]);
 
   /**
    * Resolve the character or word/sentence block under a viewport point on any
@@ -1656,6 +1682,7 @@ function DocViewerComponent({
 
   const beginTextSelection = useCallback(
     (page: number, index: number, mode: "char" | "word" | "sentence") => {
+      stopAutoScroll();
       const analysis = analysisForPage(page);
       const pageText = textCacheRef.current.get(page);
       if (!analysis || !pageText || index < 0 || index >= pageText.chars.length) {
@@ -1685,13 +1712,44 @@ function DocViewerComponent({
         anchor: anchorPoint,
       });
     },
-    [analysisForPage, commitSelection],
+    [analysisForPage, commitSelection, stopAutoScroll],
+  );
+
+  const updateAutoScroll = useCallback(
+    (clientX: number, clientY: number) => {
+      if (!textDragRef.current) {
+        stopAutoScroll();
+        return;
+      }
+      const root = scrollRef.current;
+      if (!root) {
+        stopAutoScroll();
+        return;
+      }
+      const rect = root.getBoundingClientRect();
+      const zone = Math.min(EDGE_SCROLL_ZONE_PX, Math.max(1, rect.height * 0.25));
+      if (clientY < rect.top + zone || clientY > rect.bottom - zone) {
+        autoScrollPointerRef.current = { x: clientX, y: clientY };
+        if (autoScrollRafRef.current === null) {
+          autoScrollLastRef.current = performance.now();
+          autoScrollRafRef.current = window.requestAnimationFrame((time) =>
+            autoScrollTickRef.current(time),
+          );
+        }
+      } else {
+        stopAutoScroll();
+      }
+    },
+    [stopAutoScroll],
   );
 
   const updateTextSelectionDrag = useCallback(
     (clientX: number, clientY: number) => {
       const drag = textDragRef.current;
       if (!drag) return;
+      // Keep scrolling even while the pointer is over a blank margin or gutter
+      // where no character can be hit; the next page will reach the pointer.
+      updateAutoScroll(clientX, clientY);
       const hit = hitTestText(clientX, clientY, drag.mode);
       if (!hit) return;
       if (drag.mode === "char") {
@@ -1710,23 +1768,103 @@ function DocViewerComponent({
       const end = compareTextPoints(anchorEnd, hitEnd) >= 0 ? anchorEnd : hitEnd;
       commitSelection({ start, end, anchor: drag.anchorPoint });
     },
-    [commitSelection, hitTestText],
+    [commitSelection, hitTestText, updateAutoScroll],
   );
+  updateSelectionDragRef.current = updateTextSelectionDrag;
+
+  autoScrollTickRef.current = (now: number) => {
+    autoScrollRafRef.current = null;
+    const pointer = autoScrollPointerRef.current;
+    if (!pointer || !textDragRef.current) {
+      autoScrollPointerRef.current = null;
+      return;
+    }
+    const root = scrollRef.current;
+    if (!root) {
+      autoScrollPointerRef.current = null;
+      return;
+    }
+    const rect = root.getBoundingClientRect();
+    const zone = Math.min(EDGE_SCROLL_ZONE_PX, Math.max(1, rect.height * 0.25));
+    let direction = 0;
+    let depth = 0;
+    if (pointer.y < rect.top + zone) {
+      direction = -1;
+      depth = (rect.top + zone - pointer.y) / zone;
+    } else if (pointer.y > rect.bottom - zone) {
+      direction = 1;
+      depth = (pointer.y - (rect.bottom - zone)) / zone;
+    }
+    if (direction === 0) {
+      autoScrollPointerRef.current = null;
+      return;
+    }
+    depth = Math.max(0, Math.min(1, depth));
+    const elapsed = Math.min(
+      0.05,
+      Math.max(0.001, (now - autoScrollLastRef.current) / 1000),
+    );
+    autoScrollLastRef.current = now;
+    const speed =
+      EDGE_SCROLL_MIN_SPEED +
+      (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MIN_SPEED) * depth * depth;
+    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+    const before = root.scrollTop;
+    const next = Math.max(0, Math.min(maxTop, before + direction * speed * elapsed));
+    if (next !== before) root.scrollTop = next;
+    // The page moved under the fixed pointer; extend the selection again.
+    updateSelectionDragRef.current(pointer.x, pointer.y);
+    if (
+      textDragRef.current &&
+      autoScrollPointerRef.current &&
+      autoScrollRafRef.current === null
+    ) {
+      autoScrollRafRef.current = window.requestAnimationFrame((time) =>
+        autoScrollTickRef.current(time),
+      );
+    }
+  };
 
   const endTextSelectionDrag = useCallback(() => {
+    stopAutoScroll();
     textDragRef.current = null;
-  }, []);
+  }, [stopAutoScroll]);
 
   const extendSelectionTo = useCallback(
     (page: number, index: number) => {
+      stopAutoScroll();
       const current = selectionRef.current;
       if (!current) return;
       const anchor = current.anchor;
       const { start, end } = normalizeTextRange(anchor, { page, index });
       commitSelection({ start, end, anchor });
     },
-    [commitSelection],
+    [commitSelection, stopAutoScroll],
   );
+
+  // A pointerup/cancel/blur anywhere (even outside the app or on another page
+  // after focus changes) must stop the drag and its auto-scroll immediately.
+  useEffect(() => {
+    const stop = () => {
+      stopAutoScroll();
+      textDragRef.current = null;
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") stop();
+    };
+    window.addEventListener("pointerup", stop, true);
+    window.addEventListener("pointercancel", stop, true);
+    window.addEventListener("blur", stop);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("pointerup", stop, true);
+      window.removeEventListener("pointercancel", stop, true);
+      window.removeEventListener("blur", stop);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [stopAutoScroll]);
+
+  useEffect(() => () => stopAutoScroll(), [stopAutoScroll]);
 
   // Switching tools from the floating pill (and Esc returning to Read-only).
   // Read-only keeps a text selection; drawing tools clear it so the ink canvas
@@ -1746,40 +1884,24 @@ function DocViewerComponent({
   const selectionText = useCallback((): string | null => {
     const current = selectionRef.current;
     if (!current) return null;
-    let out = "";
-    let any = false;
+    const parts: string[] = [];
     for (let page = current.start.page; page <= current.end.page; page++) {
       const pageText = textCacheRef.current.get(page);
       if (!pageText || pageText.chars.length === 0) continue;
-      const chars = pageText.chars;
-      const from = Math.max(
-        0,
-        Math.min(page === current.start.page ? current.start.index : 0, chars.length - 1),
+      const analysis = analysisForPage(page);
+      if (!analysis) continue;
+      // Visual order, not extraction order: headings and captions that PDFium
+      // reports out of sequence still copy where they appear on the page.
+      const text = selectedPageText(
+        pageText.chars,
+        analysis,
+        page === current.start.page ? current.start.index : null,
+        page === current.end.page ? current.end.index : null,
       );
-      const to = Math.max(
-        0,
-        Math.min(
-          page === current.end.page ? current.end.index : chars.length - 1,
-          chars.length - 1,
-        ),
-      );
-      if (from > to) continue;
-      if (any) out += "\n";
-      let previous: (typeof chars)[number] | null = null;
-      for (let index = from; index <= to; index++) {
-        const char = chars[index];
-        if (previous) {
-          const lineChanged =
-            Math.abs(char.rect[1] - previous.rect[1]) > previous.rect[3] * 0.6;
-          if (lineChanged) out += "\n";
-        }
-        out += char.ch;
-        previous = char;
-      }
-      any = true;
+      if (text) parts.push(text);
     }
-    return any ? out : null;
-  }, []);
+    return parts.length > 0 ? parts.join("\n") : null;
+  }, [analysisForPage]);
 
   const copySelection = useCallback(() => {
     const text = selectionText();
@@ -3270,19 +3392,21 @@ function DocViewerComponent({
   void regionVersion;
 
   const selectedPlainText = selection ? selectionText() ?? undefined : undefined;
-  const selectionForPage = (page: number): { from: number; to: number } | null => {
+  const selectionForPage = (page: number): number[] | null => {
     const current = selection;
     if (!current) return null;
     if (page < current.start.page || page > current.end.page) return null;
     const pageText = textCacheRef.current.get(page);
     if (!pageText || pageText.chars.length === 0) return null;
-    const last = pageText.chars.length - 1;
-    const from = page === current.start.page ? current.start.index : 0;
-    const to = page === current.end.page ? current.end.index : last;
-    const clampedFrom = Math.max(0, Math.min(from, last));
-    const clampedTo = Math.max(0, Math.min(to, last));
-    if (clampedFrom > clampedTo) return null;
-    return { from: clampedFrom, to: clampedTo };
+    const analysis = analysisForPage(page);
+    if (!analysis) return null;
+    const indices = pageSelectionIndices(
+      pageText.chars,
+      analysis,
+      page === current.start.page ? current.start.index : null,
+      page === current.end.page ? current.end.index : null,
+    );
+    return indices.length > 0 ? indices : null;
   };
 
   return (
