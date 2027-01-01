@@ -1381,3 +1381,103 @@
     mini-pill at default top-right (1176, 98), drawing off, no selection or
     tooltip, no Find bar; `cpdf.inkPill` reset to default horizontal top-right
     and remembered pages restored (`dr.pdf` 24, `Reference 3.pdf` 20).
+
+## Step 20 - Fullscreen button, cross-page selection, pill top boundaries (2027-01-02)
+
+- Status: Done
+- What changed:
+  - **Fullscreen button**: added an SVG fullscreen/restore icon immediately
+    after the settings gear in the document toolbar. It toggles the same
+    `fullscreen` state as F11, so the button, F11 key and Esc all agree, and it
+    keeps the existing presentation-mode guard. The tooltip is
+    `Fullscreen (F11)`; the `aria-label` switches between `Fullscreen` and
+    `Exit fullscreen` and `aria-pressed` follows the state.
+  - **Cross-page selection**: moved text selection ownership to `DocViewer`.
+    A selection is now `{ start, end, anchor }` with page/character points kept
+    in reading order, and `anchor` for Shift+click extension. Added
+    `src/textLayout.ts` with the shared pure text analysis: visual word-gap
+    detection, word ranges, sentence ranges (abbreviations, decimals,
+    paragraph handling), line grouping and normalized-coordinate character hit
+    testing. `DocViewer` hit-tests the pointer against every live
+    `.page-frame` / `.page-surface` with `mappingFor` and the document
+    rotation, so a drag continues into the previous/next page while the
+    existing edge auto-scroll runs. `PageView` now receives only its own
+    `{ from, to }` slice plus `hasSelection` and reports drag start/move/end
+    and Shift extension to `DocViewer`; the single-page selection model and
+    per-page anchor were removed. Word and sentence drags union the anchor
+    block with the block hit on the current page, so both modes also cross
+    page boundaries. Ctrl+C walks `start.page..end.page`, inserting a newline
+    between pages and at line changes, producing one continuous reading-order
+    copy.
+  - **Pill boundaries**: kept the remembered logical position separate from
+    the displayed position. `TOP_BAR_BOTTOM = 82` (38 px tab strip + 44 px
+    toolbar). In the window the pill top is always clamped to at least 82, so
+    it stops at the bar's bottom edge and cannot slide under or over it. In F11
+    the base is clamped to 0 and the displayed top becomes
+    `max(base, chromeRevealed ? 82 : 0)`: hovering the top reveals the bars and
+    pushes a near-top pill below them, while hiding the bars returns it to its
+    remembered spot. The pill reports drag start/end through
+    `onPillDragChange`; `App` ignores pointer-move reveal/hide while a pill
+    press/drag is active, re-evaluates the hover state with the release point,
+    and also skips the pointer-leave hide during a drag. `fullscreen`,
+    `chromeRevealed` and the callbacks are passed through `DocViewer`.
+  - Added `.toolbar-icon--svg` centering in `src/App.css`. Position persistence
+    still stores the logical (unclamped-to-revealed-chrome) coordinates.
+- Test:
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 280 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+  - Live CDP `Input.dispatchMouseEvent` tests on the running app with human
+    pacing (25-40 ms presses, 150-220 ms multi-click gaps, 18-28 ms between
+    drag moves) at 1232x778 windowed and 1280x800 in F11, using
+    `Reference 3.pdf` at Fit page 93%:
+    - Fullscreen: the button is present directly after Settings (18x28
+      visible, SVG); click enters F11 (`app app--fullscreen`, 1280x800,
+      aria-pressed true) and clicking it again exits; F11 enters and the
+      button exits; Esc exits. The title stayed `Fullscreen (F11)`.
+    - Windowed pill: dragging from (1176, 98) to the top stopped with pill top
+      exactly 82, equal to the toolbar bottom (82); while held it stayed at 82
+      and stored y=82.
+    - F11 pill: with chrome hidden the pill can sit at top 0. Hovering the top
+      strip revealed the tab strip/toolbar and moved the pill to top 82, below
+      the bar bottom; moving down hid the bars and returned the pill to 0.
+    - F11 drag suppression: pressing the pill at (518, 300), dragging to the
+      top and wiggling at y 4-22 kept `app--chrome` false and both bars
+      translated -38 px for the whole drag; after release at y=400, hovering
+      y=8 revealed the chrome again and y=400 hid it.
+    - Cross-page selection on pages 19-21 (displayed 20-22):
+      - plain down: page 19 chars 273-2065 + page 20 chars 0-668, 50/65
+        highlight boxes, copy `ok=true` 2647 chars.
+      - plain up: page 18 chars 63-2500 + page 19 chars 0-273, 54/26 boxes,
+        copy `ok=true` 2772 chars.
+      - word down: anchor word `screen` (char 403), continued through pages
+        20 and 21, 44/71/16 boxes, copy `ok=true` 4716 chars.
+      - word up: prose word `CHARGE` (chars 902-907), continued into page 19,
+        selection ended exactly at 907, copied tail ended with `CHARGE`,
+        copy 995 chars.
+      - sentence down: sentence starting at char 284, continued through pages
+        20 and 21, 45/71/9 boxes, copy `ok=true` 3106 chars.
+      - sentence up: continued from page 20 into page 19, 54/32 boxes, copy
+        `ok=true` 2936 chars.
+      - Every case had multiple highlighted pages, scrolling in the drag
+        direction, correct reading order (down: start-page sample before the
+        next-page sample; up: previous-page sample before the start-page
+        sample), and clipboard content matching the highlighted samples.
+        Copying uses the pre-existing hidden-textarea path and logs
+        `copy: N chars, ok=true`.
+- Problems/questions:
+  - The PowerShell clipboard reader used by the test maps a few PDF math
+    glyphs to ASCII (en dash to `-`, multiplication sign to `x`, superscript
+    exponents lose formatting); the highlighted text and reading order were
+    correct, and the app's copy path itself was not changed.
+  - In F11 with the chrome hidden and the pill parked at the very top, moving
+    the pointer onto the pill also enters the 24 px reveal strip, so the pill
+    moves below the revealed bars before the press. It can still be grabbed
+    in the visible upper strip (82-95) or from a lower position; dragging is
+    then fully suppressed as above. Say if you want a different reveal/hide
+    threshold or a wider grab area.
+  - Temp scripts and screenshots stayed outside the repo. Handover state
+    verified: light theme, only `Reference 3.pdf`, page 20/1166 at Fit page
+    93%, toolbar pinned, Read-only mini-pill at default top-right (1176, 98),
+    drawing off, no selection/tooltip/Find bar, windowed (no F11);
+    `cpdf.inkPill` default and remembered pages restored (`dr.pdf` 24,
+    `Reference 3.pdf` 20).

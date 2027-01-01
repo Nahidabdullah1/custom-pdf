@@ -20,6 +20,7 @@ import {
   type Stroke,
   type Tool,
 } from "./ink";
+import { createTextAnalysis, type PageText } from "./textLayout";
 
 export type PageInfo = {
   width: number;
@@ -41,31 +42,11 @@ export type FindHighlight = {
   current: boolean;
 };
 
-/** One selectable character with its normalized box. */
-export type TextChar = {
-  ch: string;
-  rect: [number, number, number, number];
-};
-
-export type PageText = {
-  page: number;
-  has_text: boolean;
-  text: string;
-  chars: TextChar[];
-};
-
 /** A clickable link box: internal page target or external URL. */
 export type PageLinkBox = {
   rect: [number, number, number, number];
   page: number | null;
   url: string | null;
-};
-
-/** Selected character range on one page (inclusive). */
-export type TextSelection = {
-  page: number;
-  from: number;
-  to: number;
 };
 
 // Ink canvases are resized to the page in device pixels, which gets very large
@@ -84,146 +65,12 @@ export type PageRegion = {
 
 type RefLike<T> = { current: T };
 
-type SelectionDrag =
-  | { mode: "char"; anchor: number }
-  | { mode: "word"; anchorFrom: number; anchorTo: number }
-  | { mode: "sentence"; anchorFrom: number; anchorTo: number };
-
-/** Gap between two characters, as a fraction of font height, that breaks a word. */
-const WORD_GAP_RATIO = 0.15;
+type SelectionDrag = { mode: "char" | "word" | "sentence" };
 
 /** Edge auto-scroll while drag-selecting: zone from the viewport top/bottom. */
 const EDGE_SCROLL_ZONE_PX = 64;
 const EDGE_SCROLL_MIN_SPEED = 90;
 const EDGE_SCROLL_MAX_SPEED = 1100;
-
-/** Letters, digits and combining marks form words; punctuation breaks them. */
-function isWordChar(ch: string): boolean {
-  return /^[\p{L}\p{N}\p{M}]$/u.test(ch);
-}
-
-/** Closing marks that stay with the punctuation that ends a sentence. */
-const SENTENCE_CLOSERS = new Set(['"', "'", "”", "’", "»", ")", "]", "}"]);
-
-/** Opening marks skipped when looking for the capital that starts a sentence. */
-const SENTENCE_OPENERS = new Set(['"', "'", "“", "‘", "«", "(", "["]);
-
-/** Abbreviations whose final period does not end a sentence. */
-const SENTENCE_ABBREVIATIONS = new Set([
-  "approx",
-  "ca",
-  "cf",
-  "co",
-  "corp",
-  "dept",
-  "dr",
-  "ed",
-  "eds",
-  "eq",
-  "eqs",
-  "est",
-  "fig",
-  "figs",
-  "figure",
-  "figures",
-  "inc",
-  "jr",
-  "ltd",
-  "md",
-  "mr",
-  "mrs",
-  "ms",
-  "no",
-  "nos",
-  "p",
-  "pp",
-  "prof",
-  "ref",
-  "refs",
-  "sec",
-  "section",
-  "sr",
-  "st",
-  "table",
-  "univ",
-  "vol",
-  "vols",
-  "vs",
-  "jan",
-  "feb",
-  "mar",
-  "apr",
-  "jun",
-  "jul",
-  "aug",
-  "sep",
-  "sept",
-  "oct",
-  "nov",
-  "dec",
-]);
-
-/**
- * True when the period at `index` belongs to a number or an abbreviation
- * instead of ending a sentence.
- */
-function isSentenceAbbreviation(
-  chars: TextChar[],
-  index: number,
-  isWordBreak: (left: number, right: number) => boolean,
-): boolean {
-  const previous = index > 0 ? chars[index - 1] : null;
-  const next = index < chars.length - 1 ? chars[index + 1] : null;
-  // A decimal or section number such as 4.4, 0.012 or 168.55.
-  if (previous && next && /^\d$/.test(previous.ch) && /^\d$/.test(next.ch)) {
-    return true;
-  }
-  // Part of an ellipsis or repeated punctuation: only the final mark counts.
-  if (previous?.ch === "." || next?.ch === ".") return true;
-
-  let start = index;
-  while (start > 0) {
-    const ch = chars[start - 1].ch;
-    if (!/^[\p{L}\p{N}\p{M}.]$/u.test(ch)) break;
-    if (isWordBreak(start - 1, start)) break;
-    start--;
-  }
-  const token = chars
-    .slice(start, index)
-    .map((char) => char.ch)
-    .join("");
-  if (!token) return false;
-  // Dotted abbreviations: e.g., i.e., U.S., Ph.D.
-  if (token.includes(".")) return true;
-  // Initials such as J. or M.
-  if (/^\p{Lu}$/u.test(token)) return true;
-  const lower = token.toLowerCase();
-  if (SENTENCE_ABBREVIATIONS.has(lower)) return true;
-  if (lower === "al") {
-    // "et al." is one abbreviation even though it has a space inside it.
-    let previousEnd = start - 1;
-    while (previousEnd >= 0 && /^\s$/.test(chars[previousEnd].ch)) {
-      previousEnd--;
-    }
-    if (previousEnd >= 0) {
-      let previousStart = previousEnd;
-      while (
-        previousStart > 0 &&
-        isWordChar(chars[previousStart - 1].ch) &&
-        !isWordBreak(previousStart - 1, previousStart)
-      ) {
-        previousStart--;
-      }
-      const previousWord = chars
-        .slice(previousStart, previousEnd + 1)
-        .map((char) => char.ch)
-        .join("")
-        .toLowerCase();
-      if (previousWord === "et") return true;
-    }
-  }
-  return false;
-}
 
 type PageViewProps = {
   pageIndex: number;
@@ -241,9 +88,18 @@ type PageViewProps = {
   text?: PageText | null;
   /** Links of this page. */
   links?: PageLinkBox[];
-  /** Selection, only passed to the page it belongs to. */
-  selection?: TextSelection | null;
-  onSelectionChange?: (pageIndex: number, from: number, to: number) => void;
+  /** Selected character range on this page (inclusive), if any. */
+  selection?: { from: number; to: number } | null;
+  /** True when any page has a selection (for Shift+click extension). */
+  hasSelection?: boolean;
+  onSelectionStart?: (
+    pageIndex: number,
+    index: number,
+    mode: "char" | "word" | "sentence",
+  ) => void;
+  onSelectionDrag?: (clientX: number, clientY: number) => void;
+  onSelectionDragEnd?: () => void;
+  onSelectionExtend?: (pageIndex: number, index: number) => void;
   onSelectionClear?: () => void;
   onOpenLink?: (link: PageLinkBox) => void;
   /** Plain text of the current selection, used for drag-and-drop out of the app. */
@@ -285,7 +141,11 @@ function PageViewComponent({
   text,
   links,
   selection,
-  onSelectionChange,
+  hasSelection,
+  onSelectionStart,
+  onSelectionDrag,
+  onSelectionDragEnd,
+  onSelectionExtend,
   onSelectionClear,
   onOpenLink,
   selectionText,
@@ -472,8 +332,6 @@ function PageViewComponent({
   const dragRef = useRef<SelectionDrag | null>(null);
   /** A single press that has not moved yet: it selects nothing until it drags. */
   const pendingRef = useRef<{ x: number; y: number; index: number } | null>(null);
-  /** Character index a Shift+click extends from; kept after the mouse is up. */
-  const extendAnchorRef = useRef<number | null>(null);
   /** Where the current text-layer/selection press started, to tell a click from a drag. */
   const downPointRef = useRef<{ x: number; y: number } | null>(null);
   /** True while the selection is being dragged out, so the trailing click is ignored. */
@@ -534,244 +392,11 @@ function PageViewComponent({
     [rotation],
   );
 
-  const charIndexAt = useCallback(
-    (nx: number, ny: number): number => {
-      let best = -1;
-      let bestDistance = Number.POSITIVE_INFINITY;
-      for (let index = 0; index < chars.length; index++) {
-        const [x, y, w, h] = chars[index].rect;
-        if (
-          nx >= x - 0.002 &&
-          nx <= x + w + 0.002 &&
-          ny >= y - h * 0.4 &&
-          ny <= y + h * 1.4
-        ) {
-          return index;
-        }
-        const dx = x + w / 2 - nx;
-        const dy = y + h / 2 - ny;
-        const distance = dx * dx + dy * dy;
-        if (distance < bestDistance) {
-          bestDistance = distance;
-          best = index;
-        }
-      }
-      // Only snap to a character that is close to the pointer (about a line).
-      return bestDistance < 0.004 ? best : -1;
-    },
-    [chars],
+  const textAnalysis = useMemo(
+    () => createTextAnalysis(chars, info),
+    [chars, info],
   );
-
-  /**
-   * True when two consecutive characters are separated by a word break: a
-   * line break, whitespace, or a gap between the glyph boxes that is wide
-   * relative to the font height. Some PDFs position words with kerning gaps
-   * instead of real space glyphs, so the box gap is what tells words apart.
-   */
-  const isWordBreak = useCallback(
-    (left: number, right: number): boolean => {
-      const a = chars[left];
-      const b = chars[right];
-      const lineHeight = Math.max(a.rect[3], b.rect[3]);
-      if (Math.abs(a.rect[1] - b.rect[1]) > lineHeight * 0.5) return true;
-      if (/^\s$/.test(a.ch) || /^\s$/.test(b.ch)) return true;
-      const gap = (b.rect[0] - (a.rect[0] + a.rect[2])) * info.width;
-      const height = lineHeight * info.height;
-      return gap > height * WORD_GAP_RATIO;
-    },
-    [chars, info.width, info.height],
-  );
-
-  const wordRange = useCallback(
-    (index: number): [number, number] => {
-      if (!isWordChar(chars[index].ch)) return [index, index];
-      let from = index;
-      let to = index;
-      while (
-        from > 0 &&
-        isWordChar(chars[from - 1].ch) &&
-        !isWordBreak(from - 1, from)
-      ) {
-        from--;
-      }
-      while (
-        to < chars.length - 1 &&
-        isWordChar(chars[to + 1].ch) &&
-        !isWordBreak(to, to + 1)
-      ) {
-        to++;
-      }
-      return [from, to];
-    },
-    [chars, isWordBreak],
-  );
-
-  /**
-   * Whole word at a character index. If the pointer is on whitespace or
-   * punctuation, use the nearest word on that line so word-by-word dragging
-   * never selects just a space or half a word.
-   */
-  const wordRangeNear = useCallback(
-    (index: number): [number, number] => {
-      if (index < 0 || index >= chars.length) return [index, index];
-      if (isWordChar(chars[index].ch)) return wordRange(index);
-      const line = chars[index].rect[1];
-      const lineHeight = chars[index].rect[3];
-      const sameLine = (at: number) =>
-        Math.abs(chars[at].rect[1] - line) <
-        Math.max(chars[at].rect[3], lineHeight) * 0.5;
-      let next = index + 1;
-      while (next < chars.length && sameLine(next) && !isWordChar(chars[next].ch)) next++;
-      if (next < chars.length && sameLine(next)) return wordRange(next);
-      let previous = index - 1;
-      while (
-        previous >= 0 &&
-        sameLine(previous) &&
-        !isWordChar(chars[previous].ch)
-      ) {
-        previous--;
-      }
-      if (previous >= 0 && sameLine(previous)) return wordRange(previous);
-      return [index, index];
-    },
-    [chars, wordRange],
-  );
-
-  /** Visual lines of this page as index ranges, in reading order. */
-  const lineRanges = useMemo(() => {
-    const lines: { from: number; to: number; y: number; bottom: number; height: number }[] = [];
-    let from = 0;
-    for (let index = 1; index <= chars.length; index++) {
-      const previous = chars[index - 1];
-      if (
-        index === chars.length ||
-        Math.abs(chars[index].rect[1] - previous.rect[1]) > previous.rect[3] * 0.5
-      ) {
-        lines.push({
-          from,
-          to: index - 1,
-          y: previous.rect[1],
-          bottom: previous.rect[1] + previous.rect[3],
-          height: previous.rect[3],
-        });
-        from = index;
-      }
-    }
-    return lines;
-  }, [chars]);
-
-  /**
-   * Paragraphs as index ranges. A paragraph break is a larger vertical gap
-   * than the page's normal line pitch (or lines that go back up the page).
-   */
-  const paragraphRanges = useMemo(() => {
-    if (lineRanges.length === 0) return [];
-    const heights = lineRanges.map((line) => line.height).sort((a, b) => a - b);
-    const medianHeight = heights[Math.floor(heights.length / 2)] || 1;
-    const pitches: number[] = [];
-    for (let i = 1; i < lineRanges.length; i++) {
-      const pitch = lineRanges[i].y - lineRanges[i - 1].y;
-      if (pitch > 0 && pitch <= medianHeight * 2.5) pitches.push(pitch);
-    }
-    pitches.sort((a, b) => a - b);
-    const normalPitch =
-      pitches.length > 0 ? pitches[Math.floor(pitches.length / 2)] : medianHeight * 1.5;
-    const isBreak = (from: number, to: number): boolean => {
-      const pitch = lineRanges[to].y - lineRanges[from].y;
-      return pitch <= 0 || pitch > normalPitch * 1.35;
-    };
-    const paragraphs: { from: number; to: number }[] = [];
-    let startLine = 0;
-    for (let i = 1; i < lineRanges.length; i++) {
-      if (isBreak(i - 1, i)) {
-        paragraphs.push({
-          from: lineRanges[startLine].from,
-          to: lineRanges[i - 1].to,
-        });
-        startLine = i;
-      }
-    }
-    paragraphs.push({
-      from: lineRanges[startLine].from,
-      to: lineRanges[lineRanges.length - 1].to,
-    });
-    return paragraphs;
-  }, [lineRanges]);
-
-  /**
-   * Sentences of this page as index ranges. A sentence ends at a full stop,
-   * question mark or exclamation mark followed by a space and a capital letter
-   * (across line breaks too), or at the end of its paragraph. Periods inside
-   * numbers and abbreviations do not end a sentence.
-   */
-  const sentenceRanges = useMemo(() => {
-    if (chars.length === 0) return [];
-    const isSpace = (ch: string) => /^\s$/.test(ch);
-    const ranges: { from: number; to: number }[] = [];
-
-    for (const paragraph of paragraphRanges) {
-      const terminalEndAt = (index: number): number | null => {
-        const ch = chars[index].ch;
-        if (ch !== "." && ch !== "!" && ch !== "?") return null;
-        if (ch === "." && isSentenceAbbreviation(chars, index, isWordBreak)) {
-          return null;
-        }
-        let end = index;
-        while (end < paragraph.to && SENTENCE_CLOSERS.has(chars[end + 1].ch)) {
-          if (isWordBreak(end, end + 1)) break;
-          end++;
-        }
-        let next = end + 1;
-        let sawSpace = false;
-        while (next <= paragraph.to && isSpace(chars[next].ch)) {
-          sawSpace = true;
-          next++;
-        }
-        // Paragraph end always ends the sentence, punctuation or not.
-        if (next > paragraph.to) return end;
-        if (!sawSpace && !isWordBreak(end, next)) return null;
-        while (next <= paragraph.to && SENTENCE_OPENERS.has(chars[next].ch)) {
-          next++;
-        }
-        if (next > paragraph.to) return end;
-        return /^\p{Lu}$/u.test(chars[next].ch) ? end : null;
-      };
-
-      let start = paragraph.from;
-      for (let index = paragraph.from; index <= paragraph.to; index++) {
-        const end = terminalEndAt(index);
-        if (end === null) continue;
-        let from = start;
-        while (from <= end && isSpace(chars[from].ch)) from++;
-        let to = end;
-        while (to >= from && isSpace(chars[to].ch)) to--;
-        if (from <= to) ranges.push({ from, to });
-        start = end + 1;
-        index = end;
-      }
-      let from = start;
-      while (from <= paragraph.to && isSpace(chars[from].ch)) from++;
-      let to = paragraph.to;
-      while (to >= from && isSpace(chars[to].ch)) to--;
-      if (from <= to) ranges.push({ from, to });
-    }
-    return ranges;
-  }, [chars, paragraphRanges, isWordBreak]);
-
-  /** Triple-click: the sentence that contains (or is nearest to) the character. */
-  const sentenceRange = useCallback(
-    (index: number): [number, number] => {
-      if (sentenceRanges.length === 0) return [index, index];
-      const hit = sentenceRanges.find(
-        (range) => index >= range.from && index <= range.to,
-      );
-      if (hit) return [hit.from, hit.to];
-      const next = sentenceRanges.find((range) => range.from > index);
-      const chosen = next ?? sentenceRanges[sentenceRanges.length - 1];
-      return [chosen.from, chosen.to];
-    },
-    [sentenceRanges],
-  );
+  const { charIndexAt } = textAnalysis;
 
   // Our own multi-click counter. WebView2 does not reliably report detail >= 2
   // on pointerdown for a real mouse, so the count comes from timing and
@@ -810,20 +435,8 @@ function PageViewComponent({
   }
 
   function startBlockSelection(mode: "word" | "sentence", index: number): void {
-    const [from, to] =
-      mode === "sentence" ? sentenceRange(index) : wordRangeNear(index);
-    extendAnchorRef.current = from;
-    onSelectionChange?.(pageIndex, from, to);
-    dragRef.current = { mode, anchorFrom: from, anchorTo: to };
-  }
-
-  function extendBlockSelection(
-    drag: Extract<SelectionDrag, { mode: "word" | "sentence" }>,
-    index: number,
-  ): void {
-    const [from, to] =
-      drag.mode === "sentence" ? sentenceRange(index) : wordRangeNear(index);
-    onSelectionChange?.(pageIndex, Math.min(drag.anchorFrom, from), Math.max(drag.anchorTo, to));
+    onSelectionStart?.(pageIndex, index, mode);
+    dragRef.current = { mode };
   }
 
   function stopAutoScroll(): void {
@@ -835,16 +448,8 @@ function PageViewComponent({
   }
 
   updateSelectionAtClientRef.current = (clientX: number, clientY: number) => {
-    const drag = dragRef.current;
-    if (!drag) return;
-    const point = pagePointFrom({ clientX, clientY });
-    const index = point ? charIndexAt(point[0], point[1]) : -1;
-    if (index < 0) return;
-    if (drag.mode === "char") {
-      onSelectionChange?.(pageIndex, drag.anchor, index);
-    } else {
-      extendBlockSelection(drag, index);
-    }
+    if (!dragRef.current) return;
+    onSelectionDrag?.(clientX, clientY);
   };
 
   autoScrollTickRef.current = (now: number) => {
@@ -984,10 +589,8 @@ function PageViewComponent({
     }
 
     // Shift+click extends an existing selection from its anchor.
-    if (e.shiftKey && selection && index >= 0) {
-      const anchor = extendAnchorRef.current ?? selection.from;
-      extendAnchorRef.current = anchor;
-      onSelectionChange?.(pageIndex, anchor, index);
+    if (e.shiftKey && hasSelection && index >= 0) {
+      onSelectionExtend?.(pageIndex, index);
       dragRef.current = null;
       pendingRef.current = null;
       shiftClickRef.current = true;
@@ -1023,8 +626,8 @@ function PageViewComponent({
         const pending = pendingRef.current;
         if (pending) {
           pendingRef.current = null;
-          dragRef.current = { mode: "char", anchor: pending.index };
-          extendAnchorRef.current = pending.index;
+          dragRef.current = { mode: "char" };
+          onSelectionStart?.(pageIndex, pending.index, "char");
         }
       }
     }
@@ -1049,6 +652,7 @@ function PageViewComponent({
     const drag = dragRef.current;
     dragRef.current = null;
     pendingRef.current = null;
+    if (drag) onSelectionDragEnd?.();
     try {
       if (e.currentTarget.hasPointerCapture(e.pointerId)) {
         e.currentTarget.releasePointerCapture(e.pointerId);
@@ -1100,8 +704,10 @@ function PageViewComponent({
   function handleTextPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
     stopAutoScroll();
     downPointRef.current = null;
+    const drag = dragRef.current;
     dragRef.current = null;
     pendingRef.current = null;
+    if (drag) onSelectionDragEnd?.();
     shiftClickRef.current = false;
     suppressHighlightClickRef.current = false;
     try {
@@ -1352,9 +958,7 @@ function PageViewComponent({
                     const point = pagePointFrom(e);
                     const index = point ? charIndexAt(point[0], point[1]) : -1;
                     if (index >= 0) {
-                      const anchor = extendAnchorRef.current ?? selection.from;
-                      extendAnchorRef.current = anchor;
-                      onSelectionChange?.(pageIndex, anchor, index);
+                      onSelectionExtend?.(pageIndex, index);
                       suppressHighlightClickRef.current = true;
                       shiftClickRef.current = true;
                       capturePointer(e.currentTarget, e.pointerId);

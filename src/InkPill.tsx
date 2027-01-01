@@ -14,6 +14,22 @@ const PILL_STORAGE_KEY = "cpdf.inkPill";
 const PILL_EDGE_MARGIN = 20;
 const PILL_DEFAULT_TOP = 98;
 const DRAG_SLOP = 4;
+// Bottom edge of the top chrome: tab strip (38px) + toolbar (44px). The pill
+// stays below it whenever that bar is on screen (always in the window, and in
+// F11 while the hover-revealed chrome is open).
+const TOP_BAR_BOTTOM = 82;
+
+function topBoundary(fullscreen: boolean, chromeRevealed: boolean): number {
+  return !fullscreen || chromeRevealed ? TOP_BAR_BOTTOM : 0;
+}
+
+function baseTopBoundary(fullscreen: boolean): number {
+  return fullscreen ? 0 : TOP_BAR_BOTTOM;
+}
+
+function displayedTop(y: number, fullscreen: boolean, chromeRevealed: boolean): number {
+  return Math.max(y, topBoundary(fullscreen, chromeRevealed));
+}
 
 type StoredPill = {
   x: number | null;
@@ -50,12 +66,19 @@ function saveStoredPill(value: StoredPill): void {
   }
 }
 
-function clampPosition(x: number, y: number, width: number, height: number): PillPosition {
+function clampPosition(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  minTop: number,
+): PillPosition {
   const maxX = Math.max(0, window.innerWidth - width);
   const maxY = Math.max(0, window.innerHeight - height);
+  const minY = Math.min(Math.max(0, minTop), maxY);
   return {
     x: Math.min(Math.max(0, x), maxX),
-    y: Math.min(Math.max(0, y), maxY),
+    y: Math.min(Math.max(y, minY), Math.max(minY, maxY)),
   };
 }
 
@@ -65,6 +88,9 @@ type InkPillProps = {
   collapsed: boolean;
   /** Only the active tab's pill responds to shared updates and persists. */
   active: boolean;
+  fullscreen: boolean;
+  chromeRevealed: boolean;
+  onDragChange?: (dragging: boolean, pointer?: { x: number; y: number }) => void;
   onSelectTool: (tool: AnnotationTool) => void;
   onExpand: () => void;
   onUndo: () => void;
@@ -149,6 +175,9 @@ export function InkPill({
   tool,
   collapsed,
   active,
+  fullscreen,
+  chromeRevealed,
+  onDragChange,
   onSelectTool,
   onExpand,
   onUndo,
@@ -168,6 +197,12 @@ export function InkPill({
   posRef.current = pos;
   const verticalRef = useRef(vertical);
   verticalRef.current = vertical;
+  const fullscreenRef = useRef(fullscreen);
+  fullscreenRef.current = fullscreen;
+  const chromeRevealedRef = useRef(chromeRevealed);
+  chromeRevealedRef.current = chromeRevealed;
+  const onDragChangeRef = useRef(onDragChange);
+  onDragChangeRef.current = onDragChange;
 
   const dragRef = useRef<{
     pointerId: number;
@@ -205,6 +240,7 @@ export function InkPill({
     const rect = el.getBoundingClientRect();
     const width = rect.width > 0 ? rect.width : 36;
     const height = rect.height > 0 ? rect.height : 36;
+    const minTop = baseTopBoundary(fullscreen);
     setPos((previous) => {
       if (!previous) {
         return clampPosition(
@@ -212,12 +248,13 @@ export function InkPill({
           PILL_DEFAULT_TOP,
           width,
           height,
+          minTop,
         );
       }
-      const next = clampPosition(previous.x, previous.y, width, height);
+      const next = clampPosition(previous.x, previous.y, width, height, minTop);
       return next.x === previous.x && next.y === previous.y ? previous : next;
     });
-  }, [active, vertical, collapsed, resizeTick]);
+  }, [active, vertical, collapsed, resizeTick, fullscreen]);
 
   // Persist after drags, rotations and clamping (debounced so dragging does
   // not write on every pointer move).
@@ -250,13 +287,20 @@ export function InkPill({
       const rect = pillRef.current?.getBoundingClientRect();
       const width = rect && rect.width > 0 ? rect.width : 36;
       const height = rect && rect.height > 0 ? rect.height : 36;
-      setPos(clampPosition(drag.origX + dx, drag.origY + dy, width, height));
+      const minTop = topBoundary(fullscreenRef.current, chromeRevealedRef.current);
+      setPos(
+        clampPosition(drag.origX + dx, drag.origY + dy, width, height, minTop),
+      );
     };
     const onUp = (e: PointerEvent) => {
       const drag = dragRef.current;
       if (!drag || e.pointerId !== drag.pointerId) return;
       dragRef.current = null;
-      if (!drag.moved) return;
+      const pointer = e.type === "pointerup" ? { x: e.clientX, y: e.clientY } : undefined;
+      if (!drag.moved) {
+        onDragChangeRef.current?.(false, pointer);
+        return;
+      }
       suppressClickRef.current = true;
       window.setTimeout(() => {
         suppressClickRef.current = false;
@@ -276,6 +320,7 @@ export function InkPill({
       } catch {
         // Ignore a capture that was already released.
       }
+      onDragChangeRef.current?.(false, pointer);
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
@@ -295,9 +340,10 @@ export function InkPill({
       startX: e.clientX,
       startY: e.clientY,
       origX: posRef.current.x,
-      origY: posRef.current.y,
+      origY: displayedTop(posRef.current.y, fullscreenRef.current, chromeRevealedRef.current),
       moved: false,
     };
+    onDragChangeRef.current?.(true);
   };
 
   const renderButton = (
@@ -321,6 +367,8 @@ export function InkPill({
     </button>
   );
 
+  const shownTop = pos ? displayedTop(pos.y, fullscreen, chromeRevealed) : 0;
+
   if (mini) {
     // Keep the single tooltip inside the window: align its right edge to the
     // button when the pill sits on the right half, its left edge otherwise.
@@ -335,7 +383,7 @@ export function InkPill({
         aria-label="Annotation tools (collapsed)"
         style={{
           left: `${pos?.x ?? 0}px`,
-          top: `${pos?.y ?? 0}px`,
+          top: `${shownTop}px`,
           visibility: pos ? "visible" : "hidden",
         }}
         onPointerDown={handlePointerDown}
@@ -370,7 +418,7 @@ export function InkPill({
       aria-label="Annotation tools"
       style={{
         left: `${pos?.x ?? 0}px`,
-        top: `${pos?.y ?? 0}px`,
+        top: `${shownTop}px`,
         visibility: pos ? "visible" : "hidden",
       }}
       onPointerDown={handlePointerDown}
@@ -422,7 +470,13 @@ export function InkPill({
             const rect = pillRef.current?.getBoundingClientRect();
             const width = rect && rect.width > 0 ? rect.height : 36;
             const height = rect && rect.height > 0 ? rect.width : 36;
-            return clampPosition(previous.x, previous.y, width, height);
+            return clampPosition(
+              previous.x,
+              previous.y,
+              width,
+              height,
+              baseTopBoundary(fullscreenRef.current),
+            );
           });
         },
         <RotateIcon />,

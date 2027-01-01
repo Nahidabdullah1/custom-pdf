@@ -16,12 +16,19 @@ import type {
   FindHighlight,
   PageLinkBox,
   PageRegion,
-  PageText,
   PdfInfo,
   RenderedPage,
-  TextSelection,
 } from "./PageView";
-import type { AnnotationTool, Stroke, Tool } from "./ink";
+import {
+  compareTextPoints,
+  createTextAnalysis,
+  normalizeTextRange,
+  type PageText,
+  type TextAnalysis,
+  type TextPoint,
+  type TextSelection,
+} from "./textLayout";
+import { mappingFor, type AnnotationTool, type Stroke, type Tool } from "./ink";
 import { InkPill } from "./InkPill";
 import { readLastPage, writeLastPage } from "./settings";
 import "./App.css";
@@ -450,6 +457,12 @@ export type DocViewerProps = {
   active: boolean;
   /** True while the window is in F11 fullscreen (chrome is a hover overlay). */
   fullscreen: boolean;
+  /** True while fullscreen chrome (tab strip + toolbar) is revealed on hover. */
+  chromeRevealed: boolean;
+  /** Toggle the same window fullscreen state as F11. */
+  onToggleFullscreen: () => void;
+  /** Reports pill drag start/end so F11 hover-reveal pauses while dragging. */
+  onPillDragChange: (dragging: boolean, pointer?: { x: number; y: number }) => void;
   /** True while this tab is presenting (single page, read-only). */
   presenting: boolean;
   onPresent: (tabId: number) => void;
@@ -474,6 +487,9 @@ function DocViewerComponent({
   onOpenSettings,
   active,
   fullscreen,
+  chromeRevealed,
+  onToggleFullscreen,
+  onPillDragChange,
   presenting,
   onPresent,
   onPresentEnd,
@@ -1539,21 +1555,178 @@ function DocViewerComponent({
     }
   }, [active, docId, livePages]);
 
-  const setSelectionRange = useCallback((page: number, from: number, to: number) => {
-    const next: TextSelection = {
-      page,
-      from: Math.min(from, to),
-      to: Math.max(from, to),
-    };
+  const analysisCacheRef = useRef<WeakMap<PageText, TextAnalysis>>(new WeakMap());
+  const textDragRef = useRef<{
+    mode: "char" | "word" | "sentence";
+    anchorPage: number;
+    anchorFrom: number;
+    anchorTo: number;
+    anchorPoint: TextPoint;
+  } | null>(null);
+
+  const analysisForPage = useCallback(
+    (page: number): TextAnalysis | null => {
+      const pageText = textCacheRef.current.get(page);
+      const info = doc.info.pages[page];
+      if (!pageText || !info || pageText.chars.length === 0) return null;
+      let analysis = analysisCacheRef.current.get(pageText);
+      if (!analysis) {
+        analysis = createTextAnalysis(pageText.chars, info);
+        analysisCacheRef.current.set(pageText, analysis);
+      }
+      return analysis;
+    },
+    [doc],
+  );
+
+  const commitSelection = useCallback((next: TextSelection) => {
     selectionRef.current = next;
     setSelection(next);
   }, []);
 
   const clearSelection = useCallback(() => {
+    textDragRef.current = null;
     if (!selectionRef.current) return;
     selectionRef.current = null;
     setSelection(null);
   }, []);
+
+  /**
+   * Resolve the character or word/sentence block under a viewport point on any
+   * live page, so a drag can continue across page boundaries and gaps.
+   */
+  const hitTestText = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      mode: "char" | "word" | "sentence",
+    ): { page: number; index: number; from: number; to: number } | null => {
+      const root = scrollRef.current;
+      if (!root) return null;
+      const frames = root.querySelectorAll<HTMLElement>(".page-frame[data-page-index]");
+      let bestSurface: HTMLElement | null = null;
+      let bestPage = -1;
+      let bestDistance = Number.POSITIVE_INFINITY;
+      for (const frame of frames) {
+        const page = Number(frame.dataset.pageIndex);
+        if (Number.isNaN(page)) continue;
+        const pageText = textCacheRef.current.get(page);
+        if (!pageText || pageText.chars.length === 0) continue;
+        const surface = frame.querySelector<HTMLElement>(".page-surface");
+        if (!surface) continue;
+        const rect = frame.getBoundingClientRect();
+        const dx =
+          clientX < rect.left
+            ? rect.left - clientX
+            : clientX > rect.right
+              ? clientX - rect.right
+              : 0;
+        const dy =
+          clientY < rect.top
+            ? rect.top - clientY
+            : clientY > rect.bottom
+              ? clientY - rect.bottom
+              : 0;
+        const distance = Math.hypot(dx, dy);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          bestSurface = surface;
+          bestPage = page;
+          if (distance === 0) break;
+        }
+      }
+      if (!bestSurface || bestPage < 0) return null;
+      const mapping = mappingFor(bestSurface, rotation);
+      if (!mapping) return null;
+      const dx = clientX - mapping.centerX;
+      const dy = clientY - mapping.centerY;
+      const localX = dx * mapping.cos + dy * mapping.sin + mapping.width / 2;
+      const localY = -dx * mapping.sin + dy * mapping.cos + mapping.height / 2;
+      const analysis = analysisForPage(bestPage);
+      if (!analysis) return null;
+      const index = analysis.charIndexAt(localX / mapping.width, localY / mapping.height);
+      if (index < 0) return null;
+      if (mode === "char") return { page: bestPage, index, from: index, to: index };
+      const [from, to] =
+        mode === "sentence" ? analysis.sentenceRange(index) : analysis.wordRangeNear(index);
+      return { page: bestPage, index, from, to };
+    },
+    [analysisForPage, rotation],
+  );
+
+  const beginTextSelection = useCallback(
+    (page: number, index: number, mode: "char" | "word" | "sentence") => {
+      const analysis = analysisForPage(page);
+      const pageText = textCacheRef.current.get(page);
+      if (!analysis || !pageText || index < 0 || index >= pageText.chars.length) {
+        textDragRef.current = null;
+        return;
+      }
+      let from = index;
+      let to = index;
+      if (mode !== "char") {
+        const range =
+          mode === "sentence" ? analysis.sentenceRange(index) : analysis.wordRangeNear(index);
+        from = range[0];
+        to = range[1];
+      }
+      const anchorPoint: TextPoint =
+        mode === "char" ? { page, index } : { page, index: from };
+      textDragRef.current = {
+        mode,
+        anchorPage: page,
+        anchorFrom: from,
+        anchorTo: to,
+        anchorPoint,
+      };
+      commitSelection({
+        start: { page, index: from },
+        end: { page, index: to },
+        anchor: anchorPoint,
+      });
+    },
+    [analysisForPage, commitSelection],
+  );
+
+  const updateTextSelectionDrag = useCallback(
+    (clientX: number, clientY: number) => {
+      const drag = textDragRef.current;
+      if (!drag) return;
+      const hit = hitTestText(clientX, clientY, drag.mode);
+      if (!hit) return;
+      if (drag.mode === "char") {
+        const { start, end } = normalizeTextRange(drag.anchorPoint, {
+          page: hit.page,
+          index: hit.index,
+        });
+        commitSelection({ start, end, anchor: drag.anchorPoint });
+        return;
+      }
+      const anchorStart: TextPoint = { page: drag.anchorPage, index: drag.anchorFrom };
+      const anchorEnd: TextPoint = { page: drag.anchorPage, index: drag.anchorTo };
+      const hitStart: TextPoint = { page: hit.page, index: hit.from };
+      const hitEnd: TextPoint = { page: hit.page, index: hit.to };
+      const start = compareTextPoints(anchorStart, hitStart) <= 0 ? anchorStart : hitStart;
+      const end = compareTextPoints(anchorEnd, hitEnd) >= 0 ? anchorEnd : hitEnd;
+      commitSelection({ start, end, anchor: drag.anchorPoint });
+    },
+    [commitSelection, hitTestText],
+  );
+
+  const endTextSelectionDrag = useCallback(() => {
+    textDragRef.current = null;
+  }, []);
+
+  const extendSelectionTo = useCallback(
+    (page: number, index: number) => {
+      const current = selectionRef.current;
+      if (!current) return;
+      const anchor = current.anchor;
+      const { start, end } = normalizeTextRange(anchor, { page, index });
+      commitSelection({ start, end, anchor });
+    },
+    [commitSelection],
+  );
 
   // Switching tools from the floating pill (and Esc returning to Read-only).
   // Read-only keeps a text selection; drawing tools clear it so the ink canvas
@@ -1569,27 +1742,43 @@ function DocViewerComponent({
     [clearSelection],
   );
 
-  /** Selected text, with a newline where the selection changes line. */
+  /** Selected text across pages, with newlines at line and page breaks. */
   const selectionText = useCallback((): string | null => {
     const current = selectionRef.current;
     if (!current) return null;
-    const pageText = textCacheRef.current.get(current.page);
-    if (!pageText || pageText.chars.length === 0) return null;
-    const chars = pageText.chars;
-    const from = Math.max(0, Math.min(current.from, current.to));
-    const to = Math.min(chars.length - 1, Math.max(current.from, current.to));
     let out = "";
-    for (let index = from; index <= to; index++) {
-      const char = chars[index];
-      if (index > from) {
-        const previous = chars[index - 1];
-        const lineChanged =
-          Math.abs(char.rect[1] - previous.rect[1]) > previous.rect[3] * 0.6;
-        if (lineChanged) out += "\n";
+    let any = false;
+    for (let page = current.start.page; page <= current.end.page; page++) {
+      const pageText = textCacheRef.current.get(page);
+      if (!pageText || pageText.chars.length === 0) continue;
+      const chars = pageText.chars;
+      const from = Math.max(
+        0,
+        Math.min(page === current.start.page ? current.start.index : 0, chars.length - 1),
+      );
+      const to = Math.max(
+        0,
+        Math.min(
+          page === current.end.page ? current.end.index : chars.length - 1,
+          chars.length - 1,
+        ),
+      );
+      if (from > to) continue;
+      if (any) out += "\n";
+      let previous: (typeof chars)[number] | null = null;
+      for (let index = from; index <= to; index++) {
+        const char = chars[index];
+        if (previous) {
+          const lineChanged =
+            Math.abs(char.rect[1] - previous.rect[1]) > previous.rect[3] * 0.6;
+          if (lineChanged) out += "\n";
+        }
+        out += char.ch;
+        previous = char;
       }
-      out += char.ch;
+      any = true;
     }
-    return out;
+    return any ? out : null;
   }, []);
 
   const copySelection = useCallback(() => {
@@ -3080,6 +3269,22 @@ function DocViewerComponent({
   }
   void regionVersion;
 
+  const selectedPlainText = selection ? selectionText() ?? undefined : undefined;
+  const selectionForPage = (page: number): { from: number; to: number } | null => {
+    const current = selection;
+    if (!current) return null;
+    if (page < current.start.page || page > current.end.page) return null;
+    const pageText = textCacheRef.current.get(page);
+    if (!pageText || pageText.chars.length === 0) return null;
+    const last = pageText.chars.length - 1;
+    const from = page === current.start.page ? current.start.index : 0;
+    const to = page === current.end.page ? current.end.index : last;
+    const clampedFrom = Math.max(0, Math.min(from, last));
+    const clampedTo = Math.max(0, Math.min(to, last));
+    if (clampedFrom > clampedTo) return null;
+    return { from: clampedFrom, to: clampedTo };
+  };
+
   return (
     <>
       {/* Overlay toolbar: it never takes layout space, so showing or hiding
@@ -3286,6 +3491,41 @@ function DocViewerComponent({
             >
               ⚙
             </button>
+            <button
+              className="toolbar-icon toolbar-icon--svg"
+              onClick={onToggleFullscreen}
+              aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}
+              aria-pressed={fullscreen}
+              title="Fullscreen (F11)"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="16"
+                height="16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                {fullscreen ? (
+                  <>
+                    <path d="M9 4v5H4" />
+                    <path d="M15 4v5h5" />
+                    <path d="M9 20v-5H4" />
+                    <path d="M15 20v-5h5" />
+                  </>
+                ) : (
+                  <>
+                    <path d="M9 4H4v5" />
+                    <path d="M15 4h5v5" />
+                    <path d="M9 20H4v-5" />
+                    <path d="M15 20h5v-5" />
+                  </>
+                )}
+              </svg>
+            </button>
           </div>
         </div>
       </div>
@@ -3471,6 +3711,9 @@ function DocViewerComponent({
         tool={activeTool}
         collapsed={pillCollapsed}
         active={active}
+        fullscreen={fullscreen}
+        chromeRevealed={chromeRevealed}
+        onDragChange={onPillDragChange}
         onSelectTool={applyTool}
         onExpand={() => setPillCollapsed(false)}
         onUndo={handleUndo}
@@ -3530,6 +3773,7 @@ function DocViewerComponent({
                     />
                   );
                 }
+                const selectionSlice = selectionForPage(index);
                 return (
                   <PageView
                     key={`${doc.key}-${index}`}
@@ -3547,11 +3791,13 @@ function DocViewerComponent({
                     }
                     text={textCacheRef.current.get(index) ?? null}
                     links={linkCacheRef.current.get(index)}
-                    selection={selection?.page === index ? selection : null}
-                    selectionText={
-                      selection?.page === index ? selectionText() ?? undefined : undefined
-                    }
-                    onSelectionChange={setSelectionRange}
+                    selection={selectionSlice}
+                    hasSelection={!!selection}
+                    selectionText={selectionSlice ? selectedPlainText : undefined}
+                    onSelectionStart={beginTextSelection}
+                    onSelectionDrag={updateTextSelectionDrag}
+                    onSelectionDragEnd={endTextSelectionDrag}
+                    onSelectionExtend={extendSelectionTo}
                     onSelectionClear={clearSelection}
                     onOpenLink={handleOpenLink}
                     tool={tool}

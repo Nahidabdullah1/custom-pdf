@@ -107,6 +107,9 @@ function App() {
   presentingTabIdRef.current = presentingTabId;
   // Whether the native window is currently supposed to be fullscreen.
   const windowFullscreenRef = useRef(false);
+  // True while the floating pill is being pressed/dragged: F11 hover-reveal
+  // waits until the drag ends so the top bars never drop over a drag.
+  const pillDragRef = useRef(false);
 
   // Presentation mode and F11 both need the window borderless; the window goes
   // fullscreen while either is on and returns to its saved geometry after both
@@ -147,6 +150,22 @@ function App() {
   const handlePresentEnd = useCallback(() => {
     setPresentingTabId(null);
   }, []);
+
+  const toggleFullscreen = useCallback(() => {
+    if (presentingTabIdRef.current !== null) return;
+    setFullscreen((value) => !value);
+  }, []);
+
+  const handlePillDragChange = useCallback(
+    (dragging: boolean, pointer?: { x: number; y: number }) => {
+      pillDragRef.current = dragging;
+      if (!dragging && pointer && fullscreenRef.current && presentingTabIdRef.current === null) {
+        if (pointer.y <= 24) setChromeRevealed(true);
+        else if (pointer.y >= 96) setChromeRevealed(false);
+      }
+    },
+    [],
+  );
 
   const addRecent = useCallback((path: string) => {
     const key = pathKey(path);
@@ -255,8 +274,7 @@ function App() {
       if (e.key === "F11") {
         e.preventDefault();
         // Presentation mode has no F11 behaviour of its own.
-        if (presentingTabIdRef.current !== null) return;
-        setFullscreen((value) => !value);
+        toggleFullscreen();
         return;
       }
 
@@ -294,7 +312,7 @@ function App() {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeTab, cycleTab, openPdfDialog]);
+  }, [closeTab, cycleTab, openPdfDialog, toggleFullscreen]);
 
   // Drop PDFs from Explorer onto the window: one tab per file.
   useEffect(() => {
@@ -347,6 +365,7 @@ function App() {
   const handleAppPointerMove = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
       if (!fullscreenRef.current || presentingTabIdRef.current !== null) return;
+      if (pillDragRef.current) return;
       const y = e.clientY;
       if (y <= 24) {
         setChromeRevealed((value) => (value ? value : true));
@@ -358,7 +377,7 @@ function App() {
   );
 
   const handleAppPointerLeave = useCallback(() => {
-    if (!fullscreenRef.current) return;
+    if (!fullscreenRef.current || pillDragRef.current) return;
     setChromeRevealed(false);
   }, []);
 
@@ -466,6 +485,9 @@ function App() {
                 onOpenSettings={openSettingsPanel}
                 active={tab.tabId === activeTabId}
                 fullscreen={fullscreen}
+                chromeRevealed={chromeRevealed && tab.tabId === activeTabId}
+                onToggleFullscreen={toggleFullscreen}
+                onPillDragChange={handlePillDragChange}
                 presenting={tab.tabId === presentingTabId}
                 onPresent={handlePresent}
                 onPresentEnd={handlePresentEnd}
