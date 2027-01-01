@@ -1256,3 +1256,128 @@
     restored to 24. The app is left open in front in the **light** theme with
     `Reference 3.pdf` page 20 at Fit page 93%, annotation off, toolbar pinned, only
     Reference 3 open, no selection or tooltip.
+
+## Step 19 - Edge auto-scroll selection and floating annotation pill (2027-01-02)
+
+- Status: Done
+- What changed:
+  - **Edge auto-scroll while drag-selecting (`src/PageView.tsx`)**: while a
+    char, word or sentence selection drag is active, a requestAnimationFrame
+    loop scrolls the `.viewer` container when the pointer is within 64 px of its
+    top or bottom edge. Speed grows with proximity from 90 to 1100 px/s
+    (squared depth into the edge zone; zone is capped at 25% of viewer height,
+    frame delta capped at 50 ms). Every tick re-evaluates the character under
+    the fixed pointer coordinates after scrolling, so the selection keeps
+    extending as the page moves. Scrolling stops on pointerup,
+    pointercancel, pointer returning inside the zone, or unmount; the
+    selection stays after release. Works for plain drag, double-click word
+    drag and triple-click sentence drag.
+  - **Floating annotation pill (`src/InkPill.tsx`, `src/App.css`)** replaced the
+    old top-right text buttons. It is 36 px thick with six 28x28 icon buttons:
+    Read-only (cursor), Pen, Highlighter, separator, Undo, Clear, separator,
+    Rotate. Active tool is clearly highlighted (yellow in dark theme, blue in
+    light theme). CSS-only hover tooltips use `data-tooltip`; the first/last
+    horizontal button, vertical pill near the left edge, and mini-pill flip
+    their tooltip alignment so labels stay inside the window. The pill can be
+    dragged from anywhere (4 px slop, click is suppressed after a real drag),
+    rotates between horizontal (193x36) and vertical (36x193), is clamped
+    inside the window on drag/rotate/resize, and remembers position and
+    orientation in `localStorage` key `cpdf.inkPill`. All tabs stay mounted,
+    so switching tabs reloads the stored pill state for the active tab.
+  - **Read-only mini-pill**: in Read-only mode the pill collapses to a 36x36
+    mode-toggle button; clicking it expands the full pill while staying
+    Read-only. Picking Pen or Highlighter expands automatically. Esc closes
+    Find first, otherwise clears any selection and always returns to Read-only
+    (collapsed to the mini-pill). Switching to Pen/Highlighter clears text
+    selection boxes so they cannot block the ink canvas; Read-only keeps the
+    selection. F11 fullscreen still shows the pill at its remembered position
+    (z-index 36); Esc still leaves fullscreen first (existing App guard).
+  - **Theme support**: pill colors come from CSS variables in `src/App.css`,
+    dark values on `:root` and overrides on `html[data-theme="light"]`.
+    Backdrop blur, border and shadow are defined for both themes.
+  - **Default tool change**: a document now opens in Read-only with the
+    mini-pill (previously Pen with drawing on). `inkEnabled` / `tool` props to
+    `PageView` are still derived from the active tool, so the existing drawing
+    behavior is unchanged.
+  - Removed the old `.ink-actions`, `.ink-button`, `.ink-tool` and
+    `.ink-separator` CSS and the old toolbar JSX; added `AnnotationTool` to
+    `src/ink.ts`.
+- Test: `npx tsc --noEmit` clean; `npm run build` pass (31 modules, 247 ms);
+  `cargo test`: 6 passed, 0 failed, 4 ignored. Live tests used CDP
+  `Input.dispatchMouseEvent` with human pacing (25-40 ms presses, 150-170 ms
+  multi-click gaps, 18-28 ms between drag moves) on the running Tauri app
+  (1232x778 window; 1280x800 in F11). Temp scripts and screenshots stayed
+  outside the repo.
+  - **Pill behavior** (`Reference 3.pdf` page 20, Fit width 196%):
+    - Fresh open: mini-pill 36x36 at default top-right (1176, 98), Read-only
+      highlighted, `Drawing: off`; clicking expands to 193x36; all six buttons
+      measured 28x28.
+    - Hover tooltips visible for all six buttons and the mini-pill; after the
+      edge-alignment fix, tooltip boxes stayed inside the 1232 px window (e.g.
+      Clear 1131.7-1228.9, Rotate 1173.1-1227.3, mini 1049.8-1207.3, vertical
+      Horizontal 964.7-1034.7). Dark theme pill bg `rgba(32,32,32,0.94)` with
+      active `#ffd43b`; light theme bg `rgba(250,250,250,0.97)` with active
+      `#0f6cbd`; mini, full, hover, vertical and fullscreen screenshots checked
+      in both themes.
+    - Drawing unchanged: Pen stroke measured 623 colored canvas pixels, Undo
+      returned 0; Highlighter stroke measured 5890 colored pixels, Clear
+      returned 0; status text changed between `Drawing: on` and `Drawing: off`.
+    - Esc returned to Read-only mini-pill. Dragging from the Pen button moved
+      the pill by (-150, +70) without activating Pen (Read-only stayed
+      pressed). Rotate switched 193x36 -> 36x193 -> 193x36. Moved vertical pill
+      to (979, 128), reloaded the page, reopened Reference 3: mini appeared at
+      (979, 128) and expanding showed the vertical pill - position and
+      orientation remembered.
+    - F11 fullscreen (1280x800, `.app--fullscreen`): pill stayed visible
+      (193x36 at 979, 128); Esc left fullscreen at 1232x778 with the pill still
+      present.
+    - Selection interplay: a drag selection produced 21 boxes; expanding the
+      mini-pill kept 21; selecting Pen cleared them to 0 and turned drawing on;
+      Esc returned to the Read-only mini-pill.
+  - **Edge auto-scroll on `Reference 3.pdf` page 20** (Fit width 196%, viewer
+    740 px high, top 38 / bottom 778, text indices 0-2065):
+    - Plain drag from `magnetic` (char 30) to bottom edge minus 8 px held about
+      0.91 s: scrollTop 30127 -> 30889 (+762 px), selection 30-1999 (73 boxes),
+      text `magnetic force ... Milikan`; scrolling stopped on release and the
+      selection stayed 30-1999.
+    - Proximity speed: holding at bottom minus 52 px (12 px into the 64 px
+      zone) for 0.55 s scrolled 56 px (~103 px/s, selection 30-577); holding at
+      bottom minus 8 px (56 px into the zone) for 0.53 s scrolled 417 px
+      (~790 px/s, selection 30-1598), about 7.4x faster.
+    - Pointer moved back inside while held: scrolling stopped immediately
+      (30441.33 and unchanged 380 ms later); selection remained 30-577.
+    - Top edge: started at `adjusted` (char 1489), dragged to top plus 8 px:
+      scrollTop 30669 -> 30006 (-663 px), selection extended upward to 1-1489
+      (65 boxes).
+    - Double-click word drag to bottom edge: +619 px scroll, selection 30-2010,
+      start word `magnetic` fully selected, held and after-release ranges equal.
+    - Triple-click sentence drag to bottom edge: +620 px scroll, selection
+      0-2065 (75 boxes, from the first sentence through the last sentence on
+      the page), held and after-release ranges equal.
+  - **Edge auto-scroll on `dr.pdf` page 34** (Fit width 143%, viewer 740 px
+    high): mini-pill visible; expanding and choosing Pen turned drawing on;
+    Read-only restored drawing off. Plain drag from `Cleveland` (char 12) to
+    bottom minus 8 px held about 0.8 s: scrollTop +714 px, selection 12-1077
+    (53 boxes), stopped on release, after-release range equal.
+- Problems/questions:
+  - Default tool on open is now Read-only + collapsed mini-pill, matching the
+    requested tool list and Esc-to-Read-only behavior; previous behavior opened
+    with Pen and drawing on. Say if you would rather keep drawing on at open.
+  - Esc behavior changed: it used to clear a selection without changing the
+    tool and otherwise toggled drawing; it now always returns to Read-only
+    (clearing selection if present) while keeping F11 fullscreen exit first and
+    Find-first ordering.
+  - Selection is still single-page: auto-scroll extends the selection only
+    within the page where the drag started. Once the viewport scrolls past that
+    page, the selection stays at its last character instead of continuing onto
+    the next page (cross-page selection would need a multi-page selection
+    model).
+  - Edge zone (64 px), speed range (90-1100 px/s) and the 25% viewer-height
+    zone cap were tuned on a 740 px-tall viewer; unusually short or tall
+    windows may want different constants.
+  - Temp scripts/screenshots are outside the repo; no debug hooks or logging
+    were added. Handover state verified: light theme, `Reference 3.pdf` page
+    20/1166 at Fit page 93%, toolbar pinned, only Reference 3 open, Read-only
+    mini-pill at default top-right (1176, 98), drawing off, no selection or
+    tooltip, no Find bar; `cpdf.inkPill` reset to default horizontal top-right
+    and remembered pages restored (`dr.pdf` 24, `Reference 3.pdf` 20).

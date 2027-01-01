@@ -21,7 +21,8 @@ import type {
   RenderedPage,
   TextSelection,
 } from "./PageView";
-import type { Stroke, Tool } from "./ink";
+import type { AnnotationTool, Stroke, Tool } from "./ink";
+import { InkPill } from "./InkPill";
 import { readLastPage, writeLastPage } from "./settings";
 import "./App.css";
 
@@ -480,8 +481,10 @@ function DocViewerComponent({
 }: DocViewerProps) {
   const doc = useMemo<PdfDocState>(() => ({ key: docId, info }), [docId, info]);
   const [error, setError] = useState<string | null>(null);
-  const [tool, setTool] = useState<Tool>("pen");
-  const [inkEnabled, setInkEnabled] = useState(true);
+  const [activeTool, setActiveTool] = useState<AnnotationTool>("read");
+  const [pillCollapsed, setPillCollapsed] = useState(true);
+  const tool: Tool = activeTool === "highlighter" ? "highlighter" : "pen";
+  const inkEnabled = activeTool !== "read";
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [inkVersion, setInkVersion] = useState(0);
@@ -601,7 +604,7 @@ function DocViewerComponent({
   const strokesByPageRef = useRef<Map<number, Stroke[]>>(new Map());
   const historyRef = useRef<HistoryEntry[]>([]);
   const drawingRef = useRef(false);
-  const inkEnabledRef = useRef(true);
+  const inkEnabledRef = useRef(false);
 
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const findMatchesRef = useRef<FindMatch[]>([]);
@@ -1551,6 +1554,20 @@ function DocViewerComponent({
     selectionRef.current = null;
     setSelection(null);
   }, []);
+
+  // Switching tools from the floating pill (and Esc returning to Read-only).
+  // Read-only keeps a text selection; drawing tools clear it so the ink canvas
+  // is never blocked by selection highlight boxes.
+  const applyTool = useCallback(
+    (next: AnnotationTool) => {
+      if (drawingRef.current) return;
+      if (next !== "read") clearSelection();
+      inkEnabledRef.current = next !== "read";
+      setActiveTool(next);
+      setPillCollapsed(next === "read");
+    },
+    [clearSelection],
+  );
 
   /** Selected text, with a newline where the selection changes line. */
   const selectionText = useCallback((): string | null => {
@@ -2877,14 +2894,9 @@ function DocViewerComponent({
           closeFind();
           return;
         }
-        // Esc clears a text selection first, then toggles drawing.
-        if (selectionRef.current) {
-          clearSelection();
-          return;
-        }
-        const next = !inkEnabledRef.current;
-        inkEnabledRef.current = next;
-        setInkEnabled(next);
+        // Esc always returns to Read-only and clears any text selection.
+        if (selectionRef.current) clearSelection();
+        applyTool("read");
         return;
       }
 
@@ -2942,6 +2954,7 @@ function DocViewerComponent({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    applyTool,
     cancelPendingWheelZoom,
     captureViewportCenterAnchor,
     changeZoom,
@@ -2959,11 +2972,6 @@ function DocViewerComponent({
     else strokesByPageRef.current.set(pageIndex, [stroke]);
     historyRef.current.push({ pageIndex, stroke });
   }, []);
-
-  function selectTool(next: Tool) {
-    if (drawingRef.current) return;
-    setTool(next);
-  }
 
   function handleClear() {
     if (drawingRef.current) return;
@@ -3459,31 +3467,15 @@ function DocViewerComponent({
 
       {error && <p className="error error--floating">{error}</p>}
 
-      <div className="ink-actions">
-        <button
-          className="ink-button ink-tool"
-          aria-pressed={tool === "pen"}
-          onClick={() => selectTool("pen")}
-          title="Pen"
-        >
-          Pen
-        </button>
-        <button
-          className="ink-button ink-tool"
-          aria-pressed={tool === "highlighter"}
-          onClick={() => selectTool("highlighter")}
-          title="Highlighter"
-        >
-          Highlighter
-        </button>
-        <span className="ink-separator" aria-hidden="true" />
-        <button className="ink-button" onClick={handleClear} title="Clear all strokes">
-          Clear
-        </button>
-        <button className="ink-button" onClick={handleUndo} title="Undo last stroke">
-          Undo
-        </button>
-      </div>
+      <InkPill
+        tool={activeTool}
+        collapsed={pillCollapsed}
+        active={active}
+        onSelectTool={applyTool}
+        onExpand={() => setPillCollapsed(false)}
+        onUndo={handleUndo}
+        onClear={handleClear}
+      />
 
       <span className="ink-status">
         {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}

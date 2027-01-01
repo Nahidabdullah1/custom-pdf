@@ -2,6 +2,9 @@ import { getStroke, type StrokeOptions } from "perfect-freehand";
 
 export type Tool = "pen" | "highlighter";
 
+/** Tool selected in the floating annotation pill. */
+export type AnnotationTool = "read" | Tool;
+
 /** Point in page coordinates, normalized by the displayed page width. */
 export type PagePoint = [number, number];
 

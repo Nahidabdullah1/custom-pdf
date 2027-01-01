@@ -92,6 +92,11 @@ type SelectionDrag =
 /** Gap between two characters, as a fraction of font height, that breaks a word. */
 const WORD_GAP_RATIO = 0.15;
 
+/** Edge auto-scroll while drag-selecting: zone from the viewport top/bottom. */
+const EDGE_SCROLL_ZONE_PX = 64;
+const EDGE_SCROLL_MIN_SPEED = 90;
+const EDGE_SCROLL_MAX_SPEED = 1100;
+
 /** Letters, digits and combining marks form words; punctuation breaks them. */
 function isWordChar(ch: string): boolean {
   return /^[\p{L}\p{N}\p{M}]$/u.test(ch);
@@ -475,6 +480,15 @@ function PageViewComponent({
   const dragOutRef = useRef(false);
   const shiftClickRef = useRef(false);
   const suppressHighlightClickRef = useRef(false);
+  // Edge auto-scroll while drag-selecting: the pointer stays where it is
+  // while the viewport scrolls, so selection is re-evaluated every frame.
+  const autoScrollPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const autoScrollLastRef = useRef(0);
+  const updateSelectionAtClientRef = useRef<(clientX: number, clientY: number) => void>(
+    () => {},
+  );
+  const autoScrollTickRef = useRef<(now: number) => void>(() => {});
   const [linkTip, setLinkTip] = useState<{ x: number; y: number } | null>(null);
   const hoverRef = useRef<{
     el: HTMLElement;
@@ -812,6 +826,110 @@ function PageViewComponent({
     onSelectionChange?.(pageIndex, Math.min(drag.anchorFrom, from), Math.max(drag.anchorTo, to));
   }
 
+  function stopAutoScroll(): void {
+    if (autoScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+    autoScrollPointerRef.current = null;
+  }
+
+  updateSelectionAtClientRef.current = (clientX: number, clientY: number) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    const point = pagePointFrom({ clientX, clientY });
+    const index = point ? charIndexAt(point[0], point[1]) : -1;
+    if (index < 0) return;
+    if (drag.mode === "char") {
+      onSelectionChange?.(pageIndex, drag.anchor, index);
+    } else {
+      extendBlockSelection(drag, index);
+    }
+  };
+
+  autoScrollTickRef.current = (now: number) => {
+    autoScrollRafRef.current = null;
+    const pointer = autoScrollPointerRef.current;
+    if (!pointer || !dragRef.current) {
+      autoScrollPointerRef.current = null;
+      return;
+    }
+    const root = frameRef.current?.closest(".viewer") as HTMLElement | null;
+    if (!root) {
+      autoScrollPointerRef.current = null;
+      return;
+    }
+    const rect = root.getBoundingClientRect();
+    const zone = Math.min(EDGE_SCROLL_ZONE_PX, Math.max(1, rect.height * 0.25));
+    let direction = 0;
+    let depth = 0;
+    if (pointer.y < rect.top + zone) {
+      direction = -1;
+      depth = (rect.top + zone - pointer.y) / zone;
+    } else if (pointer.y > rect.bottom - zone) {
+      direction = 1;
+      depth = (pointer.y - (rect.bottom - zone)) / zone;
+    }
+    if (direction === 0) {
+      autoScrollPointerRef.current = null;
+      return;
+    }
+    depth = Math.max(0, Math.min(1, depth));
+    const elapsed = Math.min(
+      0.05,
+      Math.max(0.001, (now - autoScrollLastRef.current) / 1000),
+    );
+    autoScrollLastRef.current = now;
+    const speed =
+      EDGE_SCROLL_MIN_SPEED +
+      (EDGE_SCROLL_MAX_SPEED - EDGE_SCROLL_MIN_SPEED) * depth * depth;
+    const maxTop = Math.max(0, root.scrollHeight - root.clientHeight);
+    const before = root.scrollTop;
+    const next = Math.max(0, Math.min(maxTop, before + direction * speed * elapsed));
+    if (next !== before) root.scrollTop = next;
+    // The page moved under the fixed pointer; extend the selection again.
+    updateSelectionAtClientRef.current(pointer.x, pointer.y);
+    autoScrollRafRef.current = window.requestAnimationFrame((time) =>
+      autoScrollTickRef.current(time),
+    );
+  };
+
+  function updateAutoScroll(clientX: number, clientY: number): void {
+    if (!dragRef.current) {
+      stopAutoScroll();
+      return;
+    }
+    const root = frameRef.current?.closest(".viewer") as HTMLElement | null;
+    if (!root) {
+      stopAutoScroll();
+      return;
+    }
+    const rect = root.getBoundingClientRect();
+    const zone = Math.min(EDGE_SCROLL_ZONE_PX, Math.max(1, rect.height * 0.25));
+    if (clientY < rect.top + zone || clientY > rect.bottom - zone) {
+      autoScrollPointerRef.current = { x: clientX, y: clientY };
+      if (autoScrollRafRef.current === null) {
+        autoScrollLastRef.current = performance.now();
+        autoScrollRafRef.current = window.requestAnimationFrame((time) =>
+          autoScrollTickRef.current(time),
+        );
+      }
+    } else {
+      stopAutoScroll();
+    }
+  }
+
+  useEffect(
+    () => () => {
+      if (autoScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(autoScrollRafRef.current);
+        autoScrollRafRef.current = null;
+      }
+      autoScrollPointerRef.current = null;
+    },
+    [],
+  );
+
   function updateLinkHover(
     e: { clientX: number; clientY: number; ctrlKey: boolean; metaKey: boolean },
     link: PageLinkBox | null,
@@ -912,15 +1030,8 @@ function PageViewComponent({
     }
     const drag = dragRef.current;
     if (down && drag) {
-      const point = pagePointFrom(e);
-      const index = point ? charIndexAt(point[0], point[1]) : -1;
-      if (index >= 0) {
-        if (drag.mode === "char") {
-          onSelectionChange?.(pageIndex, drag.anchor, index);
-        } else {
-          extendBlockSelection(drag, index);
-        }
-      }
+      updateSelectionAtClientRef.current(e.clientX, e.clientY);
+      updateAutoScroll(e.clientX, e.clientY);
       return;
     }
     if (down) return;
@@ -932,6 +1043,7 @@ function PageViewComponent({
   }
 
   function handleTextPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    stopAutoScroll();
     const down = downPointRef.current;
     downPointRef.current = null;
     const drag = dragRef.current;
@@ -986,6 +1098,7 @@ function PageViewComponent({
   }
 
   function handleTextPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    stopAutoScroll();
     downPointRef.current = null;
     dragRef.current = null;
     pendingRef.current = null;
