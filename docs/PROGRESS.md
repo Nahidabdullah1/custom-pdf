@@ -1174,3 +1174,85 @@
     restored to 24. The app is left open in front in the **light** theme with
     `Reference 3.pdf` page 20 at Fit page 93%, annotation off, toolbar pinned, only
     Reference 3 open, no selection or tooltip.
+
+## Step 18 - Triple-click selects one sentence (2027-01-02)
+
+- Status: Done
+- What changed (`src/PageView.tsx`):
+  - **Triple-click = one sentence**: replaced the single-line range with
+    `sentenceRanges` / `sentenceRange`. A sentence ends at `.`, `!` or `?` when
+    it is followed by a visual space (a real space character, a geometry gap, or
+    a line break) and a capital letter, or at the end of its paragraph even
+    without punctuation. Closing quotes/brackets immediately after the mark stay
+    with the sentence; opening quotes/brackets before the next capital are
+    skipped when checking the capital. Sentences span visual line breaks.
+  - **Numbers and abbreviations do not end sentences**: a period between two
+    digits (`4.4`, `0.012`, `168.55`) is ignored, as are repeated/ellipsis dots,
+    dotted abbreviations (`e.g.`, `i.e.`, `U.S.`), single uppercase initials, and
+    a list of common abbreviations (`Md.`, `Dr.`, `Mr.`, `Mrs.`, `Ms.`, `Prof.`,
+    `Fig.`, `Figure`, `No.`, `Vol.`, `pp.`, months, etc.). `et al.` is detected
+    across its internal space.
+  - **Paragraph ends**: lines are grouped into paragraphs when the vertical
+    line gap is larger than the page's normal pitch (or the text goes back up the
+    page), so headings, captions and page numbers end cleanly even without a full
+    stop. The span from previous sentence end to next end is trimmed of leading
+    and trailing whitespace.
+  - **Triple-click drag extends sentence by sentence**: the drag anchor and the
+    sentence under the pointer are unioned, both forward and backward, including
+    intermediate sentences. Double-click word selection from Step 17 is unchanged.
+- Test: `npx tsc --noEmit` clean; `npm run build` pass (30 modules, 238 ms);
+  `cargo test`: 6 passed, 0 failed, 4 ignored. Mouse tests used CDP
+  `Input.dispatchMouseEvent` with human pacing (28-30 ms presses, 150-165 ms
+  between multi-click presses, 18-28 ms between drag moves), annotation off,
+  light theme, Fit page.
+  - **Page 34 of `dr.pdf`** (all ranges match exact character indices, both while
+    held and after release):
+    - caption `Figure4.4:Cleveland... (Mean ±SE).`: clicked `Cleveland`, selected
+      2-165 across 2 lines (3 boxes); decimal periods in 4.4 did not split it.
+    - heading `4.6Oxidation–ReductionPotential(ORP)andDissolvedOxygen (DO)`:
+      clicked `Potential`, selected 166-224 across 2 lines (8 boxes) via
+      paragraph end.
+    - body sentence 1: clicked `differed`, selected 225-422 across 3 lines
+      (8 boxes), `Both ORP ... respectively).`; decimals 0.012, 0.001, 0.118,
+      0.424 did not split it.
+    - body sentence 2: clicked `Across` and `samples`, selected 423-525 across
+      2 lines (6 boxes), `Across ... (Figure 4.5a).`.
+    - body sentence 3: clicked `highest`, selected 526-731 across 3 lines
+      (11 boxes), `Mean ORP ... (Figure4.5b).`.
+    - body sentence 4: clicked `Commercial`, selected 732-965 across 4 lines
+      (13 boxes), `Commercial ... ANOVA effect.`; decimals 167.30, 168.55,
+      329.2 did not split it.
+    - body sentence 5: clicked `Dissolved` and `narrowly`, selected 966-1099
+      across 3 lines (5 boxes), `Dissolved oxygen ... soils.`; decimals 1.08
+      and 1.56 did not split it.
+  - **Triple-click drag sentence by sentence** (hold and after release match):
+    - forward body sentence 1 to sentence 3: 225-731 (25 boxes).
+    - reverse body sentence 4 to sentence 2: 423-965 (30 boxes), including
+      sentence 3 in between.
+    - heading down to body sentence 1: 166-422 (16 boxes).
+  - **Abbreviation checks**:
+    - `dr.pdf` page 6, clicked `Shohel` in `Md.Shohel Khan`, selected 530-864
+      (7 boxes): `We are also ... Md.Shohel Khan ... Dr.Mohammad ... academic
+      term.`; neither `Md.` nor `Dr.` ended the sentence.
+    - `dr.pdf` page 25, clicked `multiparameter`, selected 2-152 (2 boxes),
+      including `e.g., I-S1, I-SS1, I-LS1` without a split at `e.g.`.
+    - `Reference 3.pdf` page 2, clicked `authors`, selected 981-1059 (2 boxes):
+      `The authors ... inIndia!`; the exclamation mark ended the sentence across
+      a line break.
+  - **Regression**: `dr.pdf` page 34 double-click on `Potential` still selected
+    only 188-196 (1 box); `Reference 3.pdf` page 20 double-click on `magnetic`
+    still selected 30-37 (1 box).
+- Problems/questions:
+  - Abbreviation detection uses patterns (decimals, dotted forms, initials,
+    `et al.`) plus a fixed list. An uncommon abbreviation not in the list that is
+    followed by a space and a capital letter could still split the sentence.
+  - Ellipsis (`...`) is deliberately treated as part of a sentence, not as a
+    sentence end, because the requested rules list full stop / question /
+    exclamation marks and periods in numbers/abbreviations.
+  - No `?` sentence was available in the inspected test pages; `!` was verified
+    on `Reference 3.pdf` page 2, and both marks use the same terminal path.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or
+    logging were added. The `dr.pdf` test tab was closed and its remembered page
+    restored to 24. The app is left open in front in the **light** theme with
+    `Reference 3.pdf` page 20 at Fit page 93%, annotation off, toolbar pinned, only
+    Reference 3 open, no selection or tooltip.

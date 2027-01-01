@@ -87,7 +87,7 @@ type RefLike<T> = { current: T };
 type SelectionDrag =
   | { mode: "char"; anchor: number }
   | { mode: "word"; anchorFrom: number; anchorTo: number }
-  | { mode: "line"; anchorFrom: number; anchorTo: number };
+  | { mode: "sentence"; anchorFrom: number; anchorTo: number };
 
 /** Gap between two characters, as a fraction of font height, that breaks a word. */
 const WORD_GAP_RATIO = 0.15;
@@ -95,6 +95,129 @@ const WORD_GAP_RATIO = 0.15;
 /** Letters, digits and combining marks form words; punctuation breaks them. */
 function isWordChar(ch: string): boolean {
   return /^[\p{L}\p{N}\p{M}]$/u.test(ch);
+}
+
+/** Closing marks that stay with the punctuation that ends a sentence. */
+const SENTENCE_CLOSERS = new Set(['"', "'", "”", "’", "»", ")", "]", "}"]);
+
+/** Opening marks skipped when looking for the capital that starts a sentence. */
+const SENTENCE_OPENERS = new Set(['"', "'", "“", "‘", "«", "(", "["]);
+
+/** Abbreviations whose final period does not end a sentence. */
+const SENTENCE_ABBREVIATIONS = new Set([
+  "approx",
+  "ca",
+  "cf",
+  "co",
+  "corp",
+  "dept",
+  "dr",
+  "ed",
+  "eds",
+  "eq",
+  "eqs",
+  "est",
+  "fig",
+  "figs",
+  "figure",
+  "figures",
+  "inc",
+  "jr",
+  "ltd",
+  "md",
+  "mr",
+  "mrs",
+  "ms",
+  "no",
+  "nos",
+  "p",
+  "pp",
+  "prof",
+  "ref",
+  "refs",
+  "sec",
+  "section",
+  "sr",
+  "st",
+  "table",
+  "univ",
+  "vol",
+  "vols",
+  "vs",
+  "jan",
+  "feb",
+  "mar",
+  "apr",
+  "jun",
+  "jul",
+  "aug",
+  "sep",
+  "sept",
+  "oct",
+  "nov",
+  "dec",
+]);
+
+/**
+ * True when the period at `index` belongs to a number or an abbreviation
+ * instead of ending a sentence.
+ */
+function isSentenceAbbreviation(
+  chars: TextChar[],
+  index: number,
+  isWordBreak: (left: number, right: number) => boolean,
+): boolean {
+  const previous = index > 0 ? chars[index - 1] : null;
+  const next = index < chars.length - 1 ? chars[index + 1] : null;
+  // A decimal or section number such as 4.4, 0.012 or 168.55.
+  if (previous && next && /^\d$/.test(previous.ch) && /^\d$/.test(next.ch)) {
+    return true;
+  }
+  // Part of an ellipsis or repeated punctuation: only the final mark counts.
+  if (previous?.ch === "." || next?.ch === ".") return true;
+
+  let start = index;
+  while (start > 0) {
+    const ch = chars[start - 1].ch;
+    if (!/^[\p{L}\p{N}\p{M}.]$/u.test(ch)) break;
+    if (isWordBreak(start - 1, start)) break;
+    start--;
+  }
+  const token = chars
+    .slice(start, index)
+    .map((char) => char.ch)
+    .join("");
+  if (!token) return false;
+  // Dotted abbreviations: e.g., i.e., U.S., Ph.D.
+  if (token.includes(".")) return true;
+  // Initials such as J. or M.
+  if (/^\p{Lu}$/u.test(token)) return true;
+  const lower = token.toLowerCase();
+  if (SENTENCE_ABBREVIATIONS.has(lower)) return true;
+  if (lower === "al") {
+    // "et al." is one abbreviation even though it has a space inside it.
+    let previousEnd = start - 1;
+    while (previousEnd >= 0 && /^\s$/.test(chars[previousEnd].ch)) {
+      previousEnd--;
+    }
+    if (previousEnd >= 0) {
+      let previousStart = previousEnd;
+      while (
+        previousStart > 0 &&
+        isWordChar(chars[previousStart - 1].ch) &&
+        !isWordBreak(previousStart - 1, previousStart)
+      ) {
+        previousStart--;
+      }
+      const previousWord = chars
+        .slice(previousStart, previousEnd + 1)
+        .map((char) => char.ch)
+        .join("")
+        .toLowerCase();
+      if (previousWord === "et") return true;
+    }
+  }
+  return false;
 }
 
 type PageViewProps = {
@@ -500,10 +623,7 @@ function PageViewComponent({
     [chars, wordRange],
   );
 
-  /**
-   * Lines of this page as index ranges, in reading order. Used by triple-click
-   * to select the current line and to grow a selection line by line.
-   */
+  /** Visual lines of this page as index ranges, in reading order. */
   const lineRanges = useMemo(() => {
     const lines: { from: number; to: number; y: number; bottom: number; height: number }[] = [];
     let from = 0;
@@ -526,13 +646,117 @@ function PageViewComponent({
     return lines;
   }, [chars]);
 
-  /** Triple-click: the visual line that contains the character. */
-  const lineRange = useCallback(
+  /**
+   * Paragraphs as index ranges. A paragraph break is a larger vertical gap
+   * than the page's normal line pitch (or lines that go back up the page).
+   */
+  const paragraphRanges = useMemo(() => {
+    if (lineRanges.length === 0) return [];
+    const heights = lineRanges.map((line) => line.height).sort((a, b) => a - b);
+    const medianHeight = heights[Math.floor(heights.length / 2)] || 1;
+    const pitches: number[] = [];
+    for (let i = 1; i < lineRanges.length; i++) {
+      const pitch = lineRanges[i].y - lineRanges[i - 1].y;
+      if (pitch > 0 && pitch <= medianHeight * 2.5) pitches.push(pitch);
+    }
+    pitches.sort((a, b) => a - b);
+    const normalPitch =
+      pitches.length > 0 ? pitches[Math.floor(pitches.length / 2)] : medianHeight * 1.5;
+    const isBreak = (from: number, to: number): boolean => {
+      const pitch = lineRanges[to].y - lineRanges[from].y;
+      return pitch <= 0 || pitch > normalPitch * 1.35;
+    };
+    const paragraphs: { from: number; to: number }[] = [];
+    let startLine = 0;
+    for (let i = 1; i < lineRanges.length; i++) {
+      if (isBreak(i - 1, i)) {
+        paragraphs.push({
+          from: lineRanges[startLine].from,
+          to: lineRanges[i - 1].to,
+        });
+        startLine = i;
+      }
+    }
+    paragraphs.push({
+      from: lineRanges[startLine].from,
+      to: lineRanges[lineRanges.length - 1].to,
+    });
+    return paragraphs;
+  }, [lineRanges]);
+
+  /**
+   * Sentences of this page as index ranges. A sentence ends at a full stop,
+   * question mark or exclamation mark followed by a space and a capital letter
+   * (across line breaks too), or at the end of its paragraph. Periods inside
+   * numbers and abbreviations do not end a sentence.
+   */
+  const sentenceRanges = useMemo(() => {
+    if (chars.length === 0) return [];
+    const isSpace = (ch: string) => /^\s$/.test(ch);
+    const ranges: { from: number; to: number }[] = [];
+
+    for (const paragraph of paragraphRanges) {
+      const terminalEndAt = (index: number): number | null => {
+        const ch = chars[index].ch;
+        if (ch !== "." && ch !== "!" && ch !== "?") return null;
+        if (ch === "." && isSentenceAbbreviation(chars, index, isWordBreak)) {
+          return null;
+        }
+        let end = index;
+        while (end < paragraph.to && SENTENCE_CLOSERS.has(chars[end + 1].ch)) {
+          if (isWordBreak(end, end + 1)) break;
+          end++;
+        }
+        let next = end + 1;
+        let sawSpace = false;
+        while (next <= paragraph.to && isSpace(chars[next].ch)) {
+          sawSpace = true;
+          next++;
+        }
+        // Paragraph end always ends the sentence, punctuation or not.
+        if (next > paragraph.to) return end;
+        if (!sawSpace && !isWordBreak(end, next)) return null;
+        while (next <= paragraph.to && SENTENCE_OPENERS.has(chars[next].ch)) {
+          next++;
+        }
+        if (next > paragraph.to) return end;
+        return /^\p{Lu}$/u.test(chars[next].ch) ? end : null;
+      };
+
+      let start = paragraph.from;
+      for (let index = paragraph.from; index <= paragraph.to; index++) {
+        const end = terminalEndAt(index);
+        if (end === null) continue;
+        let from = start;
+        while (from <= end && isSpace(chars[from].ch)) from++;
+        let to = end;
+        while (to >= from && isSpace(chars[to].ch)) to--;
+        if (from <= to) ranges.push({ from, to });
+        start = end + 1;
+        index = end;
+      }
+      let from = start;
+      while (from <= paragraph.to && isSpace(chars[from].ch)) from++;
+      let to = paragraph.to;
+      while (to >= from && isSpace(chars[to].ch)) to--;
+      if (from <= to) ranges.push({ from, to });
+    }
+    return ranges;
+  }, [chars, paragraphRanges, isWordBreak]);
+
+  /** Triple-click: the sentence that contains (or is nearest to) the character. */
+  const sentenceRange = useCallback(
     (index: number): [number, number] => {
-      const line = lineRanges.find((range) => index >= range.from && index <= range.to);
-      return line ? [line.from, line.to] : [index, index];
+      if (sentenceRanges.length === 0) return [index, index];
+      const hit = sentenceRanges.find(
+        (range) => index >= range.from && index <= range.to,
+      );
+      if (hit) return [hit.from, hit.to];
+      const next = sentenceRanges.find((range) => range.from > index);
+      const chosen = next ?? sentenceRanges[sentenceRanges.length - 1];
+      return [chosen.from, chosen.to];
     },
-    [lineRanges],
+    [sentenceRanges],
   );
 
   // Our own multi-click counter. WebView2 does not reliably report detail >= 2
@@ -571,18 +795,20 @@ function PageViewComponent({
     }
   }
 
-  function startBlockSelection(mode: "word" | "line", index: number): void {
-    const [from, to] = mode === "line" ? lineRange(index) : wordRangeNear(index);
+  function startBlockSelection(mode: "word" | "sentence", index: number): void {
+    const [from, to] =
+      mode === "sentence" ? sentenceRange(index) : wordRangeNear(index);
     extendAnchorRef.current = from;
     onSelectionChange?.(pageIndex, from, to);
     dragRef.current = { mode, anchorFrom: from, anchorTo: to };
   }
 
   function extendBlockSelection(
-    drag: Extract<SelectionDrag, { mode: "word" | "line" }>,
+    drag: Extract<SelectionDrag, { mode: "word" | "sentence" }>,
     index: number,
   ): void {
-    const [from, to] = drag.mode === "line" ? lineRange(index) : wordRangeNear(index);
+    const [from, to] =
+      drag.mode === "sentence" ? sentenceRange(index) : wordRangeNear(index);
     onSelectionChange?.(pageIndex, Math.min(drag.anchorFrom, from), Math.max(drag.anchorTo, to));
   }
 
@@ -653,7 +879,7 @@ function PageViewComponent({
 
     if (count >= 2) {
       if (index < 0) return;
-      startBlockSelection(count >= 3 ? "line" : "word", index);
+      startBlockSelection(count >= 3 ? "sentence" : "word", index);
       capturePointer(e.currentTarget, e.pointerId);
       return;
     }
@@ -749,7 +975,7 @@ function PageViewComponent({
       return;
     }
     if (drag !== null) {
-      // A word or line press with fewer than three clicks keeps its
+      // A word or sentence press with fewer than three clicks keeps its
       // selection so the next click can still complete a triple click.
       return;
     }
@@ -1022,8 +1248,8 @@ function PageViewComponent({
                     }
                     return;
                   }
-                  // A second/third press on a highlight is a word or line
-                  // press (which can turn into a word/line drag), not the
+                  // A second/third press on a highlight is a word or sentence
+                  // press (which can turn into a word/sentence drag), not the
                   // start of dragging the text out.
                   if (clickCountRef.current < 2) return;
                   e.preventDefault();
@@ -1034,7 +1260,7 @@ function PageViewComponent({
                   suppressHighlightClickRef.current = true;
                   downPointRef.current = { x: e.clientX, y: e.clientY };
                   startBlockSelection(
-                    clickCountRef.current >= 3 ? "line" : "word",
+                    clickCountRef.current >= 3 ? "sentence" : "word",
                     index,
                   );
                   capturePointer(e.currentTarget, e.pointerId);
@@ -1075,7 +1301,7 @@ function PageViewComponent({
                 }}
                 onClick={() => {
                   // A plain click clears the selection; the click that ends a
-                  // word/line press handled above must not clear it.
+                  // word/sentence press handled above must not clear it.
                   if (suppressHighlightClickRef.current) {
                     suppressHighlightClickRef.current = false;
                     return;
