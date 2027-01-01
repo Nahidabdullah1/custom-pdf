@@ -87,7 +87,15 @@ type RefLike<T> = { current: T };
 type SelectionDrag =
   | { mode: "char"; anchor: number }
   | { mode: "word"; anchorFrom: number; anchorTo: number }
-  | { mode: "paragraph"; anchorFrom: number; anchorTo: number };
+  | { mode: "line"; anchorFrom: number; anchorTo: number };
+
+/** Gap between two characters, as a fraction of font height, that breaks a word. */
+const WORD_GAP_RATIO = 0.15;
+
+/** Letters, digits and combining marks form words; punctuation breaks them. */
+function isWordChar(ch: string): boolean {
+  return /^[\p{L}\p{N}\p{M}]$/u.test(ch);
+}
 
 type PageViewProps = {
   pageIndex: number;
@@ -417,59 +425,84 @@ function PageViewComponent({
     [chars],
   );
 
+  /**
+   * True when two consecutive characters are separated by a word break: a
+   * line break, whitespace, or a gap between the glyph boxes that is wide
+   * relative to the font height. Some PDFs position words with kerning gaps
+   * instead of real space glyphs, so the box gap is what tells words apart.
+   */
+  const isWordBreak = useCallback(
+    (left: number, right: number): boolean => {
+      const a = chars[left];
+      const b = chars[right];
+      const lineHeight = Math.max(a.rect[3], b.rect[3]);
+      if (Math.abs(a.rect[1] - b.rect[1]) > lineHeight * 0.5) return true;
+      if (/^\s$/.test(a.ch) || /^\s$/.test(b.ch)) return true;
+      const gap = (b.rect[0] - (a.rect[0] + a.rect[2])) * info.width;
+      const height = lineHeight * info.height;
+      return gap > height * WORD_GAP_RATIO;
+    },
+    [chars, info.width, info.height],
+  );
+
   const wordRange = useCallback(
     (index: number): [number, number] => {
-      const line = chars[index].rect[1];
-      const sameLine = (other: number) =>
-        Math.abs(chars[other].rect[1] - line) < 0.01;
-      const isSpace = (other: number) => /^\s$/.test(chars[other].ch);
+      if (!isWordChar(chars[index].ch)) return [index, index];
       let from = index;
       let to = index;
       while (
         from > 0 &&
-        !isSpace(from - 1) &&
-        sameLine(from - 1)
+        isWordChar(chars[from - 1].ch) &&
+        !isWordBreak(from - 1, from)
       ) {
         from--;
       }
       while (
         to < chars.length - 1 &&
-        !isSpace(to + 1) &&
-        sameLine(to + 1)
+        isWordChar(chars[to + 1].ch) &&
+        !isWordBreak(to, to + 1)
       ) {
         to++;
       }
       return [from, to];
     },
-    [chars],
+    [chars, isWordBreak],
   );
 
   /**
-   * Whole word at a character index. If the pointer is on whitespace, use the
-   * nearest word on that line so word-by-word dragging never selects just a
-   * space or half a word.
+   * Whole word at a character index. If the pointer is on whitespace or
+   * punctuation, use the nearest word on that line so word-by-word dragging
+   * never selects just a space or half a word.
    */
   const wordRangeNear = useCallback(
     (index: number): [number, number] => {
       if (index < 0 || index >= chars.length) return [index, index];
-      const isSpace = (at: number) => /^\s$/.test(chars[at].ch);
-      if (!isSpace(index)) return wordRange(index);
+      if (isWordChar(chars[index].ch)) return wordRange(index);
       const line = chars[index].rect[1];
-      const sameLine = (at: number) => Math.abs(chars[at].rect[1] - line) < 0.01;
+      const lineHeight = chars[index].rect[3];
+      const sameLine = (at: number) =>
+        Math.abs(chars[at].rect[1] - line) <
+        Math.max(chars[at].rect[3], lineHeight) * 0.5;
       let next = index + 1;
-      while (next < chars.length && sameLine(next) && isSpace(next)) next++;
+      while (next < chars.length && sameLine(next) && !isWordChar(chars[next].ch)) next++;
       if (next < chars.length && sameLine(next)) return wordRange(next);
       let previous = index - 1;
-      while (previous >= 0 && sameLine(previous) && isSpace(previous)) previous--;
+      while (
+        previous >= 0 &&
+        sameLine(previous) &&
+        !isWordChar(chars[previous].ch)
+      ) {
+        previous--;
+      }
       if (previous >= 0 && sameLine(previous)) return wordRange(previous);
-      return wordRange(index);
+      return [index, index];
     },
     [chars, wordRange],
   );
 
   /**
    * Lines of this page as index ranges, in reading order. Used by triple-click
-   * to grow a selection into the whole paragraph (a contiguous text block).
+   * to select the current line and to grow a selection line by line.
    */
   const lineRanges = useMemo(() => {
     const lines: { from: number; to: number; y: number; bottom: number; height: number }[] = [];
@@ -493,43 +526,11 @@ function PageViewComponent({
     return lines;
   }, [chars]);
 
-  /** Triple-click: the paragraph, i.e. the run of lines without a blank gap. */
-  const paragraphRange = useCallback(
-    (indexStart: number): [number, number] => {
-      if (lineRanges.length === 0) return [indexStart, indexStart];
-      let line = lineRanges.findIndex((range) => indexStart >= range.from && indexStart <= range.to);
-      if (line < 0) return [indexStart, indexStart];
-      // Paragraph breaks are gaps noticeably larger than this page's normal
-      // line pitch, which keeps the rule working for tiny OCR pages as well as
-      // for full-size body text.
-      const pitches: number[] = [];
-      for (let i = 1; i < lineRanges.length; i++) {
-        const pitch = lineRanges[i].y - lineRanges[i - 1].y;
-        if (pitch > 0) pitches.push(pitch);
-      }
-      pitches.sort((a, b) => a - b);
-      const medianPitch = pitches.length > 0 ? pitches[Math.floor(pitches.length / 2)] : 0;
-      const breaks = (from: number, to: number): boolean => {
-        const pitch = lineRanges[to].y - lineRanges[from].y;
-        const base = medianPitch > 0 ? medianPitch : lineRanges[from].height * 1.2;
-        return pitch > base * 1.35;
-      };
-      let first = line;
-      let last = line;
-      // A paragraph is at most this many lines; without the cap a page whose
-      // lines all touch (scan/OCR) would select the whole column.
-      const MAX_PARAGRAPH_LINES = 40;
-      while (first > 0 && last - first < MAX_PARAGRAPH_LINES && !breaks(first - 1, first)) {
-        first--;
-      }
-      while (
-        last < lineRanges.length - 1 &&
-        last - first < MAX_PARAGRAPH_LINES &&
-        !breaks(last, last + 1)
-      ) {
-        last++;
-      }
-      return [lineRanges[first].from, lineRanges[last].to];
+  /** Triple-click: the visual line that contains the character. */
+  const lineRange = useCallback(
+    (index: number): [number, number] => {
+      const line = lineRanges.find((range) => index >= range.from && index <= range.to);
+      return line ? [line.from, line.to] : [index, index];
     },
     [lineRanges],
   );
@@ -570,18 +571,18 @@ function PageViewComponent({
     }
   }
 
-  function startBlockSelection(mode: "word" | "paragraph", index: number): void {
-    const [from, to] = mode === "paragraph" ? paragraphRange(index) : wordRangeNear(index);
+  function startBlockSelection(mode: "word" | "line", index: number): void {
+    const [from, to] = mode === "line" ? lineRange(index) : wordRangeNear(index);
     extendAnchorRef.current = from;
     onSelectionChange?.(pageIndex, from, to);
     dragRef.current = { mode, anchorFrom: from, anchorTo: to };
   }
 
   function extendBlockSelection(
-    drag: Extract<SelectionDrag, { mode: "word" | "paragraph" }>,
+    drag: Extract<SelectionDrag, { mode: "word" | "line" }>,
     index: number,
   ): void {
-    const [from, to] = drag.mode === "paragraph" ? paragraphRange(index) : wordRangeNear(index);
+    const [from, to] = drag.mode === "line" ? lineRange(index) : wordRangeNear(index);
     onSelectionChange?.(pageIndex, Math.min(drag.anchorFrom, from), Math.max(drag.anchorTo, to));
   }
 
@@ -652,7 +653,7 @@ function PageViewComponent({
 
     if (count >= 2) {
       if (index < 0) return;
-      startBlockSelection(count >= 3 ? "paragraph" : "word", index);
+      startBlockSelection(count >= 3 ? "line" : "word", index);
       capturePointer(e.currentTarget, e.pointerId);
       return;
     }
@@ -748,7 +749,7 @@ function PageViewComponent({
       return;
     }
     if (drag !== null) {
-      // A word or paragraph press with fewer than three clicks keeps its
+      // A word or line press with fewer than three clicks keeps its
       // selection so the next click can still complete a triple click.
       return;
     }
@@ -1021,8 +1022,8 @@ function PageViewComponent({
                     }
                     return;
                   }
-                  // A second/third press on a highlight is a word or paragraph
-                  // press (which can turn into a word/paragraph drag), not the
+                  // A second/third press on a highlight is a word or line
+                  // press (which can turn into a word/line drag), not the
                   // start of dragging the text out.
                   if (clickCountRef.current < 2) return;
                   e.preventDefault();
@@ -1033,7 +1034,7 @@ function PageViewComponent({
                   suppressHighlightClickRef.current = true;
                   downPointRef.current = { x: e.clientX, y: e.clientY };
                   startBlockSelection(
-                    clickCountRef.current >= 3 ? "paragraph" : "word",
+                    clickCountRef.current >= 3 ? "line" : "word",
                     index,
                   );
                   capturePointer(e.currentTarget, e.pointerId);
@@ -1074,7 +1075,7 @@ function PageViewComponent({
                 }}
                 onClick={() => {
                   // A plain click clears the selection; the click that ends a
-                  // word/paragraph press handled above must not clear it.
+                  // word/line press handled above must not clear it.
                   if (suppressHighlightClickRef.current) {
                     suppressHighlightClickRef.current = false;
                     return;

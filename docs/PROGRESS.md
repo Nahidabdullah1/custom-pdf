@@ -1100,3 +1100,77 @@
     logging were added. The app is left open in front in the **light** theme with
     `Reference 3.pdf` page 20 at Fit page 91%, annotation off, toolbar pinned, only
     Reference 3 open, no selection or tooltip.
+
+## Step 17 - Word segmentation in headings/captions, triple-click selects one line (2027-01-02)
+
+- Status: Done for both items
+- What changed (`src/PageView.tsx`):
+  - **1. Word segmentation**: page 34 of `dr.pdf` (`soil lab\dr.pdf`) contains the
+    `Figure 4.4` caption and the heading `4.6 Oxidation–Reduction Potential (ORP)
+    and Dissolved Oxygen (DO)`. The real character boxes showed that these lines
+    have **no space characters at all**: the text runs together as
+    `Figure4.4:Clevelanddot-errorplotsof(a)electricalconductivity,` and
+    `4.6Oxidation–ReductionPotential(ORP)andDissolvedOxygen (DO)`, with words
+    separated only by positional gaps. Measured from the boxes: caption word gaps
+    are ~2.1-3.3 pt at 10 pt font (0.21-0.33x height), heading word gaps are
+    ~5.4-11.6 pt at 12.5 pt font (0.43-0.92x height), and intra-word gaps are at
+    most ~1.2 pt (0.11x height). Step 16 `wordRange` only broke on whitespace
+    characters, so any such line collapsed into one "word".
+    - Fix: a word break is now a line break, a non-word character (whitespace or
+      punctuation), or a glyph-box gap wider than `WORD_GAP_RATIO = 0.15` x the
+      local font height. The gap and height are converted from normalized page
+      coordinates using `info.width` / `info.height`, so the rule scales with font
+      size and page size. Words are runs of Unicode letters, digits and combining
+      marks, so the en dash in `Oxidation–Reduction`, the comma in `conductivity,`
+      and parentheses end a word. `wordRangeNear` snaps clicks on whitespace or
+      punctuation to the nearest word on the same line.
+  - **2. Triple-click selects the current line**: replaced the paragraph-block
+    heuristic with `lineRange` (the visual line containing the clicked character).
+    Triple-click drag now unions the anchor line with the line under the pointer
+    (line by line, in both directions), and the same applies when a third press
+    starts on an existing highlight. The paragraph range code and its 40-line cap
+    were removed.
+- Test: `npx tsc --noEmit` clean; `npm run build` pass (30 modules, 255 ms);
+  `cargo test`: 6 passed, 0 failed, 4 ignored. All mouse work used CDP
+  `Input.dispatchMouseEvent` with human pacing (28-30 ms presses, 150-165 ms between
+  multi-click presses, 18-28 ms between drag moves), annotation off, `dr.pdf` page
+  34 at Fit page, light theme.
+  - **Double-click word** (each 1 highlight box, exact char range, `from`-`to`):
+    - heading `Oxidation` 169-177; heading `Potential` 188-196 (the whole heading
+      is 166-220, so only the clicked word is selected).
+    - caption `Cleveland` 12-20; caption `conductivity` 50-61 (stops before the
+      comma; the whole caption first line is 2-87).
+    - body `differed` 261-268; body `significantly` 270-282 (body line with real
+      spaces).
+    - regression on `Reference 3.pdf` page 20: `magnetic` 30-37.
+  - **Double-click drag word by word**: body `differed` -> `significantly` selected
+    261-282, text `differed significantly`, 1 box, matching while held and after
+    release. Caption `Cleveland` -> `conductivity` selected 12-61
+    (`Clevelanddot-errorplotsof(a)electricalconductivity`), 1 box, matching while
+    held and after release.
+  - **Triple-click = one line**: body line 225-301 (3 boxes, `Both ORP ... across
+    land uses, `), heading line 166-220 (7 boxes,
+    `4.6Oxidation–ReductionPotential(ORP)andDissolvedOxygen `), caption line 2-87
+    (2 boxes, `Figure4.4:Cleveland...`), all matching during hold and after
+    release and not extending into the next line.
+  - **Triple-click drag line by line**: from body line 225-301 down three lines to
+    389-455 gave 225-455 (11 boxes), matching during hold and after release; upward
+    to the heading-wrap line 221-224 `(DO)` gave 221-301 (4 boxes), also matching
+    during hold and after release.
+- Problems/questions:
+  - Punctuation always ends a word now. That is what makes `Oxidation` stop at the
+    en dash and `conductivity` stop at the comma; the same rule means hyphenated
+    compounds (`dot-errorplots`) and apostrophes (`soil's`) split at the
+    punctuation if double-clicked directly on them. No requested test word is
+    affected, and body words with real spaces are unchanged.
+  - The 0.15x font-height gap threshold was chosen from this document's
+    distribution (intra-word gaps <= 0.11x, missing-space word gaps >= 0.21x for
+    captions/body and >= 0.43x for headings). Unusually tightly tracked text in
+    other PDFs might need the constant adjusted.
+  - Triple-click now selects the current visual line only; the old paragraph
+    selection and its line-pitch heuristic are gone, matching the new requirement.
+  - Temp test scripts and screenshots stayed outside the repo; no debug hooks or
+    logging were added. The `dr.pdf` test tab was closed and its remembered page
+    restored to 24. The app is left open in front in the **light** theme with
+    `Reference 3.pdf` page 20 at Fit page 93%, annotation off, toolbar pinned, only
+    Reference 3 open, no selection or tooltip.
