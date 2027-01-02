@@ -3483,3 +3483,116 @@ character is intact. The pen shapes stay fully opaque black.
 - Handover: Reference 3.pdf page 20, 100%, window in front, drawing off
   (Read-only), 0 ink pixels, no text marks, no selection, no popup, pen black
   ballpoint size 1.2 with straight and wavy off.
+## Step 42 - Selection handles, diamond, Delete key, highlighter open shapes (2027-01-03)
+
+Scope: selection handles and rotate point, a new diamond shape for
+hold-to-convert, the Delete key, and the highlighter's converted line/arrow.
+Nothing else changed.
+
+### 1. Selection handles and rotate point (root cause found)
+
+The frame and the colour/Copy/Duplicate/Delete bar were always clickable, but
+the corner handles and the rotate point only became clickable when the Select
+tool was active (`.ink-select--live`). A held stroke is committed **and
+auto-selected while the pen or highlighter is still active**, so right after a
+conversion the user saw a selection with a working bar and dead handles. In the
+CDP run the shape had `class="ink-select"` (not live) and an attempted drag on
+the east handle fell through to the canvas: it cleared the selection and drew a
+short pen line instead. That is the reported bug.
+
+Fix in `src/PageView.tsx` and `src/App.css`:
+
+- Handles are interactive whenever the page's ink layer is enabled (any
+  annotation tool), and stay static in Read-only. The selection exists at that
+  moment, so resize/rotate work in the same tool that created the shape.
+- Four new mid-edge handles (north, east, south, west) with the matching
+  resize cursors. Resize now scales only the axes the handle owns, so an edge
+  drag stretches one side instead of shrinking both; corners still scale both,
+  Shift keeps the corner drag uniform.
+- The rotate point is 14 px instead of 12 px.
+- The action bar is clamped 245 px inside the page, so it can no longer slide
+  off the window when the selection sits near the page's left edge (it did in
+  the Step 41 screenshots).
+
+Visible proof (CDP mouse at the handle centres, human timing, Reference 3.pdf
+page 20 at 100%):
+
+- East edge handle dragged 40 px: box width 21.42% -> 28.03% during the drag,
+  27.97% after release, height unchanged at 12.68%.
+- Rotate point dragged a quarter turn: the degree label read `90°` while the
+  pointer was down, and the commit turned the box to 16.41% x 21.62%.
+- The handles visible in `s42-delete.png` / `s42-hi-open.png` include the four
+  edge handles and the rotate circle.
+
+### 2. Diamond for hold-to-convert
+
+`src/ink.ts`:
+
+- `ShapeKind` gained `diamond`; `RECOGNIZED_KINDS` lists it. The shape tool row
+  still shows its five kinds, so a diamond only comes from a held sketch.
+- `polygonOutline` draws it from the four side middles of the gesture's own box;
+  `shapeHitPoints` and `shapePath` share that outline, so eraser and hit-testing
+  match the drawing.
+- New `diamondLike` test: the loop's own extremes (top, bottom, left, right)
+  must be four distinct samples sitting on the middle of a box side, and the
+  four box corners must stay empty. A square, circle, pentagon or cloud touches
+  or crowds its box corners, so none of them wins. The test runs after the
+  polygon family and before the box fallback and the round family, so it cannot
+  steal any shape that already converted before this step.
+- Why not corners: the corner detector merged two tips of a rough diamond
+  (three corners, straight edges false), so the corner-based version could not
+  be used.
+
+Offline self-test (`recognizeStroke` on generated rough sketches, deterministic
+jitter 1.6-2 px, low-frequency wobble, 5-6% of the outline missing, 3 seeds):
+**54/54**, including 6 diamond samples (equal and wide). No earlier shape
+regressed: square, rectangle, circle, ellipse, triangle both ways, pentagon,
+cloud, line, arrow, scribble and handwriting all still pass.
+
+Visible proof (`s42-diamond-pen.png`): a rough 130x100 pen diamond was held for
+950 ms and committed as a clean four-sided diamond at exactly the drawn extent
+(196x151 device px at ratio 1.5 = 130x100 CSS px).
+
+### 3. Delete key
+
+`src/DocViewer.tsx`: a window keydown listener deletes the current ink selection
+on Delete or Backspace, one undo step, and does nothing when the focus is in an
+input, textarea, select or contenteditable element, or with Ctrl/Alt/Meta held.
+
+Visible proof: with a converted diamond selected, Delete took the page from 1361
+ink pixels to 0 and removed the selection box; Ctrl+Z brought all 1361 pixels
+back. `s42-delete.png`.
+
+### 4. Highlighter line and arrow
+
+Measured with a clean Highlighter tool state (the Step 41 grid had been drawn
+while the pill was in a mixed state, which is why the shapes in those
+screenshots were huge and misplaced), a converted highlighter diamond, line and
+arrow sit exactly on the box that was drawn:
+
+- diamond sketched at 380,160 (110x90 CSS): highlight pixels span 317-441 x
+  106-211 CSS, i.e. the drawn box plus the 18 px stroke width;
+- the line and the arrow keep their own short extents, and the arrow's head
+  shows as the extra 15 px at the end of its box.
+
+They stay highlighter strokes: same colour, same size, flattened in the scratch
+buffer and composited once at the highlighter alpha with multiply, so the page
+text reads through them (`s42-hi-open.png`). The long "band across the page" of
+Step 41 did not reproduce with a clean tool state; because the highlighter is
+18 px wide, a converted open shape is a thick band by design. At that width the
+arrow head is only a small widening of the end, which is the honest limit of a
+highlighter arrow.
+
+### 5. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass (391.88 kB, gzip 119.92 kB).
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 100%, window in front, drawing off
+  (Read-only), 0 ink pixels, no text marks, no selection, no popup, no pen
+  popover; pen black ballpoint size 1.2 with straight and wavy off.
+
+Time: the 55-minute target and the 65-minute stop both passed. The handle root
+cause, the diamond, Delete and the highlighter measurements are complete and
+pushed; the only open point is that a highlighter arrow head is hard to
+recognise at the 18 px highlighter width.

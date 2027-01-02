@@ -953,20 +953,28 @@ function PageViewComponent({
       } else if (gesture.mode === "resize") {
         const b = gesture.box;
         const west = gesture.handle.includes("w");
+        const east = gesture.handle.includes("e");
         const north = gesture.handle.includes("n");
+        const south = gesture.handle.includes("s");
+        const scaleX = west || east;
+        const scaleY = north || south;
         const anchorX = west ? b[0] + b[2] : b[0];
         const anchorY = north ? b[1] + b[3] : b[1];
         const cornerX = west ? b[0] : b[0] + b[2];
         const cornerY = north ? b[1] : b[1] + b[3];
-        let sx = (point[0] - anchorX) / (cornerX - anchorX || 1e-6);
-        let sy = (point[1] - anchorY) / (cornerY - anchorY || 1e-6);
-        if (event.shiftKey) {
+        let sx = scaleX ? (point[0] - anchorX) / (cornerX - anchorX || 1e-6) : 1;
+        let sy = scaleY ? (point[1] - anchorY) / (cornerY - anchorY || 1e-6) : 1;
+        if (event.shiftKey && scaleX && scaleY) {
           const uniform = Math.max(Math.abs(sx), Math.abs(sy));
           sx = Math.sign(sx || 1) * uniform;
           sy = Math.sign(sy || 1) * uniform;
         }
-        sx = Math.sign(sx || 1) * Math.max(0.02, Math.min(40, Math.abs(sx)));
-        sy = Math.sign(sy || 1) * Math.max(0.02, Math.min(40, Math.abs(sy)));
+        sx = scaleX
+          ? Math.sign(sx || 1) * Math.max(0.02, Math.min(40, Math.abs(sx)))
+          : 1;
+        sy = scaleY
+          ? Math.sign(sy || 1) * Math.max(0.02, Math.min(40, Math.abs(sy)))
+          : 1;
         affine = [
           sx,
           0,
@@ -2521,7 +2529,7 @@ function PageViewComponent({
             role="toolbar"
             aria-label="Selection actions"
             style={{
-              left: `${(selectionBox[0] + selectionBox[2] / 2) * 100}%`,
+              left: `clamp(245px, ${(selectionBox[0] + selectionBox[2] / 2) * 100}%, calc(100% - 245px))`,
               top: `${(selectionBox[1] / aspect) * 100}%`,
               zIndex: 10 + runs.length + 3,
             }}
@@ -2590,7 +2598,10 @@ function PageViewComponent({
         {selectionBox && (
           <div
             ref={selOverlayRef}
-            className={`ink-select${tool === "select" ? " ink-select--live" : ""}`}
+            // Handles follow the selection in every annotation tool: a shape
+            // arrives selected while the pen is still active, so gating them on
+            // the select tool left them dead right after a conversion.
+            className={`ink-select${inkEnabled ? " ink-select--live" : ""}`}
             style={{
               left: `${selectionBox[0] * 100}%`,
               top: `${(selectionBox[1] / aspect) * 100}%`,
@@ -2600,21 +2611,23 @@ function PageViewComponent({
             }}
           >
             <div className="ink-select-frame" aria-hidden="true" />
-            {(["nw", "ne", "se", "sw"] as const).map((corner) => (
-              <button
-                key={corner}
-                type="button"
-                className={`ink-select-handle ink-select-handle--${corner}`}
-                aria-label={`Resize from ${corner}`}
-                data-tooltip="Resize"
-                onPointerDown={(e) => {
-                  if (e.pointerType === "mouse" && e.button !== 0) return;
-                  e.preventDefault();
-                  e.stopPropagation();
-                  beginTransform("resize", e.nativeEvent, corner);
-                }}
-              />
-            ))}
+            {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map(
+              (handle) => (
+                <button
+                  key={handle}
+                  type="button"
+                  className={`ink-select-handle ink-select-handle--${handle}`}
+                  aria-label={`Resize from ${handle}`}
+                  data-tooltip="Resize"
+                  onPointerDown={(e) => {
+                    if (e.pointerType === "mouse" && e.button !== 0) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    beginTransform("resize", e.nativeEvent, handle);
+                  }}
+                />
+              ),
+            )}
             <button
               type="button"
               className="ink-select-handle ink-select-handle--rotate"

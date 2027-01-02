@@ -2352,16 +2352,20 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
 }
 
 .ink-select-handle--nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.ink-select-handle--n { left: 50%; top: -6px; margin-left: -5.5px; cursor: ns-resize; }
+.ink-select-handle--e { right: -6px; top: 50%; margin-top: -5.5px; cursor: ew-resize; }
+.ink-select-handle--s { left: 50%; bottom: -6px; margin-left: -5.5px; cursor: ns-resize; }
+.ink-select-handle--w { left: -6px; top: 50%; margin-top: -5.5px; cursor: ew-resize; }
 .ink-select-handle--ne { right: -6px; top: -6px; cursor: nesw-resize; }
 .ink-select-handle--se { right: -6px; bottom: -6px; cursor: nwse-resize; }
 .ink-select-handle--sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
 
 .ink-select-handle--rotate {
   left: 50%;
-  top: -26px;
-  width: 12px;
-  height: 12px;
-  margin-left: -6px;
+  top: -28px;
+  width: 14px;
+  height: 14px;
+  margin-left: -7px;
   border-radius: 50%;
   cursor: grab;
 }

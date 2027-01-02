@@ -16,6 +16,7 @@ export type ShapeKind =
   | "square"
   | "triangle"
   | "pentagon"
+  | "diamond"
   | "cloud";
 
 /** Kinds a rough held stroke can turn into. */
@@ -26,6 +27,7 @@ export const RECOGNIZED_KINDS: ShapeKind[] = [
   "ellipse",
   "triangle",
   "pentagon",
+  "diamond",
   "line",
   "arrow",
   "cloud",
@@ -284,6 +286,14 @@ function polygonOutline(kind: ShapeKind, from: PagePoint, to: PagePoint): PagePo
   const rx = (maxX - minX) / 2;
   const ry = (maxY - minY) / 2;
   const points: PagePoint[] = [];
+  if (kind === "diamond") {
+    points.push([cx, minY]);
+    points.push([maxX, cy]);
+    points.push([cx, maxY]);
+    points.push([minX, cy]);
+    points.push([cx, minY]);
+    return points;
+  }
   if (kind === "triangle") {
     const pointDown = to[1] < from[1];
     points.push([cx, pointDown ? maxY : minY]);
@@ -345,7 +355,7 @@ function shapeHitPoints(stroke: Stroke): PagePoint[] {
   if (!kind || stroke.points.length < 2) return stroke.points;
   const [from, to] = stroke.points;
   const points: PagePoint[] = [];
-  if (kind === "triangle" || kind === "pentagon" || kind === "cloud") {
+  if (kind === "diamond" || kind === "triangle" || kind === "pentagon" || kind === "cloud") {
     return polygonOutline(kind, from, to);
   }
   if (kind === "rectangle" || kind === "ellipse") {
@@ -1062,7 +1072,12 @@ export function shapePath(
     path.arc(fx, fy, radius, 0, Math.PI * 2);
     return path;
   }
-  if (kind === "triangle" || kind === "pentagon" || kind === "cloud") {
+  if (
+    kind === "diamond" ||
+    kind === "triangle" ||
+    kind === "pentagon" ||
+    kind === "cloud"
+  ) {
     const outline = polygonOutline(kind, from, to);
     if (outline.length < 2) return null;
     path.moveTo(outline[0][0] * pageWidthCss, outline[0][1] * pageWidthCss);
@@ -1529,7 +1544,69 @@ function pentagonLike(loop: PagePoint[], corners: number[]): boolean {
   return true;
 }
 
-/** A square or a rectangle for the given box and aspect ratio. */
+/**
+ * A diamond keeps its four extremes on the middle of a box side and leaves the
+ * box corners empty. A square, circle or cloud touches its own corners, and a
+ * pentagon or triangle has an extreme away from a side middle, so neither wins.
+ */
+function diamondLike(
+  loop: PagePoint[],
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+): boolean {
+  const n = loop.length;
+  if (n < 16) return false;
+  const width = maxX - minX;
+  const height = maxY - minY;
+  if (width <= 0 || height <= 0) return false;
+  let top = 0;
+  let bottom = 0;
+  let left = 0;
+  let right = 0;
+  for (let i = 1; i < n; i++) {
+    const [x, y] = loop[i];
+    if (y < loop[top][1]) top = i;
+    if (y > loop[bottom][1]) bottom = i;
+    if (x < loop[left][0]) left = i;
+    if (x > loop[right][0]) right = i;
+  }
+  const apart = (a: number, b: number): boolean => {
+    const delta = Math.abs(a - b);
+    return Math.min(delta, n - delta) >= 4;
+  };
+  const indices = [top, bottom, left, right];
+  for (let i = 0; i < indices.length; i++) {
+    for (let j = i + 1; j < indices.length; j++) {
+      if (!apart(indices[i], indices[j])) return false;
+    }
+  }
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+  if (Math.abs(loop[top][0] - midX) > 0.22 * width) return false;
+  if (Math.abs(loop[bottom][0] - midX) > 0.22 * width) return false;
+  if (Math.abs(loop[left][1] - midY) > 0.22 * height) return false;
+  if (Math.abs(loop[right][1] - midY) > 0.22 * height) return false;
+  const corners: PagePoint[] = [
+    [minX, minY],
+    [maxX, minY],
+    [maxX, maxY],
+    [minX, maxY],
+  ];
+  const empty = 0.26 * Math.min(width, height);
+  for (const corner of corners) {
+    let nearest = Infinity;
+    for (const point of loop) {
+      const distance = Math.hypot(point[0] - corner[0], point[1] - corner[1]);
+      if (distance < nearest) nearest = distance;
+    }
+    if (nearest < empty) return false;
+  }
+  return true;
+}
+
+/** How many digits of the aspect ratio still count as a square. */
 function boxShape(aspect: number): ShapeKind {
   return aspect >= 0.82 && aspect <= 1.22 ? "square" : "rectangle";
 }
@@ -1676,6 +1753,11 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
     if (corners.length === 5 && pentagonLike(f.loop, corners)) {
       return { kind: "pentagon", ...box };
     }
+  }
+
+  // A diamond is four straight runs between the middles of its own box sides.
+  if (diamondLike(f.loop, f.minX, f.maxX, f.minY, f.maxY)) {
+    return { kind: "diamond", ...box };
   }
 
   // A box sketched fast has rounded corners, so the corner count can miss;

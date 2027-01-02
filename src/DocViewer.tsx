@@ -4091,6 +4091,34 @@ function DocViewerComponent({
     [pushUndo, snapshotNow],
   );
 
+  // Delete (or Backspace) removes the current ink selection as one undo step.
+  // Typing in a field keeps its own Delete behaviour.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Delete" && event.key !== "Backspace") return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          target.isContentEditable ||
+          tag === "INPUT" ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT"
+        ) {
+          return;
+        }
+      }
+      const selection = inkSelectionRef.current;
+      if (!selection) return;
+      if (selection.ids.length === 0 && selection.markIds.length === 0) return;
+      event.preventDefault();
+      handleSelectionDelete(selection.page, selection.ids, selection.markIds);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSelectionDelete]);
+
   const handleSelectionDuplicate = useCallback(
     (page: number, ids: string[], markIds: number[]) => {
       if (ids.length === 0 && markIds.length === 0) return;
