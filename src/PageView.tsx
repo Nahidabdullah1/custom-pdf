@@ -76,7 +76,9 @@ export type PageLinkBox = {
 // at high zoom (a 600% page is ~39M pixels per layer). Strokes are stored as
 // vectors, so the backing store can be capped: the default limit keeps 100%
 // and 300% untouched and only shrinks the raster scale at extreme zoom.
-const INK_MAX_CANVAS_PIXELS = 6_000_000;
+// 16M keeps a 400% page at full device resolution (a 583 px page at 400% is
+// 7.7M device pixels); the budget only trims supersampling above 1:1.
+const INK_MAX_CANVAS_PIXELS = 16_000_000;
 
 /** A sharp, partially rendered rectangle of the page (high-zoom region). */
 export type PageRegion = {
@@ -749,7 +751,9 @@ function PageViewComponent({
 
     const dpr = window.devicePixelRatio || 1;
     const capScale = Math.sqrt(INK_MAX_CANVAS_PIXELS / Math.max(1, width * height));
-    const ratio = Math.max(0.25, Math.min(dpr, capScale));
+    // Never below one device pixel per CSS pixel: a lower ratio is exactly the
+    // "stretched bitmap" look, so the cap may only trim supersampling above 1x.
+    const ratio = Math.min(dpr, Math.max(1, capScale));
     const pixelWidth = Math.max(1, Math.round(width * ratio));
     const pixelHeight = Math.max(1, Math.round(height * ratio));
     sizeRef.current = { width, height };
@@ -831,6 +835,7 @@ function PageViewComponent({
             stroke.color,
             stroke.size,
             stroke.edge,
+            clip ?? undefined,
           );
         }
       }
@@ -917,6 +922,7 @@ function PageViewComponent({
             stroke.color,
             stroke.size,
             stroke.edge,
+            box,
           );
         }
       }

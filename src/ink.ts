@@ -82,8 +82,11 @@ export function wavyPoints(
   const lengthCss = Math.hypot(dx, dy) * pageWidthCss;
   if (lengthCss < 1 || pageWidthCss <= 0) return [from, to];
   const scale = pageWidthCss / INK_REFERENCE_WIDTH;
+  // Amplitude is stored in page units (fractions of the page width);
+  // wavelength stays in CSS pixels, the same unit as lengthCss below. Mixing
+  // the two made the wave alias, so its period changed with drag speed.
   const amplitude = WAVE_AMPLITUDE_CSS / pageWidthCss;
-  const wavelength = Math.max(6, WAVE_LENGTH_CSS * scale) / pageWidthCss;
+  const wavelength = Math.max(6, WAVE_LENGTH_CSS * scale);
   const steps = Math.max(8, Math.min(600, Math.ceil(lengthCss / 2)));
   const nx = lengthCss > 0 ? -dy / Math.hypot(dx, dy) : 0;
   const ny = lengthCss > 0 ? dx / Math.hypot(dx, dy) : 0;
@@ -732,10 +735,23 @@ export function compositeHighlight(
   color: string = HIGHLIGHT_COLOR,
   size: number = HIGHLIGHT_WIDTH,
   edge: HighlightEdge = "chisel",
+  // CSS-px region that actually has to be repainted. Clearing, copying and
+  // reading back only this box keeps a partial erase cheap on a large page.
+  clipCss?: readonly [number, number, number, number],
 ): void {
+  const scale = pageWidthCss > 0 ? scratch.width / pageWidthCss : 1;
   scratchCtx.save();
   scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
-  scratchCtx.clearRect(0, 0, scratch.width, scratch.height);
+  if (clipCss) {
+    scratchCtx.clearRect(
+      clipCss[0] * scale,
+      clipCss[1] * scale,
+      clipCss[2] * scale,
+      clipCss[3] * scale,
+    );
+  } else {
+    scratchCtx.clearRect(0, 0, scratch.width, scratch.height);
+  }
   scratchCtx.restore();
 
   const widthCss = size * (pageWidthCss / INK_REFERENCE_WIDTH);
@@ -773,7 +789,15 @@ export function compositeHighlight(
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalAlpha = HIGHLIGHT_ALPHA;
   ctx.globalCompositeOperation = "multiply";
-  ctx.drawImage(scratch, 0, 0);
+  if (clipCss) {
+    const sx = Math.max(0, Math.floor(clipCss[0] * scale) - 1);
+    const sy = Math.max(0, Math.floor(clipCss[1] * scale) - 1);
+    const sw = Math.min(scratch.width - sx, Math.ceil(clipCss[2] * scale) + 2);
+    const sh = Math.min(scratch.height - sy, Math.ceil(clipCss[3] * scale) + 2);
+    if (sw > 0 && sh > 0) ctx.drawImage(scratch, sx, sy, sw, sh, sx, sy, sw, sh);
+  } else {
+    ctx.drawImage(scratch, 0, 0);
+  }
   ctx.restore();
 }
 

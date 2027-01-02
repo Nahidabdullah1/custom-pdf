@@ -2246,3 +2246,76 @@
     (whole, 22, no filters), shapes default (rectangle, snap off), select default
     (marquee), pill horizontal and collapsed, no ink or highlights on the visible
     page.
+## Step 30 - Pen sharpness, clean erasing, fixed wavy wavelength (2027-01-02)
+
+- Pen sharpness (`src/PageView.tsx`):
+  - Root cause: Step 29 lowered the ink canvas pixel budget to 6M and let the raster
+    scale fall below one device pixel per CSS pixel. At 400% the page bitmap was
+    rendered at 0.885x and stretched by CSS, which is exactly the jagged,
+    low-resolution look.
+  - The budget is now 16M and the raster scale is floored at 1 device pixel per CSS
+    pixel, so the cap can only trim supersampling above 1x and never softens ink.
+    The wet stroke canvas uses the same ratio, so the live stroke is drawn sharp too.
+    The existing behaviour is kept: a zoom step only stretches the page and a sharp
+    repaint follows 180 ms after the zoom settles, plus one after every commit.
+- Clean erasing (`src/ink.ts`, `src/PageView.tsx`):
+  - The highlighter flattening buffer was cleared, filled and copied for the whole
+    page on every repaint, which made a partial highlighter erase cost 28.5 ms p95.
+    `compositeHighlight` now takes the CSS region being repainted and clears and
+    copies only that box.
+  - Partial erase keeps cutting with the swept path (square bite per sample), so the
+    cut span is fully transparent and the untouched parts are not moved or reshaped.
+- Wavy line (`src/ink.ts`):
+  - Root cause: the sine wavelength was stored in page units (a fraction of the page
+    width) while the phase was computed from a length in CSS pixels. The mismatched
+    units made the wave alias into a near-random pattern whose visible period
+    depended on how the drag was sampled, so it changed with speed and direction.
+  - Wavelength and phase are now both in CSS pixels, amplitude stays in page units.
+- Test (CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, human pacing, no
+  GUI automation), Reference 3.pdf:
+  - Ink canvas backing size and device ratio while drawing a curved pen stroke:
+    - 100%: page 612 CSS px, canvas 918x1188, ratio 1.5, devicePixelRatio 1.5,
+      draw frames p50 16.7 / p95 18.9 ms.
+    - 235%: page 1438.2 CSS px, canvas 2157x2792, ratio 1.5, p50 16.7 / p95 17.7 ms.
+    - 400%: page 2448 CSS px, canvas 3516x4550, ratio 1.436, p50 16.6 / p95 18.1 ms.
+      With the Step 29 6M budget the same page was 0.885 device pixels per CSS pixel,
+      which is the stretched-bitmap look this step removes.
+  - Partial erase at 235%, pen stroke: 2410 ink pixels in a 401.3x2 CSS px box before;
+    after the sweep a 22 px run of columns inside the stroke was fully transparent,
+    the remaining bbox was unchanged at (518, 929.3, 401.3, 2), and Ctrl+Z restored
+    2410 pixels exactly. Erase frames p50 16.7 / p95 18.3 ms.
+  - Partial erase at 235%, freehand highlighter: 37334 -> 35339 pixels, a 23.3 px
+    fully transparent gap, bbox unchanged at (500.7, 1001.3, 436, 37.3), undo
+    37334 pixels exactly. Erase frames p50 16.6 / p95 19.0 ms (28.5 ms before the
+    buffer clip).
+  - Partial erase of a text highlight: 7 boxes before, 15 after the middle cut (each
+    touched line box split in two) and 0 boxes crossing the cut; Ctrl+Z restored the
+    7 original boxes.
+  - Wavy wavelength at 100% (page width 918 CSS px, so the nominal 26 px reference
+    wavelength is 35.1 px): slow drag 35.1 px (min 35, max 36), fast drag 35.1 px
+    (min 35, max 36), 45-degree diagonal drag 35.1 px (min 35, max 36); peak-to-peak
+    height 5.1 px in all three runs.
+  - `npx tsc --noEmit` clean; `npm run build` pass (380.36 kB); `cargo test`:
+    6 passed, 0 failed, 4 ignored.
+- Problems / limits:
+  - Time: the step ran past the 55-minute stop line (about 75 minutes). The overrun
+    went to three measurement runs: the first two were invalid because the pages
+    still held ink from earlier steps (pixel counts and the gap test were polluted)
+    and because an undo key was dispatched without the Ctrl modifier.
+  - At 400% the raster scale is 1.436 instead of the full 1.5 device ratio, because
+    the 16M pixel budget trims the last bit of supersampling; it is still above one
+    device pixel per CSS pixel, so ink is not stretched. Above that zoom the floor
+    keeps it at exactly 1 device pixel per CSS pixel.
+  - The antialiasing check (distinct partial-alpha levels on a cut through a diagonal
+    stroke) measured 3 levels at every zoom; a 3.2 px stroke only has a few partial
+    pixels on a vertical cut, so the resolution ratio above is the real evidence.
+  - Erasing still cuts text highlights with square bites along the sampled path, so a
+    diagonal partial cut has a stair-step edge at the pixel level (no leftovers, no
+    window of half-erased pixels).
+  - Only Reference 3.pdf was exercised; no dr.pdf sample this step.
+  - Handover: Reference 3.pdf, page 20, Fit page, windowed, Read-only, no selection,
+    drawing off, pen defaults (black ballpoint 3.2, no ruled or wavy line),
+    highlighter defaults (yellow, 18, rectangular, straight off), eraser defaults
+    (whole, 22, no filters), shapes default (rectangle, snap off), select default
+    (marquee), pill horizontal and collapsed, no ink or highlights on the visible
+    page.
