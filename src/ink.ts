@@ -594,6 +594,7 @@ function buildChiselPath(
   points: PagePoint[],
   pageWidthCss: number,
   widthCss: number,
+  rounded: boolean,
 ): Path2D | null {
   if (points.length === 0 || pageWidthCss <= 0) return null;
   const { xs, ys } = smoothCenterline(points, pageWidthCss);
@@ -630,8 +631,16 @@ function buildChiselPath(
     right.push([xs[i] - nx * half, ys[i] - ny * half]);
   }
 
-  traceEdge(path, left, false, true);
-  traceEdge(path, right, true, false);
+  if (rounded) {
+    traceEdge(path, left, false, true);
+    traceEdge(path, right, true, false);
+  } else {
+    // OneNote-style chisel: a plain polygon. Constant width, sharp corners,
+    // and both ends are straight cuts perpendicular to the stroke direction.
+    path.moveTo(left[0][0], left[0][1]);
+    for (let i = 1; i < left.length; i++) path.lineTo(left[i][0], left[i][1]);
+    for (let i = right.length - 1; i >= 0; i--) path.lineTo(right[i][0], right[i][1]);
+  }
   path.closePath();
   return path;
 }
@@ -657,7 +666,7 @@ export function compositeHighlight(
   scratchCtx.restore();
 
   const widthCss = size * (pageWidthCss / INK_REFERENCE_WIDTH);
-  const path = buildChiselPath(points, pageWidthCss, widthCss);
+  const path = buildChiselPath(points, pageWidthCss, widthCss, edge === "round");
   if (!path) return;
   scratchCtx.fillStyle = color;
   scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
@@ -667,24 +676,21 @@ export function compositeHighlight(
   // mode skips the last interior disc so the flat end is not rounded off.
   const centerline = smoothCenterline(points, pageWidthCss);
   const n = centerline.xs.length;
-  // A disc near an end sticks out past a flat cap by up to its radius, so the
-  // chisel mode keeps the round-join discs a full radius away from both ends:
-  // a straight stroke keeps two exact rectangular cuts and no rounding at all.
-  const guard = Math.ceil(widthCss / 2) + 1;
-  const firstDisc = edge === "round" ? 1 : 1 + guard;
-  const lastDisc = edge === "round" ? n - 2 : n - 1 - guard;
-  if (n > 2 && firstDisc <= lastDisc) {
+  // Round mode: a disc at every interior sample plus one at each end. The
+  // chisel ribbon is a sharp polygon and takes no discs at all, so its ends stay
+  // exactly rectangular.
+  if (edge === "round" && n > 2) {
+    const firstDisc = 1;
+    const lastDisc = n - 2;
     const radius = widthCss / 2;
     scratchCtx.beginPath();
     for (let i = firstDisc; i <= lastDisc; i++) {
       scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
       scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
     }
-    if (edge === "round") {
-      for (const i of [0, n - 1]) {
-        scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
-        scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
-      }
+    for (const i of [0, n - 1]) {
+      scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
+      scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
     }
     scratchCtx.fill();
   }

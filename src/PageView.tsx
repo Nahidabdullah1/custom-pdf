@@ -254,7 +254,7 @@ function PageViewComponent({
 
   // Strokes drawn with the same tool form one run; a tool change starts a new
   // run so the layers follow the real drawing order.
-  const runs = useMemo(() => {
+  const recomputeRuns = useCallback((): StrokeRun[] => {
     const strokes = strokesByPageRef.current.get(pageIndex) ?? [];
     const list: StrokeRun[] = [];
     for (const stroke of strokes) {
@@ -263,7 +263,9 @@ function PageViewComponent({
       else list.push({ tool: stroke.tool, strokes: [stroke] });
     }
     return list;
-  }, [inkVersion, pageIndex, strokesByPageRef]);
+  }, [pageIndex, strokesByPageRef]);
+
+  const runs = useMemo(() => recomputeRuns(), [inkVersion, recomputeRuns]);
   runsRef.current = runs;
 
   // Redraw every finished-stroke layer, stacked in drawing order.
@@ -295,6 +297,11 @@ function PageViewComponent({
     scratchCtxRef.current = scratchCtx;
 
     const list = runsRef.current;
+    for (const [index, canvas] of runCanvasesRef.current) {
+      if (index < list.length) continue;
+      const ctx = canvas.getContext("2d");
+      if (ctx) clearCanvas(ctx);
+    }
     for (let i = 0; i < list.length; i++) {
       const canvas = runCanvasesRef.current.get(i);
       if (!canvas) continue;
@@ -481,9 +488,10 @@ function PageViewComponent({
   useEffect(() => {
     return inkBusRef.current.subscribe(pageIndex, (rect) => {
       if (sizeRef.current.width <= 0) return;
+      runsRef.current = recomputeRuns();
       redrawDry(rect ?? undefined);
     });
-  }, [inkBusRef, pageIndex, redrawDry]);
+  }, [inkBusRef, pageIndex, redrawDry, recomputeRuns]);
 
   // ---- Text selection and links -------------------------------------------
   // Selection works on PDFium text boxes, so it stays exact at any zoom,

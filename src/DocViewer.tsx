@@ -685,6 +685,9 @@ function DocViewerComponent({
   const pinchBaseZoomRef = useRef<number | null>(null);
   const pinchRafRef = useRef<number | null>(null);
   const pinchSettleRef = useRef<number | null>(null);
+  // Scale currently painted on the stack; the preview lerps this towards the
+  // finger target every frame so zoom glides instead of stepping.
+  const pinchScaleRef = useRef(1);
 
   // Rendered images are keyed by render scale + page. The cache is shared
   // across zoom levels but still capped at MAX_CACHED_PAGES entries.
@@ -892,6 +895,7 @@ function DocViewerComponent({
     pinchPageAnchorRef.current = null;
     pinchLogRef.current = 0;
     pinchBaseZoomRef.current = null;
+    pinchScaleRef.current = 1;
     wheelZoomRef.current = 0;
   }, []);
 
@@ -1828,7 +1832,13 @@ function DocViewerComponent({
     inkBumpRafRef.current = window.requestAnimationFrame(() => {
       inkBumpRafRef.current = null;
       for (const [page, rect] of inkDirtyRef.current) {
-        inkBusRef.current.emit(page, rect);
+        // Stored as a min/max box; the pages expect [x, y, width, height].
+        inkBusRef.current.emit(page, [
+          rect[0],
+          rect[1],
+          Math.max(0.001, rect[2] - rect[0]),
+          Math.max(0.001, rect[3] - rect[1]),
+        ]);
       }
       inkDirtyRef.current.clear();
     });
@@ -3500,9 +3510,15 @@ function DocViewerComponent({
       const base = pinchBaseZoomRef.current;
       if (!stack || !origin || base === null) return;
       const next = clamp(base * Math.exp(pinchLogRef.current), MIN_ZOOM, MAX_ZOOM);
-      const factor = next / zoomRef.current;
+      const target = next / zoomRef.current;
+      const current = pinchScaleRef.current;
+      const eased = current + (target - current) * 0.32;
+      pinchScaleRef.current = Math.abs(target - eased) < 0.0015 ? target : eased;
       stack.style.transformOrigin = `${origin.x}px ${origin.y}px`;
-      stack.style.transform = `translateX(0px) scale(${factor})`;
+      stack.style.transform = `translateX(0px) scale(${pinchScaleRef.current})`;
+      if (pinchScaleRef.current !== target) {
+        pinchRafRef.current = window.requestAnimationFrame(applyPinchPreview);
+      }
     };
 
     const commitPinch = () => {
@@ -3517,6 +3533,7 @@ function DocViewerComponent({
       pinchPageAnchorRef.current = null;
       pinchLogRef.current = 0;
       pinchBaseZoomRef.current = null;
+      pinchScaleRef.current = 1;
       if (pinchRafRef.current !== null) {
         cancelAnimationFrame(pinchRafRef.current);
         pinchRafRef.current = null;
@@ -3548,6 +3565,7 @@ function DocViewerComponent({
           pinchOriginRef.current = { x: e.clientX - rect.left, y: e.clientY - rect.top };
           pinchPageAnchorRef.current = captureAnchorAt(e.clientX, e.clientY);
           pinchBaseZoomRef.current = zoomRef.current;
+          pinchScaleRef.current = 1;
           pinchLogRef.current = 0;
         }
         // 1:1 with the finger: Chromium reports ln(scale) x 100 as deltaY.

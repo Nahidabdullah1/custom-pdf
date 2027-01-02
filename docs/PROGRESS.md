@@ -2094,3 +2094,67 @@
     defaults (yellow, 18, rectangular, straight off), eraser defaults (whole,
     22, no filters), shapes default (rectangle, snap off), pill horizontal and
     collapsed, no ink or highlights on the visible page.
+## Step 28 - Eraser regression fixed, OneNote chisel, smoothed pinch (2027-01-02)
+
+- Eraser regression (`src/PageView.tsx`, `src/DocViewer.tsx`):
+  - Root cause: the Step 27 change bus repainted a page from `runsRef`, which
+    is derived from the stroke map but only recomputed inside the `useMemo`
+    keyed on `inkVersion`. Erasing no longer bumps `inkVersion`, so the repaint
+    drew the old runs again over the erased area: the canvas looked unchanged
+    while the stroke list had already been mutated.
+  - Second bug on the same path: the dirty region was emitted as a min/max box
+    while the repaint expects `[x, y, width, height]`, so the clip covered the
+    wrong area.
+  - Fixes: the bus handler now rebuilds the runs from the live stroke ref
+    before repainting (`recomputeRuns`), the emitted rect is converted to
+    width/height, and canvases of runs that disappeared are cleared so no stale
+    ink is left behind.
+- Chisel highlighter, OneNote style (`src/ink.ts`):
+  - Rectangular mode is now a plain polygon: constant width, straight edges,
+    sharp corners, both ends cut perpendicular to the stroke direction, and no
+    discs anywhere (round mode keeps its joins and caps).
+  - Multiply and the layer/drawing-order rules are untouched.
+- Pinch smoothing (`src/DocViewer.tsx`):
+  - The preview scale is now lerped towards the finger target every animation
+    frame (32% of the remaining distance), so the page glides instead of
+    stepping. The settle timer still commits once through the normal zoom path.
+- Test (CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, human
+  pacing, no GUI automation), Reference 3.pdf:
+  - Eraser, page 42 at 100%, two pen strokes, 3636 ink px:
+    - whole-mode click on the top stroke: 3636 -> 1818 px (one stroke gone);
+      Ctrl+Z restored 3638 px.
+    - partial-mode sweeps through both strokes: 3392 px, then 3146 px, so both
+      modes cut again.
+    - frames during the 36-move sweeps: p50 16.7 ms, p95 17.9 ms / 17.8 ms,
+      max 46.1 ms with 2 frames over 20 ms on the first sweep and 0 on the
+      second.
+  - Eraser at 235% zoom, three long strokes and a 40-move sweep: p50 16.7 ms,
+    p95 17.6 ms, max 17.8 ms, 0 frames over 20 ms.
+  - Chisel, 45-degree diagonal stroke, 30 px highlighter: the middle column is
+    35 px tall and the ten columns at each end measure `[3,5,7,9,11,13,15,17,
+    19,21]`, a perfectly linear ramp (2 px per column) - a straight perpendicular
+    cut with no rounded cap (a round cap produced `[6,11,14,17,18,20,21,22]` in
+    Step 27). Both ends match exactly.
+  - Pinch: eight Ctrl+wheel deltas of -8 on a 100% page. The zoom box stayed at
+    100 for the whole gesture and the sampled stack scales ramped smoothly
+    `1.027, 1.045, 1.057, 1.065, 1.100, 1.124 ... 1.844, 1.860, 1.872, 1.880`
+    (40 distinct values, monotonic), then one commit to 190% after settling
+    (1.900x against exp(0.64) = 1.896 for 1:1 fingers). The page point under the
+    pointer moved 0.03 CSS px.
+  - `npx tsc --noEmit` clean; `npm run build` pass (364.67 kB); `cargo test`:
+    6 passed, 0 failed, 4 ignored.
+- Problems / limits:
+  - Time: the step reached the 60-minute stop line. The first eraser test run
+    was invalid because the stored eraser options still had "Highlighter only"
+    enabled from an earlier experiment, which made a pen stroke legitimately
+    unerasable; the eraser measurements above come from a clean run with both
+    filters off.
+  - Erase repaints still repaint every run layer of the page, clipped to the
+    changed region (not only the layer whose strokes changed).
+  - Shapes are still erased whole in both modes.
+  - Only Reference 3.pdf was exercised; no dr.pdf sample this step.
+  - Handover: Reference 3.pdf, page 20, Fit page, windowed, Read-only, no
+    selection, drawing off, pen defaults (black ballpoint 3.2), highlighter
+    defaults (yellow, 18, rectangular, straight off), eraser defaults (whole,
+    22, no filters), shapes default (rectangle, snap off), pill horizontal and
+    collapsed, no ink or highlights on the visible page.
