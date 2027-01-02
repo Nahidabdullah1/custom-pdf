@@ -2205,8 +2205,8 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
 
 /* Shapes: five separate vector tools sharing the pen colour and thickness. */
 .ink-shape-row {
-  display: flex;
-  flex-direction: row;
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
   align-items: center;
   gap: 3px;
 }
@@ -2216,7 +2216,6 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
-  flex: 1 1 0;
   min-width: 0;
   height: 26px;
   padding: 0;
@@ -2350,6 +2349,24 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
   pointer-events: none;
   z-index: 20;
 }
+
+/* Drag the frame border to move the whole selection, in every tool. The
+   handles sit above these strips, so pressing a handle still resizes. */
+.ink-select-move {
+  position: absolute;
+  pointer-events: none;
+  cursor: move;
+  z-index: 1;
+}
+
+.ink-select--live .ink-select-move {
+  pointer-events: auto;
+}
+
+.ink-select-move--n { left: 0; right: 0; top: -5px; height: 12px; }
+.ink-select-move--s { left: 0; right: 0; bottom: -5px; height: 12px; }
+.ink-select-move--e { top: 0; bottom: 0; right: -5px; width: 12px; }
+.ink-select-move--w { top: 0; bottom: 0; left: -5px; width: 12px; }
 
 .ink-select-handle--nw { left: -6px; top: -6px; cursor: nwse-resize; }
 .ink-select-handle--n { left: 50%; top: -6px; margin-left: -5.5px; cursor: ns-resize; }

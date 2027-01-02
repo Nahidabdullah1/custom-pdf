@@ -371,6 +371,7 @@ function PageViewComponent({
     from: PagePoint;
     to: PagePoint;
     anchor: PagePoint;
+    points?: PagePoint[];
   } | null>(null);
 
   const pageHeightCss = (widthCss * info.height) / Math.max(1, info.width);
@@ -1311,9 +1312,10 @@ function PageViewComponent({
 
     // Only the box this frame paints is cleared and clipped, so growing a
     // stroke at high zoom costs its own area, not the whole page bitmap.
+    const convertedNow = convertedRef.current;
     const points =
-      convertedRef.current && stroke.tool !== "shape"
-        ? [convertedRef.current.from, convertedRef.current.to]
+      convertedNow && stroke.tool !== "shape"
+        ? (convertedNow.points ?? [convertedNow.from, convertedNow.to])
         : stroke.points;
     let minX = Infinity;
     let minY = Infinity;
@@ -1349,7 +1351,7 @@ function PageViewComponent({
             ctx,
             scratch,
             scratchCtx,
-            [converted.from, converted.to],
+            converted.points ?? [converted.from, converted.to],
             width,
             stroke.color,
             stroke.size,
@@ -1371,7 +1373,7 @@ function PageViewComponent({
             ...stroke,
             tool: "shape",
             shape: converted.kind,
-            points: [converted.from, converted.to],
+            points: converted.points ?? [converted.from, converted.to],
           },
           width,
         );
@@ -2297,7 +2299,7 @@ function PageViewComponent({
           ...stroke,
           tool: "shape",
           shape: converted.kind,
-          points: [converted.from, converted.to],
+          points: converted.points ?? [converted.from, converted.to],
           edge: undefined,
         });
       } else if (converted && stroke.tool === "highlighter") {
@@ -2306,7 +2308,7 @@ function PageViewComponent({
         onStrokeCommitted(pageIndex, {
           ...stroke,
           shape: converted.kind,
-          points: [converted.from, converted.to],
+          points: converted.points ?? [converted.from, converted.to],
         });
       } else {
         onStrokeCommitted(pageIndex, stroke);
@@ -2611,6 +2613,19 @@ function PageViewComponent({
             }}
           >
             <div className="ink-select-frame" aria-hidden="true" />
+            {(["n", "e", "s", "w"] as const).map((edge) => (
+              <div
+                key={edge}
+                className={`ink-select-move ink-select-move--${edge}`}
+                aria-hidden="true"
+                onPointerDown={(e) => {
+                  if (e.pointerType === "mouse" && e.button !== 0) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  beginTransform("move", e.nativeEvent);
+                }}
+              />
+            ))}
             {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as const).map(
               (handle) => (
                 <button

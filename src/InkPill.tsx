@@ -224,6 +224,15 @@ function ShapeIcon({ kind }: { kind: ShapeKind }) {
   return (
     <Icon>
       {kind === "rectangle" && <rect x="4" y="6.5" width="16" height="11" />}
+      {kind === "square" && <rect x="5.5" y="5.5" width="13" height="13" />}
+      {kind === "triangle" && <path d="M12 4.5L20 19H4z" />}
+      {kind === "pentagon" && <path d="M12 4.6L19.6 10.1L16.7 19H7.3L4.4 10.1z" />}
+      {kind === "diamond" && <path d="M12 4l8 8-8 8-8-8z" />}
+      {kind === "cloud" && (
+        <>
+          <path d="M7.4 18.2a3.4 3.4 0 0 1-.3-6.8 4.6 4.6 0 0 1 8.6-1.6 3.5 3.5 0 0 1 1.4 6.8 3 3 0 0 1-2 1.6z" />
+        </>
+      )}
       {kind === "circle" && <circle cx="12" cy="12" r="7" />}
       {kind === "ellipse" && <ellipse cx="12" cy="12" rx="8.5" ry="5.5" />}
       {kind === "line" && <path d="M4.5 19L19.5 5" />}

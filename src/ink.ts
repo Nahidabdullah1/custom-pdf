@@ -35,8 +35,13 @@ export const RECOGNIZED_KINDS: ShapeKind[] = [
 
 export const SHAPE_KINDS: { kind: ShapeKind; name: string }[] = [
   { kind: "rectangle", name: "Rectangle" },
+  { kind: "square", name: "Square" },
   { kind: "circle", name: "Circle" },
   { kind: "ellipse", name: "Ellipse" },
+  { kind: "triangle", name: "Triangle" },
+  { kind: "pentagon", name: "Pentagon" },
+  { kind: "diamond", name: "Diamond" },
+  { kind: "cloud", name: "Cloud" },
   { kind: "line", name: "Line" },
   { kind: "arrow", name: "Arrow" },
 ];
@@ -355,6 +360,10 @@ function shapeHitPoints(stroke: Stroke): PagePoint[] {
   if (!kind || stroke.points.length < 2) return stroke.points;
   const [from, to] = stroke.points;
   const points: PagePoint[] = [];
+  if (kind === "triangle" && stroke.points.length >= 3) {
+    const vertices = stroke.points;
+    return [...vertices, vertices[0]];
+  }
   if (kind === "diamond" || kind === "triangle" || kind === "pentagon" || kind === "cloud") {
     return polygonOutline(kind, from, to);
   }
@@ -882,7 +891,14 @@ export function compositeHighlight(
     // A recognised shape keeps the exact outline the shape tool would draw
     // (same path, width, caps and joins), flattened in this buffer so it
     // multiplies like every other highlighter stroke.
-    const outline = shapePath(shape, points[0], points[1], pageWidthCss, size);
+    const outline = shapePath(
+      shape,
+      points[0],
+      points[1],
+      pageWidthCss,
+      size,
+      points.length >= 3 ? points : undefined,
+    );
     if (!outline) return;
     scratchCtx.strokeStyle = color;
     scratchCtx.lineWidth = lineWidth;
@@ -1004,7 +1020,13 @@ export function shapeEndpoints(
   let end: PagePoint = [to[0], to[1]];
   const dx = end[0] - from[0];
   const dy = end[1] - from[1];
-  if (shift) {
+  if (kind === "square") {
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    end = [
+      from[0] + (dx >= 0 ? side : -side),
+      from[1] + (dy >= 0 ? side : -side),
+    ];
+  } else if (shift) {
     if (kind === "rectangle" || kind === "ellipse") {
       const side = Math.max(Math.abs(dx), Math.abs(dy));
       end = [
@@ -1036,6 +1058,7 @@ export function shapePath(
   to: PagePoint,
   pageWidthCss: number,
   size: number,
+  vertices?: PagePoint[],
 ): Path2D | null {
   if (pageWidthCss <= 0) return null;
   const fx = from[0] * pageWidthCss;
@@ -1070,6 +1093,14 @@ export function shapePath(
     const radius = Math.hypot(tx - fx, ty - fy);
     if (radius < minSize) return null;
     path.arc(fx, fy, radius, 0, Math.PI * 2);
+    return path;
+  }
+  if (kind === "triangle" && vertices && vertices.length >= 3) {
+    path.moveTo(vertices[0][0] * pageWidthCss, vertices[0][1] * pageWidthCss);
+    for (let i = 1; i < vertices.length; i++) {
+      path.lineTo(vertices[i][0] * pageWidthCss, vertices[i][1] * pageWidthCss);
+    }
+    path.closePath();
     return path;
   }
   if (
@@ -1114,7 +1145,15 @@ export function drawShapeStroke(
   const kind = stroke.shape;
   if (!kind || stroke.points.length < 2 || pageWidthCss <= 0) return;
   const size = stroke.size ?? PEN_SIZE;
-  const path = shapePath(kind, stroke.points[0], stroke.points[1], pageWidthCss, size);
+  const vertices = stroke.points.length >= 3 ? stroke.points : undefined;
+  const path = shapePath(
+    kind,
+    stroke.points[0],
+    stroke.points[1],
+    pageWidthCss,
+    size,
+    vertices,
+  );
   if (!path) return;
   ctx.save();
   ctx.strokeStyle = stroke.color ?? INK_COLOR;
@@ -1126,7 +1165,13 @@ export function drawShapeStroke(
 }
 
 /** A clean shape recovered from a rough freehand gesture. */
-export type RecognizedShape = { kind: ShapeKind; from: PagePoint; to: PagePoint };
+export type RecognizedShape = {
+  kind: ShapeKind;
+  from: PagePoint;
+  to: PagePoint;
+  /** Exact outline vertices when the shape has to keep the drawn corners. */
+  points?: PagePoint[];
+};
 
 function clampUnit(value: number): number {
   return Math.max(-1, Math.min(1, value));
@@ -1544,6 +1589,110 @@ function pentagonLike(loop: PagePoint[], corners: number[]): boolean {
   return true;
 }
 
+/** Interior angle at `p`, in radians. */
+function vertexAngle(p: PagePoint, q: PagePoint, r: PagePoint): number {
+  const ux = q[0] - p[0];
+  const uy = q[1] - p[1];
+  const vx = r[0] - p[0];
+  const vy = r[1] - p[1];
+  const lengths = Math.hypot(ux, uy) * Math.hypot(vx, vy);
+  if (lengths < 1e-9) return 0;
+  return Math.acos(clampUnit((ux * vx + uy * vy) / lengths));
+}
+
+/**
+ * A sketched triangle with a corner close to 90 degrees is snapped to exactly
+ * 90: the shorter side turns about that corner, so the corner and the two other
+ * drawn vertices keep their positions.
+ */
+function snapRightTriangle(points: PagePoint[]): PagePoint[] {
+  if (points.length !== 3) return points;
+  const angles = [
+    vertexAngle(points[0], points[1], points[2]),
+    vertexAngle(points[1], points[0], points[2]),
+    vertexAngle(points[2], points[0], points[1]),
+  ];
+  let rightest = 0;
+  for (let i = 1; i < 3; i++) {
+    if (
+      Math.abs(angles[i] - Math.PI / 2) <
+      Math.abs(angles[rightest] - Math.PI / 2)
+    ) {
+      rightest = i;
+    }
+  }
+  if (Math.abs(angles[rightest] - Math.PI / 2) > (6 * Math.PI) / 180) {
+    return points;
+  }
+  const vertex = points[rightest];
+  const others = points.filter((_, index) => index !== rightest);
+  const [first, second] = others;
+  const firstLength = Math.hypot(first[0] - vertex[0], first[1] - vertex[1]);
+  const secondLength = Math.hypot(second[0] - vertex[0], second[1] - vertex[1]);
+  if (firstLength < 1e-9 || secondLength < 1e-9) return points;
+  const move = firstLength <= secondLength ? first : second;
+  const keep = move === first ? second : first;
+  const moveLength = Math.min(firstLength, secondLength);
+  const keepAngle = Math.atan2(keep[1] - vertex[1], keep[0] - vertex[0]);
+  const currentAngle = Math.atan2(move[1] - vertex[1], move[0] - vertex[0]);
+  const plus = keepAngle + Math.PI / 2;
+  const minus = keepAngle - Math.PI / 2;
+  const target =
+    Math.cos(currentAngle - plus) >= Math.cos(currentAngle - minus) ? plus : minus;
+  const turned: PagePoint = [
+    vertex[0] + Math.cos(target) * moveLength,
+    vertex[1] + Math.sin(target) * moveLength,
+  ];
+  return points.map((point) => (point === move ? turned : point));
+}
+
+/**
+ * The three loop samples that best describe a triangle: the largest-area
+ * inscribed triangle. Every other sample has to lie on one of its three edges,
+ * which is what separates a real triangle (including a very tall or turned one,
+ * where the corner detector cannot resolve two close corners) from a box,
+ * pentagon, diamond, cloud or circle.
+ */
+function fitTriangle(loop: PagePoint[], diag: number): PagePoint[] | null {
+  const n = loop.length;
+  let bestArea = 0;
+  let bestA = 0;
+  let bestB = 1;
+  let bestC = 2;
+  for (let i = 0; i < n - 2; i++) {
+    const a = loop[i];
+    for (let j = i + 1; j < n - 1; j++) {
+      const b = loop[j];
+      for (let k = j + 1; k < n; k++) {
+        const c = loop[k];
+        const area = Math.abs(
+          (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]),
+        );
+        if (area > bestArea) {
+          bestArea = area;
+          bestA = i;
+          bestB = j;
+          bestC = k;
+        }
+      }
+    }
+  }
+  if (bestArea < 0.05 * diag * diag) return null;
+  const vertices = [loop[bestA], loop[bestB], loop[bestC]];
+  const tolerance = 0.07 * diag;
+  for (const point of loop) {
+    let nearest = Infinity;
+    for (let edge = 0; edge < 3; edge++) {
+      const a = vertices[edge];
+      const b = vertices[(edge + 1) % 3];
+      const distance = pointSegmentDistance(point[0], point[1], a[0], a[1], b[0], b[1]);
+      if (distance < nearest) nearest = distance;
+    }
+    if (nearest > tolerance) return null;
+  }
+  return vertices;
+}
+
 /**
  * A diamond keeps its four extremes on the middle of a box side and leaves the
  * box corners empty. A square, circle or cloud touches its own corners, and a
@@ -1711,6 +1860,21 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
   // More than one round of the loop means the gesture crossed its own outline.
   if (Math.abs(f.totalTurn) > Math.PI * 2.5) return null;
 
+  // A triangle is checked first: an exact three-line outline is decisive, and
+  // the detector keeps working when two corners are too close for the window.
+  const triangle = fitTriangle(f.loop, f.diag);
+  if (triangle) {
+    const vertices = snapRightTriangle(triangle);
+    const xs = vertices.map((point) => point[0]);
+    const ys = vertices.map((point) => point[1]);
+    return {
+      kind: "triangle",
+      from: [Math.min(...xs), Math.min(...ys)],
+      to: [Math.max(...xs), Math.max(...ys)],
+      points: vertices,
+    };
+  }
+
   if (f.edgesStraight) {
     let corners = f.cornerIndices;
     if (corners.length > 5) corners = mergeCloseCorners(f.loop, corners, 14);
@@ -1729,25 +1893,17 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
     if (corners.length === 3) {
       // The flattest edge is the base; the third corner is the apex, and its
       // side of the base tells which way the sketch pointed.
-      const cornerPoints = corners.map((index) => f.loop[index]);
-      let base: [number, number] = [0, 1];
-      let flatness = Infinity;
-      for (const edge of [
-        [0, 1],
-        [1, 2],
-        [2, 0],
-      ] as [number, number][]) {
-        const dy = Math.abs(cornerPoints[edge[0]][1] - cornerPoints[edge[1]][1]);
-        if (dy < flatness) {
-          flatness = dy;
-          base = edge;
-        }
-      }
-      const apex = 3 - base[0] - base[1];
-      const baseY = (cornerPoints[base[0]][1] + cornerPoints[base[1]][1]) / 2;
-      return cornerPoints[apex][1] > baseY
-        ? { kind: "triangle", from: [f.minX, f.maxY], to: [f.maxX, f.minY] }
-        : { kind: "triangle", from: [f.minX, f.minY], to: [f.maxX, f.maxY] };
+      // Keep the three drawn vertices (right triangles snapped to a true 90),
+      // so any orientation and any proportions survive the conversion.
+      const vertices = snapRightTriangle(corners.map((index) => f.loop[index]));
+      const xs = vertices.map((point) => point[0]);
+      const ys = vertices.map((point) => point[1]);
+      return {
+        kind: "triangle",
+        from: [Math.min(...xs), Math.min(...ys)],
+        to: [Math.max(...xs), Math.max(...ys)],
+        points: vertices,
+      };
     }
     if (corners.length === 4 && f.cornersRight) return { kind: boxShape(f.aspect), ...box };
     if (corners.length === 5 && pentagonLike(f.loop, corners)) {

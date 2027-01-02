@@ -3596,3 +3596,87 @@ Time: the 55-minute target and the 65-minute stop both passed. The handle root
 cause, the diamond, Delete and the highlighter measurements are complete and
 pushed; the only open point is that a highlighter arrow head is hard to
 recognise at the 18 px highlighter width.
+
+## Step 43 - All ten shapes in the row, triangles keep their vertices, Delete on text marks (2027-01-03)
+
+### 1. Shape tool row
+
+The hold-to-convert row now holds every shape as its own button, in a 5x2
+grid: Rectangle, Square, Circle, Ellipse, Triangle, Pentagon, Diamond, Cloud,
+Line and Arrow. Each kind has an icon (`ShapeIcon`). A drag
+creates the chosen shape; the drag box is still normalised by
+`shapeEndpoints`, and the Square kind always uses the larger side so a square
+never turns into a rectangle.
+
+Proof (`s43-shapes.png`): with the Shape tool open, the row reported exactly the
+ten labels above, and ten consecutive drags made ten strokes on the page
+(1380, 1320, 1909, 1045, 1050, 1074, 1048, 913, 546 and 600 ink pixels). Every
+shape came back selected with its own percentage box, and a Square's box is
+square in both axes (18.15% x 14.03% of a 612x792 page).
+
+Resizing a selected shape with the Shape tool active does not start a new
+shape: pressing the SE handle took the box from 8.98% x 5.08% to 5.45% x 3.22%
+while the page ink fell 2846 -> 1408, and the stroke stayed one shape (layer
+`ink-layer--shape`). Undo restored 2846 pixels and the original box.
+
+### 2. Triangle keeps its drawn vertices
+
+`RecognizedShape` now carries optional `points`, and the triangle branch fills
+them with the three detected corners. `fitTriangle` picks the largest-area
+inscribed triangle of the loop and accepts it only when every loop sample lies
+within 7% of the page diagonal of one of its three edges, so a very tall or
+turned triangle is recognised even when the corner detector cannot resolve two
+close corners. `shapePath`, `shapeHitPoints`, `drawShapeStroke` and
+`compositeHighlight` all draw and hit-test the window through those vertices,
+and PageView commits `converted.points` for both pen and highlighter, in the
+wet preview and in the final stroke, so the converted shape uses the drawn
+corners instead of the box.
+
+A right triangle is special-cased by `snapRightTriangle`: when the closest
+corner is within 6 degrees of 90, the shorter adjacent side is rotated about
+the right-angle vertex, so the angle is exact and the other two drawn vertices
+stay put. The offline recognizer harness is 66/66, including three right
+triangles measured at 90.0 degrees (off 0.00) and scalene, tall and turned
+triangles; the tall triangle needed a closed sketch (no start/end gap), which is
+the same rule the app applies to a drawn loop.
+
+Visible proof (`s43-triangles.png`, crop `s43-tri-crop2.png`): a right triangle
+with a vertical left edge and a horizontal base, a scalene triangle and a turned
+triangle all convert to the shape that was drawn, with no axis-aligned box.
+
+### 3. Delete on text marks
+
+Delete now removes a selected highlight, underline or wavy mark as well as ink,
+and it is one undo step. Three marks were made on page 20 (one of each kind);
+with the Select tool, clicking a mark selected it and Delete took the mark count
+from 6 to 4 rects (each mark is two line boxes), then Ctrl+Z restored 6:
+
+- underline: selected true, 6 -> 4, undo 6
+- wavy underline: selected true, 6 -> 4, undo 6
+- highlight: selected true, 6 -> 4, undo 6
+
+(`s43-marks.png`)
+
+### 4. Follow-up: drag the border to move the selection
+
+The selection frame now has four thin strips (n/e/s/w) that start a move on
+pointer down, and the eight resize handles sit above them, so a handle still
+resizes while a press anywhere else on the border moves the whole selection.
+The strips exist in every tool where the selection is live, and the move is
+committed on release with one undo step.
+
+- Shape tool: box 36.62%/79.48% -> 44.87%/84.56% during the drag, page ink
+  bbox [0,74,502,1065] -> [0,74,578,1126], Ctrl+Z restored the first bbox.
+- Pen tool: box 7.89%/6.09% -> 11.87%/8.55%, ink bbox [147,147,301,301] ->
+  [222,207,375,360], Ctrl+Z restored [147,147,301,301].
+
+(`s43-pen-move.png`)
+
+### 5. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass (394.31 kB, gzip 120.70 kB).
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 100%, window in front, drawing off
+  (Read-only), 0 ink pixels, 0 text marks, no selection, no popup, no pen
+  popover (`s43-clean.png`).
