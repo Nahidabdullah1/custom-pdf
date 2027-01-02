@@ -66,9 +66,10 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
 
 /** Wavy pen: amplitude and wavelength in CSS px at the reference width. */
 const WAVE_AMPLITUDE_CSS = 6;
-// 37 CSS px at the 680 px reference width is about three full waves per
-// 100 CSS px, and it is fixed in page units, so it scales with the zoom.
-const WAVE_LENGTH_CSS = 37;
+// 22.2 CSS px at the 680 px reference width is 20 CSS px on a 612 px page, i.e.
+// five full waves per 100 CSS px at 100% zoom on the reference test document.
+// The period stays fixed in page units, so it scales with the zoom like the ink.
+const WAVE_LENGTH_CSS = 22.2;
 
 /**
  * Replace a straight drag with an even sine wave along the line from start to

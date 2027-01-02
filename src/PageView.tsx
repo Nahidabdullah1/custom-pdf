@@ -287,6 +287,9 @@ function PageViewComponent({
   const regionRafRef = useRef<number | null>(null);
   const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const wetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  // Repaints the wet stroke immediately (set to drawWetFrame below), so a region
+  // change can resize the wet layer and refill it in the same frame.
+  const wetRepaintRef = useRef<(() => void) | null>(null);
 
   // Offscreen buffer (not in the DOM) used to flatten highlighter strokes.
   const scratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -773,8 +776,17 @@ function PageViewComponent({
       const tightY1 = Math.min(height, (vr.bottom - sr.top) / k);
       if (tightX1 <= tightX0 || tightY1 <= tightY0) return full;
       const current = regionRef.current;
+      // A whole-page region is only correct when the whole page really is the
+      // best it can do (100% and below, or a rotated page). It is never kept
+      // just because the visible box happens to sit inside it, otherwise one
+      // transient full-page computation (a zoom step, a turn, a remount) would
+      // pin every layer to the full page and make each repaint many times
+      // larger than needed.
+      const currentIsFullPage =
+        !!current && current.w >= width - 1 && current.h >= height - 1;
       if (
         current &&
+        !currentIsFullPage &&
         tightX0 >= current.x + INK_REGION_MIN_EDGE &&
         tightY0 >= current.y + INK_REGION_MIN_EDGE &&
         tightX1 <= current.x + current.w - INK_REGION_MIN_EDGE &&
@@ -805,6 +817,32 @@ function PageViewComponent({
       canvas.style.height = `${(region.h / height) * 100}%`;
     },
     [],
+  );
+
+  // Keep the wet layer's pixel mapping identical to the dry layers' mapping.
+  // Every path that changes the region must call this before anything can be
+  // drawn: redrawDry does it, so scroll, zoom settle, resize, rotation, page
+  // remount and erase repaints all stay in step. Moving the element alone (as
+  // this code used to do) left the wet canvas on the previous region's backing
+  // store and transform, which drew live ink away from the pointer.
+  const syncWetLayer = useCallback(
+    (region: InkRegion, ratio: number, width: number, height: number) => {
+      const wet = wetCanvasRef.current;
+      if (!wet || width <= 0 || height <= 0) return;
+      placeLayer(wet, region, width, height);
+      const pixelWidth = Math.max(1, Math.round(region.w * ratio));
+      const pixelHeight = Math.max(1, Math.round(region.h * ratio));
+      if (wet.width !== pixelWidth || wet.height !== pixelHeight) {
+        wet.width = pixelWidth;
+        wet.height = pixelHeight;
+      }
+      const ctx = wet.getContext("2d");
+      wetCtxRef.current = ctx;
+      if (ctx) {
+        ctx.setTransform(ratio, 0, 0, ratio, -region.x * ratio, -region.y * ratio);
+      }
+    },
+    [placeLayer],
   );
 
   // Redraw every finished-stroke layer, stacked in drawing order.
@@ -919,8 +957,8 @@ function PageViewComponent({
             stroke.edge,
             clip ?? undefined,
             {
-              offsetX: Math.round(region.x * ratio),
-              offsetY: Math.round(region.y * ratio),
+              offsetX: region.x * ratio,
+              offsetY: region.y * ratio,
               scale: ratio,
             },
           );
@@ -928,7 +966,14 @@ function PageViewComponent({
       }
       if (clip) ctx.restore();
     }
-  }, []);
+    // The wet layer follows the dry layers in the same frame: same element box,
+    // same backing store, same transform. Resizing a canvas clears it, so a
+    // stroke that is still being drawn is refilled before this call returns.
+    syncWetLayer(region, ratio, width, height);
+    if (wetRepaintRef.current && drawingRef.current && currentStrokeRef.current) {
+      wetRepaintRef.current();
+    }
+  }, [syncWetLayer, drawingRef]);
 
   // Redraw the wet layer only (stroke in progress). One call per animation frame.
   const drawWetFrame = useCallback(() => {
@@ -1011,8 +1056,8 @@ function PageViewComponent({
             stroke.edge,
             box,
             {
-              offsetX: Math.round((regionRef.current?.x ?? 0) * ratioRef.current),
-              offsetY: Math.round((regionRef.current?.y ?? 0) * ratioRef.current),
+              offsetX: (regionRef.current?.x ?? 0) * ratioRef.current,
+              offsetY: (regionRef.current?.y ?? 0) * ratioRef.current,
               scale: ratioRef.current,
             },
           );
@@ -1033,6 +1078,10 @@ function PageViewComponent({
     rafRef.current = window.requestAnimationFrame(drawWetFrame);
   }, [drawWetFrame]);
 
+  // redrawDry refills an in-flight wet stroke through this ref, so the wet layer
+  // is never left blank or stale after its backing store is replaced.
+  wetRepaintRef.current = drawWetFrame;
+
   // Mount canvases only while this page is visible. Size them (and the
   // offscreen buffer) to the page surface and redraw stored strokes on mount.
   useLayoutEffect(() => {
@@ -1040,38 +1089,6 @@ function PageViewComponent({
     const surface = surfaceRef.current;
     const wet = wetCanvasRef.current;
     if (!surface || !wet) return;
-
-    const syncWet = () => {
-      const { width, height } = sizeRef.current;
-      const ratio = ratioRef.current;
-      const region = regionRef.current;
-      if (width <= 0 || height <= 0) return;
-      if (region) placeLayer(wet, region, width, height);
-      const startX = region?.x ?? 0;
-      const startY = region?.y ?? 0;
-      const pixelWidth = Math.max(1, Math.round((region?.w ?? width) * ratio));
-      const pixelHeight = Math.max(1, Math.round((region?.h ?? height) * ratio));
-      if (wet.width !== pixelWidth || wet.height !== pixelHeight) {
-        wet.width = pixelWidth;
-        wet.height = pixelHeight;
-      }
-      wetCtxRef.current = wet.getContext("2d");
-      if (wetCtxRef.current) {
-        wetCtxRef.current.setTransform(
-          ratio,
-          0,
-          0,
-          ratio,
-          -startX * ratio,
-          -startY * ratio,
-        );
-      }
-      if (drawingRef.current && currentStrokeRef.current) {
-        scheduleWetDraw();
-      } else if (wetCtxRef.current) {
-        clearWet();
-      }
-    };
 
     let resizeTimer: number | null = null;
     const sync = () => {
@@ -1092,12 +1109,10 @@ function PageViewComponent({
         resizeTimer = window.setTimeout(() => {
           resizeTimer = null;
           redrawDry();
-          syncWet();
         }, 180);
         return;
       }
       redrawDry();
-      syncWet();
     };
 
     sync();
@@ -1151,7 +1166,7 @@ function PageViewComponent({
       runCanvasesRef.current.clear();
       sizeRef.current = { width: 0, height: 0 };
     };
-  }, [mountCanvas, redrawDry, placeLayer, scheduleWetDraw, drawingRef, clearWet]);
+  }, [mountCanvas, redrawDry, placeLayer, drawingRef]);
 
   // Clear/Undo changes the stroke list; redraw this page if its canvas is mounted.
   useLayoutEffect(() => {
@@ -1161,6 +1176,15 @@ function PageViewComponent({
       clearCanvas(wetCtxRef.current);
     }
   }, [inkVersion, redrawDry, drawingRef]);
+
+  // A turn changes the on-screen box of the page without resizing it, so the ink
+  // region has to be recomputed (and the wet layer resized with it) even though
+  // no ResizeObserver or scroll event fires. A zoom step and a page-view change
+  // both resize the surface, so the ResizeObserver path already covers them.
+  useLayoutEffect(() => {
+    if (!sizeRef.current.width) return;
+    redrawDry();
+  }, [rotation, redrawDry]);
 
   // Erase repaints: the bus fires outside React, so a drag costs one clipped
   // canvas repaint per frame and no component render at all.
