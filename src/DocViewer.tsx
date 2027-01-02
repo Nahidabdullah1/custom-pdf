@@ -37,6 +37,7 @@ import {
   newStrokeId,
   createInkBus,
   strokeBounds,
+  strokeHalfWidthNorm,
   strokeTouchesEraser,
   type AnnotationTool,
   type HighlightOptions,
@@ -1857,13 +1858,19 @@ function DocViewerComponent({
         if (y < minY) minY = y;
         if (y > maxY) maxY = y;
       }
-      const near = (box: [number, number, number, number] | null): boolean => {
+      // A stroke's bounds are its centreline, so the pad has to include half the
+      // painted width: a sweep that only touches the outer half of a wide
+      // highlighter still has to reach the distance test below.
+      const near = (
+        box: [number, number, number, number] | null,
+        pad = radiusNorm,
+      ): boolean => {
         if (!box) return false;
         return !(
-          box[0] > maxX + radiusNorm ||
-          box[2] < minX - radiusNorm ||
-          box[1] > maxY + radiusNorm ||
-          box[3] < minY - radiusNorm
+          box[0] > maxX + pad ||
+          box[2] < minX - pad ||
+          box[1] > maxY + pad ||
+          box[3] < minY - pad
         );
       };
       let dirtyBox: [number, number, number, number] | null = null;
@@ -1886,7 +1893,7 @@ function DocViewerComponent({
       if (list) {
         const next: Stroke[] = [];
         for (const stroke of list) {
-          if (!near(strokeBounds(stroke))) {
+          if (!near(strokeBounds(stroke), radiusNorm + strokeHalfWidthNorm(stroke))) {
             next.push(stroke);
             continue;
           }
@@ -3941,8 +3948,10 @@ function DocViewerComponent({
       // Re-render the page so the finished stroke gets its own layer in drawing
       // order (a tool change starts a new run, a repeat joins the last one).
       setInkVersion((version) => version + 1);
-      // A freshly created shape arrives selected, with its handles ready.
-      if (committed.tool === "shape") {
+      // A freshly created shape arrives selected, with its handles ready. A
+      // highlighter that was held into a clean form does the same, even though
+      // it stays a highlighter.
+      if (committed.tool === "shape" || committed.shape) {
         setInkSelection({ page: pageIndex, ids: [committed.id as string], markIds: [] });
       }
     },

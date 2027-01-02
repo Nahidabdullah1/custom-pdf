@@ -961,6 +961,7 @@ function PageViewComponent({
               offsetY: region.y * ratio,
               scale: ratio,
             },
+            stroke.shape,
           );
         }
       }
@@ -1021,7 +1022,31 @@ function PageViewComponent({
       ctx.rect(box[0], box[1], box[2], box[3]);
       ctx.clip();
       const converted = convertedRef.current;
-      if (converted) {
+      if (converted && stroke.tool === "highlighter") {
+        // A held highlighter previews its clean form and keeps the highlighter
+        // look: same colour, same flattened multiply at the same alpha.
+        const scratch = scratchCanvasRef.current;
+        const scratchCtx = scratchCtxRef.current;
+        if (scratch && scratchCtx) {
+          compositeHighlight(
+            ctx,
+            scratch,
+            scratchCtx,
+            [converted.from, converted.to],
+            width,
+            stroke.color,
+            stroke.size,
+            stroke.edge,
+            box,
+            {
+              offsetX: (regionRef.current?.x ?? 0) * ratioRef.current,
+              offsetY: (regionRef.current?.y ?? 0) * ratioRef.current,
+              scale: ratioRef.current,
+            },
+            converted.kind,
+          );
+        }
+      } else if (converted) {
         // The freehand stroke is still kept; only the preview shows the shape.
         drawShapeStroke(
           ctx,
@@ -1060,6 +1085,7 @@ function PageViewComponent({
               offsetY: (regionRef.current?.y ?? 0) * ratioRef.current,
               scale: ratioRef.current,
             },
+            stroke.shape,
           );
         }
       }
@@ -1927,14 +1953,22 @@ function PageViewComponent({
 
     currentStrokeRef.current = null;
     if (stroke && stroke.points.length > 0) {
-      if (converted && (stroke.tool === "pen" || stroke.tool === "highlighter")) {
-        // The held stroke commits as the recognised vector shape.
+      if (converted && stroke.tool === "pen") {
+        // The held pen stroke commits as the recognised vector shape.
         onStrokeCommitted(pageIndex, {
           ...stroke,
           tool: "shape",
           shape: converted.kind,
           points: [converted.from, converted.to],
           edge: undefined,
+        });
+      } else if (converted && stroke.tool === "highlighter") {
+        // A held highlighter keeps every highlighter property (colour, size,
+        // opacity, multiply compositing) and only takes the clean form.
+        onStrokeCommitted(pageIndex, {
+          ...stroke,
+          shape: converted.kind,
+          points: [converted.from, converted.to],
         });
       } else {
         onStrokeCommitted(pageIndex, stroke);

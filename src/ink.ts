@@ -155,7 +155,8 @@ export function eraserRadiusNorm(pageWidthCss: number): number {
 export const ERASER_CURSOR_CSS = 22;
 
 /** Half the drawn width of a stroke in normalized page units. */
-function strokeHalfWidthNorm(stroke: Stroke): number {
+/** Half the painted width of a stroke, in page-width units. */
+export function strokeHalfWidthNorm(stroke: Stroke): number {
   const fallback = stroke.tool === "highlighter" ? HIGHLIGHT_WIDTH : PEN_SIZE;
   return (stroke.size ?? fallback) / 2 / INK_REFERENCE_WIDTH;
 }
@@ -743,6 +744,10 @@ export function compositeHighlight(
   // The layer rasterises only part of the page, so page pixels are shifted by
   // this offset into the shared buffer. Scale is device pixels per CSS pixel.
   region?: { offsetX: number; offsetY: number; scale: number },
+  // A held highlighter stroke is committed as a clean shape but stays a
+  // highlighter: the outline is flattened here and multiplied at the same
+  // alpha, instead of being painted opaque like the shape tool's ink.
+  shape?: ShapeKind,
 ): void {
   const scale = region?.scale ?? (pageWidthCss > 0 ? scratch.width / pageWidthCss : 1);
   const offX = region?.offsetX ?? 0;
@@ -762,33 +767,47 @@ export function compositeHighlight(
   scratchCtx.restore();
 
   const widthCss = size * (pageWidthCss / INK_REFERENCE_WIDTH);
-  const path = buildChiselPath(points, pageWidthCss, widthCss, edge === "round");
-  if (!path) return;
-  scratchCtx.fillStyle = color;
-  scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
-  // Round joins: a disc at every interior sample fills the outside of sharp
-  // direction changes so no notch can open. The two ends stay flat unless the
-  // round edge mode is selected, which also caps both ends with a disc. Chisel
-  // mode skips the last interior disc so the flat end is not rounded off.
-  const centerline = smoothCenterline(points, pageWidthCss);
-  const n = centerline.xs.length;
-  // Round mode: a disc at every interior sample plus one at each end. The
-  // chisel ribbon is a sharp polygon and takes no discs at all, so its ends stay
-  // exactly rectangular.
-  if (edge === "round" && n > 2) {
-    const firstDisc = 1;
-    const lastDisc = n - 2;
-    const radius = widthCss / 2;
-    scratchCtx.beginPath();
-    for (let i = firstDisc; i <= lastDisc; i++) {
-      scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
-      scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
+  const lineWidth = Math.max(0.6, widthCss);
+  if (shape) {
+    // A recognised shape keeps the exact outline the shape tool would draw
+    // (same path, width, caps and joins), flattened in this buffer so it
+    // multiplies like every other highlighter stroke.
+    const outline = shapePath(shape, points[0], points[1], pageWidthCss, size);
+    if (!outline) return;
+    scratchCtx.strokeStyle = color;
+    scratchCtx.lineWidth = lineWidth;
+    scratchCtx.lineCap = "round";
+    scratchCtx.lineJoin = shape === "rectangle" ? "miter" : "round";
+    scratchCtx.stroke(outline);
+  } else {
+    const path = buildChiselPath(points, pageWidthCss, widthCss, edge === "round");
+    if (!path) return;
+    scratchCtx.fillStyle = color;
+    scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
+    // Round joins: a disc at every interior sample fills the outside of sharp
+    // direction changes so no notch can open. The two ends stay flat unless the
+    // round edge mode is selected, which also caps both ends with a disc. Chisel
+    // mode skips the last interior disc so the flat end is not rounded off.
+    const centerline = smoothCenterline(points, pageWidthCss);
+    const n = centerline.xs.length;
+    // Round mode: a disc at every interior sample plus one at each end. The
+    // chisel ribbon is a sharp polygon and takes no discs at all, so its ends stay
+    // exactly rectangular.
+    if (edge === "round" && n > 2) {
+      const firstDisc = 1;
+      const lastDisc = n - 2;
+      const radius = widthCss / 2;
+      scratchCtx.beginPath();
+      for (let i = firstDisc; i <= lastDisc; i++) {
+        scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
+        scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
+      }
+      for (const i of [0, n - 1]) {
+        scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
+        scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
+      }
+      scratchCtx.fill();
     }
-    for (const i of [0, n - 1]) {
-      scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
-      scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
-    }
-    scratchCtx.fill();
   }
 
   ctx.save();

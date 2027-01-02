@@ -2796,3 +2796,133 @@ press (pointer capture plus the first wet paint), not a drawing frame.
 - Only Reference 3.pdf page 20 was exercised, one display, dpr 1.5, rotation 0. Scrolling
   and drawing at the same time (region change inside a stroke) is now refilled by
   `wetRepaintRef` but was not measured.
+
+## Step 34 - Hold-to-convert keeps a highlighter a highlighter (2027-01-02)
+
+Hold-to-convert turned a highlighter stroke into the shape tool's stroke: the committed
+item was stored as `tool: "shape"`, so it was painted opaque (`strokeStyle` at full alpha,
+`source-over`, pen colour) and looked like black/dark ink instead of a marker band. It now
+keeps every highlighter property and only takes the clean form.
+
+### 1. What changed
+
+`src/ink.ts`:
+- `compositeHighlight` takes an optional `shape` (`:748-752`). When a held stroke has been
+  recognised, the outline the shape tool would draw is built with the same `shapePath`
+  call, width, caps and joins, but it is stroked **into the shared scratch buffer** and
+  therefore multiplied at the highlighter's own alpha like every other highlighter stroke
+  (`:768-784`). The freehand chisel path is untouched for strokes without a shape.
+- `strokeHalfWidthNorm` is exported (`:158`) for the eraser fix below.
+
+`src/PageView.tsx`:
+- The wet preview of a held highlighter now goes through `compositeHighlight` with the
+  recognised kind (`:1024-1046`) instead of `drawShapeStroke`, so the preview already
+  looks like the committed result.
+- The commit keeps the stroke a highlighter (`:1955-1971`): `onStrokeCommitted({ ...stroke,
+  shape: converted.kind, points: [from, to] })` with no tool change. A held pen stroke is
+  committed as `tool: "shape"` exactly as before.
+- Dry repaint already routed highlighter strokes through `compositeHighlight` with
+  `stroke.shape` (`:948-975`), so the committed item renders through the same path.
+
+`src/DocViewer.tsx`:
+- A converted highlighter arrives selected after the commit, like a pen shape
+  (`:3945-3950`), so it can be moved or deleted in one step.
+
+### 2. A real bug found while testing: the eraser's cheap cull ignored the stroke width
+
+The first eraser sweep over the converted band did nothing, while the same gesture erased a
+pen stroke. `eraseSegment` rejects far items with a bounds test that padded only by the
+eraser radius, but a stroke's bounds are its **centreline**: half the painted width lies
+outside it. At 235% the 18-unit highlighter is 38 CSS px wide, so a sweep that touches the
+outer half of the band, 19 px from the centreline, was rejected before the distance test.
+The cull now pads by `radiusNorm + strokeHalfWidthNorm(stroke)` (`:1860-1874`, `:1893`),
+which is the reach the real test already used. This affects wide strokes only (a plain
+pen line is 6-7 px, so the old pad was nearly enough); it is a two-line fix and it is what
+makes "erase the converted band" reliable.
+
+### 3. Visible self-test
+
+Reference 3.pdf page 20, window 1232x778, dpr 1.5, drawing on, page scrolled so its top is
+400 CSS px above the viewer, zoom 235% (page 1438.2 CSS px wide). Highlighter = the
+persisted swatch, 18 units, chisel edge. All input through CDP
+`Input.dispatchMouseEvent` at human pacing (40 ms press, 15 ms per move, 900 ms hold,
+then release). One rough closed-rectangle gesture with hand noise (+-3 px).
+
+| case | layer | blend | max alpha | solid colour | ink px | bbox (CSS) |
+| ---- | ----- | ----- | --------- | ------------ | ------ | ---------- |
+| plain highlighter drag (control, no hold) | `ink-layer--highlight` | multiply | 115 | 255,173,211,115 | 20013 | 180.70,238.63 - 419.40,277.30 |
+| held highlighter, while the pointer is down | `ink-layer--wet` | multiply | 115 | 255,173,211,115 | 58812 | 488.74,311.30 - 791.45,423.97 |
+| the same stroke after release | `ink-layer--highlight` | multiply | 115 | 255,173,211,115 | 58812 | 488.74,311.30 - 791.45,423.97 |
+
+The wet and dry rows are identical down to the pixel count, so the preview and the commit
+agree. The top edge of the converted rectangle is dead straight (the vertical spread of the
+first inked row over the middle 50% of the width is 0 device px, versus 171 for a freehand
+stroke of the same length). The control drag keeps its old look: 38.67 CSS px tall chisel
+band, centre (300.05, 257.97) against a pointer line at (300, 258), i.e. +0.05 / -0.03 px.
+
+Screenshots (2x crops of the live window, in the local temp folder, not committed):
+`s34-hl-midhold.png` (held, converted preview, pointer still down) and
+`s34-hl-released.png` (same area after release). Both show a pale pink rectangle over the
+text, with the white hollow interior of the outline, and the text legible and black.
+
+### 4. Pixel proof from the released screenshot
+
+The page text is near-black (17,17,17) and the highlight is the pink above at alpha
+115/255 = 0.451.
+
+| region | min luma | mean luma | dark fraction (luma < 60) | most common colours |
+| ------ | -------- | --------- | ------------------------- | ------------------- |
+| band over blank paper (top edge) | 230 | 230.9 | 0 | 255,218,235 (9056 px) |
+| text inside the band (rows 52-94 of the crop) | 29-32 | 147-187 | up to 0.166 | - |
+| hollow interior of the outline | 32 | 240.1 | 0.007 | 255,255,255 |
+
+`255,218,235` is exactly the swatch colour at 45.1% over white (255, 255-0.451*82,
+255-0.451*44 = 255,218.0,235.2), and the darkest pixels under the band are the page text
+itself. An opaque shape would have produced 17,17,17 over the whole band; the band is
+translucent and the text stays black.
+
+### 5. Pen hold-to-convert unchanged
+
+The same gesture with the pen still commits a separate shape layer painted the old way:
+`ink-layer--shape`, 5160 px, blend `normal`, max alpha 255, solid 17,17,17, bbox
+491.40,287.30 - 740.76,388.63 for the same rectangle area.
+
+### 6. Eraser and undo
+
+| item | ink before | after one sweep | after Ctrl+Z |
+| ---- | ---------- | --------------- | ------------ |
+| converted highlighter (rectangle) | 58812 | 0 | 58812 |
+| plain pen stroke (control, same session) | 1212 | 0 | 1214 |
+
+Whole-item erase and its undo work on the converted band; the 2 px difference on the pen
+stroke is the repaint rounding of an antialiased line.
+
+### 7. Ink offset regression (Step 33)
+
+One scrolled pen case at 235%, pointer line (506,238)-(726,238): wet bbox
+504.75,236.63 - 727.44,239.30 and dry bbox identical, i.e. wet offset +0.10 / -0.03 and
+dry offset +0.10 / -0.03 CSS px against the 2 px acceptance, jump 0.
+
+### 8. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass, 377.88 kB.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- All UI work through CDP `Input.dispatchMouseEvent` at human pacing; no GUI automation.
+- Handover: Reference 3.pdf, page 20, 235%, window in front, drawing off, 0 ink pixels.
+
+### Problems / limits
+
+- Time: about 75 minutes against a 35-minute target. Most of it went into the eraser
+  probe, which kept failing for a real reason (section 2) mixed with three test-script
+  mistakes of mine: `querySelector('.page-surface')` picked page 1 instead of the visible
+  page, so several early runs "measured" 0 ink; a pointer-down lost to a stuck
+  `drawingRef` after a select-tool click made two runs look like eraser failures; and one
+  deselect click landed on the viewer margin instead of the page, so the selection stayed
+  live.
+- The deselect step in the final run is required only to match normal use: erasing with a
+  selection still open was not measured after the fix.
+- Only page 20, one display, dpr 1.5, rotation 0. The highlighter colour in this session is
+  the persisted pink swatch, not the yellow named in earlier handovers; the code path does
+  not depend on the colour.
+- The eraser cull pad is new behaviour in this step; only the sweep that touches the outer half of a wide stroke was exercised. That a sweep across the centreline still erases (the previous behaviour) follows from the same test, since the pad only ever adds candidates.
