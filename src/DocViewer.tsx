@@ -35,6 +35,8 @@ import {
   HIGHLIGHT_COLORS,
   mappingFor,
   splitStrokeByEraser,
+  createInkBus,
+  strokeBounds,
   strokeTouchesEraser,
   type AnnotationTool,
   type EraserOptions,
@@ -164,6 +166,10 @@ const PINCH_ZOOM_RATE = 0.01;
 // Pinch deltas are fractional and only a few pixels each; a mouse wheel sends
 // one integer notch (100 px, or 40 px for a three-line notch).
 const PINCH_MAX_DELTA_PX = 20;
+// How long after the last pinch delta the preview is committed to a real
+// zoom (and a sharp re-render). Short enough to feel immediate, long enough
+// to cover a slow two-finger lift.
+const PINCH_SETTLE_MS = 160;
 
 type FitMode = "page" | "width" | null;
 
@@ -668,6 +674,17 @@ function DocViewerComponent({
   const wheelAnchorAtRef = useRef(0);
   const wheelZoomRef = useRef(0);
   const wheelRafRef = useRef<number | null>(null);
+  // Pinch preview: the finger position, the transform origin in stack space,
+  // the accumulated log scale and the zoom the gesture started from. The page
+  // image is scaled with a CSS transform during the gesture (no layout, no
+  // re-render) and the real zoom/raster happens once when it settles.
+  const pinchPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const pinchOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const pinchPageAnchorRef = useRef<PendingAnchor | null>(null);
+  const pinchLogRef = useRef(0);
+  const pinchBaseZoomRef = useRef<number | null>(null);
+  const pinchRafRef = useRef<number | null>(null);
+  const pinchSettleRef = useRef<number | null>(null);
 
   // Rendered images are keyed by render scale + page. The cache is shared
   // across zoom levels but still capped at MAX_CACHED_PAGES entries.
@@ -724,6 +741,13 @@ function DocViewerComponent({
   const redoStackRef = useRef<InkSnapshot[]>([]);
   // Snapshot captured when an eraser gesture starts; pushed only on first hit.
   const pendingEraseSnapshotRef = useRef<InkSnapshot | null>(null);
+  // Erasing mutates the stroke refs directly and asks for at most one redraw
+  // per animation frame, so a fast drag never queues React renders.
+  const inkBumpRafRef = useRef<number | null>(null);
+  // Region of each page that an erase changed since the last frame, plus the
+  // bus that tells the pages to repaint it without re-rendering the viewer.
+  const inkDirtyRef = useRef<Map<number, [number, number, number, number]>>(new Map());
+  const inkBusRef = useRef(createInkBus());
   const drawingRef = useRef(false);
   const inkEnabledRef = useRef(false);
 
@@ -851,6 +875,23 @@ function DocViewerComponent({
       cancelAnimationFrame(wheelRafRef.current);
       wheelRafRef.current = null;
     }
+    if (pinchRafRef.current !== null) {
+      cancelAnimationFrame(pinchRafRef.current);
+      pinchRafRef.current = null;
+    }
+    if (pinchSettleRef.current !== null) {
+      window.clearTimeout(pinchSettleRef.current);
+      pinchSettleRef.current = null;
+    }
+    if (stackRef.current && pinchBaseZoomRef.current !== null) {
+      stackRef.current.style.transform = "translateX(0px)";
+      stackRef.current.style.transformOrigin = "";
+    }
+    pinchPointerRef.current = null;
+    pinchOriginRef.current = null;
+    pinchPageAnchorRef.current = null;
+    pinchLogRef.current = 0;
+    pinchBaseZoomRef.current = null;
     wheelZoomRef.current = 0;
   }, []);
 
@@ -1782,6 +1823,17 @@ function DocViewerComponent({
   }, [applySnapshot, snapshotNow]);
 
   // ---- Eraser -------------------------------------------------------------
+  const bumpInk = useCallback(() => {
+    if (inkBumpRafRef.current !== null) return;
+    inkBumpRafRef.current = window.requestAnimationFrame(() => {
+      inkBumpRafRef.current = null;
+      for (const [page, rect] of inkDirtyRef.current) {
+        inkBusRef.current.emit(page, rect);
+      }
+      inkDirtyRef.current.clear();
+    });
+  }, []);
+
   const beginErase = useCallback(() => {
     pendingEraseSnapshotRef.current = snapshotNow();
   }, [snapshotNow]);
@@ -1799,10 +1851,50 @@ function DocViewerComponent({
       const samples = sampleErasePath(points, radiusNorm);
 
       const list = strokesByPageRef.current.get(pageIndex);
+      // Bounds of the whole swept path, so far-away strokes are rejected with
+      // four comparisons instead of a full distance test.
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const [x, y] of samples) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+      const near = (box: [number, number, number, number] | null): boolean => {
+        if (!box) return false;
+        return !(
+          box[0] > maxX + radiusNorm ||
+          box[2] < minX - radiusNorm ||
+          box[1] > maxY + radiusNorm ||
+          box[3] < minY - radiusNorm
+        );
+      };
+      let dirtyBox: [number, number, number, number] | null = null;
+      const grow = (box: [number, number, number, number] | null): void => {
+        if (!box) return;
+        if (!dirtyBox) {
+          dirtyBox = [box[0], box[1], box[2], box[3]];
+          return;
+        }
+        dirtyBox[0] = Math.min(dirtyBox[0], box[0]);
+        dirtyBox[1] = Math.min(dirtyBox[1], box[1]);
+        dirtyBox[2] = Math.max(dirtyBox[2], box[2]);
+        dirtyBox[3] = Math.max(dirtyBox[3], box[3]);
+      };
+      // The swept path itself always needs repainting.
+      grow([minX - radiusNorm, minY - radiusNorm, maxX + radiusNorm, maxY + radiusNorm]);
+
       if (list && (erasePen || eraseHighlight)) {
         const next: Stroke[] = [];
         for (const stroke of list) {
           if (!(stroke.tool === "highlighter" ? eraseHighlight : erasePen)) {
+            next.push(stroke);
+            continue;
+          }
+          if (!near(strokeBounds(stroke))) {
             next.push(stroke);
             continue;
           }
@@ -1811,6 +1903,7 @@ function DocViewerComponent({
           if (options.mode === "whole" || stroke.tool === "shape") {
             if (strokeTouchesEraser(stroke, samples, radiusNorm)) {
               changed = true;
+              grow(strokeBounds(stroke));
               continue;
             }
             next.push(stroke);
@@ -1820,6 +1913,7 @@ function DocViewerComponent({
               next.push(stroke);
             } else {
               changed = true;
+              for (const piece of pieces) grow(strokeBounds(piece));
               next.push(...pieces);
             }
           }
@@ -1836,15 +1930,16 @@ function DocViewerComponent({
           const hitIds = new Set<number>();
           for (const mark of textMarksRef.current) {
             if (mark.page !== pageIndex) continue;
-            if (
-              mark.rects.some((rect) =>
-                samples.some(
-                  ([sx, sy]) => pointRectDistance(sx, sy, rect) <= radiusNorm,
-                ),
-              )
-            ) {
-              hitIds.add(mark.id);
-            }
+            const touches = mark.rects.some((rect) => {
+              if (!near([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]])) {
+                return false;
+              }
+              grow([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]]);
+              return samples.some(
+                ([sx, sy]) => pointRectDistance(sx, sy, rect) <= radiusNorm,
+              );
+            });
+            if (touches) hitIds.add(mark.id);
           }
           if (hitIds.size > 0) {
             const next = textMarksRef.current.filter((mark) => !hitIds.has(mark.id));
@@ -1892,10 +1987,26 @@ function DocViewerComponent({
         const snap = pendingEraseSnapshotRef.current;
         pendingEraseSnapshotRef.current = null;
         if (snap) pushUndo(snap);
-        setInkVersion((version) => version + 1);
+        const box = dirtyBox as [number, number, number, number] | null;
+        if (box) {
+          const pad = 0.01;
+          const previous = inkDirtyRef.current.get(pageIndex);
+          inkDirtyRef.current.set(
+            pageIndex,
+            previous
+              ? [
+                  Math.min(previous[0], box[0]) - pad,
+                  Math.min(previous[1], box[1]) - pad,
+                  Math.max(previous[2], box[2]) + pad,
+                  Math.max(previous[3], box[3]) + pad,
+                ]
+              : [box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad],
+          );
+        }
+        bumpInk();
       }
     },
-    [pushUndo],
+    [pushUndo, bumpInk],
   );
 
   const openSelectionPopup = useCallback(() => {
@@ -2279,6 +2390,12 @@ function DocViewerComponent({
   useEffect(() => {
     saveShapeOptions(shapeOptions);
   }, [shapeOptions]);
+
+  // Any full ink change (draw, undo, clear) repaints every page through the
+  // normal prop path; the erase bus only carries the clipped regions.
+  useEffect(() => {
+    if (inkDirtyRef.current.size > 0) inkDirtyRef.current.clear();
+  }, [inkVersion]);
 
   // The window needs the active tab's tool to time the F11 hover reveal
   // (drawing tools wait longer than Read-only).
@@ -3374,6 +3491,45 @@ function DocViewerComponent({
     const root = scrollRef.current;
     if (!root) return;
 
+    // Scale the page stack around the finger for the whole gesture, then hand
+    // the final scale to the normal zoom path once it settles.
+    const applyPinchPreview = () => {
+      pinchRafRef.current = null;
+      const stack = stackRef.current;
+      const origin = pinchOriginRef.current;
+      const base = pinchBaseZoomRef.current;
+      if (!stack || !origin || base === null) return;
+      const next = clamp(base * Math.exp(pinchLogRef.current), MIN_ZOOM, MAX_ZOOM);
+      const factor = next / zoomRef.current;
+      stack.style.transformOrigin = `${origin.x}px ${origin.y}px`;
+      stack.style.transform = `translateX(0px) scale(${factor})`;
+    };
+
+    const commitPinch = () => {
+      pinchSettleRef.current = null;
+      const stack = stackRef.current;
+      const base = pinchBaseZoomRef.current;
+      const anchor = pinchPageAnchorRef.current;
+      const target =
+        base === null ? null : clamp(base * Math.exp(pinchLogRef.current), MIN_ZOOM, MAX_ZOOM);
+      pinchPointerRef.current = null;
+      pinchOriginRef.current = null;
+      pinchPageAnchorRef.current = null;
+      pinchLogRef.current = 0;
+      pinchBaseZoomRef.current = null;
+      if (pinchRafRef.current !== null) {
+        cancelAnimationFrame(pinchRafRef.current);
+        pinchRafRef.current = null;
+      }
+      if (stack) {
+        stack.style.transform = "translateX(0px)";
+        stack.style.transformOrigin = "";
+      }
+      if (target !== null && anchor && Math.abs(target - zoomRef.current) > 0.01) {
+        changeZoom(target, { fit: null, anchor });
+      }
+    };
+
     const onWheel = (e: WheelEvent) => {
       if (!e.ctrlKey || e.deltaY === 0) return;
       e.preventDefault();
@@ -3382,7 +3538,29 @@ function DocViewerComponent({
       const isPinch =
         e.deltaMode === 0 &&
         (!Number.isInteger(e.deltaY) || Math.abs(e.deltaY) < PINCH_MAX_DELTA_PX);
-      const rate = isPinch ? PINCH_ZOOM_RATE : WHEEL_ZOOM_RATE;
+
+      if (isPinch) {
+        const stack = stackRef.current;
+        if (!stack) return;
+        if (pinchBaseZoomRef.current === null) {
+          const rect = stack.getBoundingClientRect();
+          pinchPointerRef.current = { x: e.clientX, y: e.clientY };
+          pinchOriginRef.current = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+          pinchPageAnchorRef.current = captureAnchorAt(e.clientX, e.clientY);
+          pinchBaseZoomRef.current = zoomRef.current;
+          pinchLogRef.current = 0;
+        }
+        // 1:1 with the finger: Chromium reports ln(scale) x 100 as deltaY.
+        pinchLogRef.current += -e.deltaY * unit * PINCH_ZOOM_RATE;
+        if (pinchRafRef.current === null) {
+          pinchRafRef.current = window.requestAnimationFrame(applyPinchPreview);
+        }
+        if (pinchSettleRef.current !== null) window.clearTimeout(pinchSettleRef.current);
+        pinchSettleRef.current = window.setTimeout(commitPinch, PINCH_SETTLE_MS);
+        return;
+      }
+
+      const rate = WHEEL_ZOOM_RATE;
       // Accumulate how much the zoom should change (in log units), because one
       // gesture can mix pinch-sized and wheel-sized deltas.
       wheelZoomRef.current -= e.deltaY * unit * rate;
@@ -4490,6 +4668,7 @@ function DocViewerComponent({
                     highlightOptions={highlightOptions}
                     eraserOptions={eraserOptions}
                     shapeOptions={shapeOptions}
+                    inkBusRef={inkBusRef}
                     onEraseStart={beginErase}
                     onEraseSegment={eraseSegment}
                     textMarks={textMarks}

@@ -17,6 +17,8 @@ import {
   pointFromEvent,
   recognizeStroke,
   shapeEndpoints,
+  strokeBounds,
+  type InkChangeBus,
   type AnnotationTool,
   type EraserOptions,
   type HighlightOptions,
@@ -129,6 +131,8 @@ type PageViewProps = {
   eraserOptions: EraserOptions;
   /** Shape kind and snap used by the shape tool. */
   shapeOptions: ShapeOptions;
+  /** Erase repaint signal: pages redraw themselves without a React render. */
+  inkBusRef: RefLike<InkChangeBus>;
   /** A new eraser gesture begins: the viewer records one undo step for it. */
   onEraseStart: (pageIndex: number) => void;
   /** The eraser swept over these page points (first point is the previous one). */
@@ -189,6 +193,7 @@ function PageViewComponent({
   highlightOptions,
   eraserOptions,
   shapeOptions,
+  inkBusRef,
   onEraseStart,
   onEraseSegment,
   textMarks,
@@ -262,7 +267,7 @@ function PageViewComponent({
   runsRef.current = runs;
 
   // Redraw every finished-stroke layer, stacked in drawing order.
-  const redrawDry = useCallback(() => {
+  const redrawDry = useCallback((clipNorm?: [number, number, number, number]) => {
     const surface = surfaceRef.current;
     if (!surface) return;
     const width = surface.clientWidth;
@@ -300,8 +305,36 @@ function PageViewComponent({
       const ctx = canvas.getContext("2d");
       if (!ctx) continue;
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      // A clipped redraw touches only the erased region, which keeps an eraser
+      // drag cheap even at high zoom with many strokes on the page.
+      const clip = clipNorm
+        ? ([
+            clipNorm[0] * width,
+            clipNorm[1] * width,
+            clipNorm[2] * width,
+            clipNorm[3] * width,
+          ] as const)
+        : null;
+      if (clip) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(clip[0], clip[1], clip[2], clip[3]);
+        ctx.clip();
+      }
       clearCanvas(ctx);
       for (const stroke of list[i].strokes) {
+        if (clip) {
+          const box = strokeBounds(stroke);
+          if (
+            !box ||
+            box[0] * width > clip[0] + clip[2] ||
+            box[2] * width < clip[0] ||
+            box[1] * width > clip[1] + clip[3] ||
+            box[3] * width < clip[1]
+          ) {
+            continue;
+          }
+        }
         if (stroke.tool === "shape") {
           drawShapeStroke(ctx, stroke, width);
         } else if (stroke.tool === "pen") {
@@ -323,6 +356,7 @@ function PageViewComponent({
           );
         }
       }
+      if (clip) ctx.restore();
     }
   }, []);
 
@@ -441,6 +475,15 @@ function PageViewComponent({
       clearCanvas(wetCtxRef.current);
     }
   }, [inkVersion, redrawDry, drawingRef]);
+
+  // Erase repaints: the bus fires outside React, so a drag costs one clipped
+  // canvas repaint per frame and no component render at all.
+  useEffect(() => {
+    return inkBusRef.current.subscribe(pageIndex, (rect) => {
+      if (sizeRef.current.width <= 0) return;
+      redrawDry(rect ?? undefined);
+    });
+  }, [inkBusRef, pageIndex, redrawDry]);
 
   // ---- Text selection and links -------------------------------------------
   // Selection works on PDFium text boxes, so it stays exact at any zoom,

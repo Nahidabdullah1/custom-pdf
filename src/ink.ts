@@ -258,6 +258,25 @@ function shapeHitPoints(stroke: Stroke): PagePoint[] {
   return points;
 }
 
+/** Cheap bounding box of a stroke (shapes use their real outline extent). */
+export function strokeBounds(
+  stroke: Stroke,
+): [number, number, number, number] | null {
+  const points = stroke.shape ? shapeHitPoints(stroke) : stroke.points;
+  if (points.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of points) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return [minX, minY, maxX, maxY];
+}
+
 /** True when any part of the stroke lies under the eraser path. */
 export function strokeTouchesEraser(
   stroke: Stroke,
@@ -648,11 +667,12 @@ export function compositeHighlight(
   // mode skips the last interior disc so the flat end is not rounded off.
   const centerline = smoothCenterline(points, pageWidthCss);
   const n = centerline.xs.length;
-  const firstDisc = edge === "round" ? 1 : 2;
   // A disc near an end sticks out past a flat cap by up to its radius, so the
-  // chisel mode keeps the discs far enough inside for the ends to stay flat.
+  // chisel mode keeps the round-join discs a full radius away from both ends:
+  // a straight stroke keeps two exact rectangular cuts and no rounding at all.
   const guard = Math.ceil(widthCss / 2) + 1;
-  const lastDisc = edge === "round" ? n - 2 : n - 2 - guard;
+  const firstDisc = edge === "round" ? 1 : 1 + guard;
+  const lastDisc = edge === "round" ? n - 2 : n - 1 - guard;
   if (n > 2 && firstDisc <= lastDisc) {
     const radius = widthCss / 2;
     scratchCtx.beginPath();
@@ -965,4 +985,38 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
     return { kind: "ellipse", from: [minX, minY], to: [maxX, maxY] };
   }
   return null;
+}
+
+
+/** One normalized page rect that needs repainting, or null for everything. */
+export type InkDirtyRect = [number, number, number, number] | null;
+
+/**
+ * Tiny change bus between the viewer and its pages. Erasing emits here instead
+ * of setting React state, so a fast drag never re-renders the document: the
+ * pages repaint themselves on the next frame.
+ */
+export type InkChangeBus = {
+  subscribe(page: number, fn: (rect: InkDirtyRect) => void): () => void;
+  emit(page: number, rect: InkDirtyRect): void;
+};
+
+export function createInkBus(): InkChangeBus {
+  const listeners = new Map<number, Set<(rect: InkDirtyRect) => void>>();
+  return {
+    subscribe(page, fn) {
+      const set = listeners.get(page) ?? new Set();
+      set.add(fn);
+      listeners.set(page, set);
+      return () => {
+        set.delete(fn);
+        if (set.size === 0) listeners.delete(page);
+      };
+    },
+    emit(page, rect) {
+      const set = listeners.get(page);
+      if (!set) return;
+      for (const fn of set) fn(rect);
+    },
+  };
 }

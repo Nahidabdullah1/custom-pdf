@@ -806,9 +806,11 @@ export function InkPill({
           className="ink-pill-btn"
           aria-label="Pen"
           aria-pressed={tool === "pen"}
-          data-tooltip="Pen · Double-click for options"
-          onClick={() => onSelectTool("pen")}
-          onDoubleClick={() => onPenOpenChange(!penOpen)}
+          data-tooltip={tool === "pen" ? "Pen options" : "Pen"}
+          onClick={() => {
+            if (tool === "pen") onPenOpenChange(!penOpen);
+            else onSelectTool("pen");
+          }}
         >
           <PenIcon color={penOptions.color} />
         </button>
@@ -820,9 +822,11 @@ export function InkPill({
           className="ink-pill-btn"
           aria-label="Highlighter"
           aria-pressed={tool === "highlighter"}
-          data-tooltip="Highlighter · Double-click for options"
-          onClick={() => onSelectTool("highlighter")}
-          onDoubleClick={() => onHighlightOpenChange(!highlightOpen)}
+          data-tooltip={tool === "highlighter" ? "Highlighter options" : "Highlighter"}
+          onClick={() => {
+            if (tool === "highlighter") onHighlightOpenChange(!highlightOpen);
+            else onSelectTool("highlighter");
+          }}
         >
           <HighlighterIcon />
         </button>
@@ -834,9 +838,11 @@ export function InkPill({
           className="ink-pill-btn"
           aria-label="Eraser"
           aria-pressed={tool === "eraser"}
-          data-tooltip="Eraser · Double-click for options"
-          onClick={() => onSelectTool("eraser")}
-          onDoubleClick={() => onEraserOpenChange(!eraserOpen)}
+          data-tooltip={tool === "eraser" ? "Eraser options" : "Eraser"}
+          onClick={() => {
+            if (tool === "eraser") onEraserOpenChange(!eraserOpen);
+            else onSelectTool("eraser");
+          }}
         >
           <EraserIcon />
         </button>
@@ -848,9 +854,11 @@ export function InkPill({
           className="ink-pill-btn"
           aria-label="Shapes"
           aria-pressed={tool === "shape"}
-          data-tooltip="Shapes ? Double-click for options"
-          onClick={() => onSelectTool("shape")}
-          onDoubleClick={() => onShapeOpenChange(!shapeOpen)}
+          data-tooltip={tool === "shape" ? "Shapes options" : "Shapes"}
+          onClick={() => {
+            if (tool === "shape") onShapeOpenChange(!shapeOpen);
+            else onSelectTool("shape");
+          }}
         >
           <ShapeIcon kind={shapeOptions.kind} />
         </button>
