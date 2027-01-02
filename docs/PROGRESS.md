@@ -2426,3 +2426,228 @@ period is 31.6 CSS px = 47.4 device px; measurements are device px, dpr 1.5):
 - The eraser frame target (p95 < 17 ms) is missed at 18.2 ms, stated above.
 - Only Reference 3.pdf was exercised; the screenshots live in the local temp folder and
   are described here rather than committed.
+## Step 32 - Ink offset audit: the wet layer keeps the previous region (2027-01-02)
+
+Audit only. No app code, CSS or test was changed in this step; the fix is left for the
+next step. The task was: reproduce "ink draws offset below the cursor and jumps on
+release" (pen, highlighter, shapes) with measurements at 100/235/400% scrolled mid-page,
+report ink bbox against the pointer path in CSS px before and after release, then trace
+every coordinate conversion in the ink path and say exactly where the wet and the dry
+layer disagree.
+
+### 1. Method
+
+- File: `C:\Users\USER\Downloads\Telegram Desktop\Reference 3.pdf`, page 20 (page index
+  19). Window 1232x778 CSS px, `devicePixelRatio` 1.5, page rotation 0, drawing on.
+- Every input went through CDP `Input.dispatchMouseEvent` (mousePressed, mouseMoved x10
+  at 14 ms, 250 ms hold, mouseReleased). No GUI automation, no synthetic DOM events for
+  drawing.
+- One stroke per case, then one Ctrl+Z, so each measurement is a single stroke.
+- The pointer path is a 220 CSS px horizontal drag at constant client y (plus one
+  vertical drag and one diagonal shape drag to test both axes).
+- The ink bbox is read from the live canvas with `getImageData` (alpha > 40) and
+  converted with the canvas element's own `getBoundingClientRect()`
+  (device px -> element CSS px), so every number below is screen CSS px and independent
+  of the app's internal math.
+- Per layer I also read `getBoundingClientRect()` and `ctx.getTransform()`, and from
+  those two computed one number: `anchorErr`, i.e. where the layer's own pixel mapping
+  puts page point (0,0) minus the page surface top-left, in CSS px. A layer that is
+  consistent with its element has `anchorErr` = [0, 0].
+- "Mid-page" scroll: the page surface top was put 400 CSS px above the viewer top, so
+  the region origin is non-zero (`region.y` 139.8-140 CSS px) at every zoom.
+
+### 2. Reproduction: ink bbox vs pointer path (client CSS px)
+
+Pointer path, horizontal case: (506, 258) -> (726, 258); vertical case:
+(616, 168) -> (616, 348); shape case: (506, 198) -> (726, 318) diagonal. The pen is 3.2
+units wide, i.e. 3.2 * pageWidth / 680 CSS px (2.9 px at 100%, 6.8 px at 235%).
+
+| case | zoom | page CSS (clientW/H) | region x,y,w,h | wet backing (needed) | wet transform f (needed) | wet anchorErr | dry anchorErr |
+| ---- | ---- | -------------------- | -------------- | -------------------- | ------------------------ | ------------- | ------------- |
+| pen | 100% | 612x792 (612/792) | 0, 139.83, 612, 652.17 | 918x1188 (918x978) | 0 (-209.75) | 0, +139.83 | 0, 0.0 |
+| pen | 235% | 1438.2x1861.2 (1438/1861) | 0, 139.86, 1438.2, 1260.03 | 2157x1023 (2157x1890) | -1768.57 (-209.79) | 0, -2038.5 | 0, 0.0 |
+| pen | 400% | 2448x3168 (2448/3168) | 355.33, 140, 1752, 1260 | 2628x1890 (2628x1890) | -1013 (-210) | 0, -535.3 | 0, 0.0 |
+| highlighter | 235% | 1438.2x1861.2 | 0, 139.86, 1438.2, 1260.03 | 2157x1628 (2157x1890) | 0 (-209.79) | 0, +139.86 | 0, 0.0 |
+| shape | 235% | 1438.2x1861.2 | 0, 139.86, 1438.2, 1260.03 | 2157x1628 (2157x1890) | 0 (-209.79) | 0, +139.86 | 0, 0.0 |
+
+`wet transform f` is the `f` term of the wet canvas `ctx.getTransform()` in device px;
+"needed" is `-region.y * ratio` (region.y times 1.5). The same table shows that the dry
+layers always had the correct `f` and the correct backing store, so only the wet layer is
+wrong.
+
+Ink bbox before release (wet) and after release (dry), same cases:
+
+| case | wet ink bbox before release | wet centre - pointer centre | dry ink bbox after release | dry centre - pointer centre | jump on release (dry - wet) |
+| ---- | --------------------------- | --------------------------- | -------------------------- | --------------------------- | --------------------------- |
+| pen 100% | 505, 287.44, 727, 289.63 | 0, +30.53 | 505, 256.79, 727, 259.46 | 0, +0.13 | 0, -30.4 (moves up) |
+| pen 235% | no ink at all (0 px painted) | - | 503.41, 255.3, 728.11, 260.63 | -0.24, -0.03 | ink appears from nothing |
+| pen 400% | no ink at all (0 px painted) | - | 502, 254, 729.33, 262 | -0.34, 0.0 | ink appears from nothing |
+| pen 400% vertical | 612, -222, 620, -184 (clipped by the canvas top) | 0, -461 (centre) | 612, 164, 620, 351.33 | 0, -0.34 | +461 (moves down) |
+| highlighter 235% | no ink at all (0 px painted) | - | 506.08, 238.63, 726.11, 277.3 | 0.10, -0.03 | ink appears from nothing |
+| shape 235% | 502.08, 423.45, 729.44, 571.28 | -0.24, +239.37 | 502.08, 194.63, 729.44, 321.3 | -0.24, -0.03 | 0, -239.4 (moves up) |
+
+So the report is confirmed and it is worse at high zoom: the wet stroke is either drawn
+tens to hundreds of CSS px away from the pointer (below it at 100%, below it for the
+shape at 235%) or is painted completely outside the visible canvas (pen at 235% and
+400%, highlighter at 235%), and on release the dry repaint puts the same stroke exactly
+on the pointer path (|dry offset| <= 0.34 px in all six cases).
+
+The 100% row also shows a second wet error: 1019 wet ink px against 1328 dry ink px for
+the same stroke, because the stale backing store is squeezed into the new element box,
+so the wet stroke is drawn thinner (and a vertical stroke would also come out shorter)
+than the committed one.
+
+### 3. Every coordinate conversion in the ink path
+
+Pointer sample -> page point (`src/ink.ts`, `src/PageView.tsx`):
+1. `mappingFor()` `src/ink.ts:837-854`: `rect = surface.getBoundingClientRect()`,
+   `width = surface.clientWidth`, `height = surface.clientHeight`, centre =
+   `rect.left + rect.width/2`. CSS transform `translate(-50%,-50%) rotate(Ndeg)` from
+   `src/PageView.tsx:1963` with `transform-origin: 50% 50%` (`src/App.css:517-523`).
+2. `pointFromEvent()` `src/ink.ts:812-823`: subtracts the centre, undoes the rotation,
+   adds `width/2` / `height/2`, then divides **both** local x and local y by `width`.
+   Normalized page units are therefore "fractions of the page width" on both axes, never
+   device px, never zoom, never DPR.
+3. Call sites: `src/PageView.tsx:1684` (pointerdown), `1676` (select), `1775`, `1808`
+   (move), and `appendCoalescedPoints()` `src/PageView.tsx:211-226` (line 220) for the
+   coalesced events. The mapping is captured once per stroke at
+   `src/PageView.tsx:1682` and reused at `1751` for the whole stroke.
+4. Eraser radius is converted back to page units with the same width:
+   `eraserRadiusNorm(pageWidthCss)` `src/ink.ts:148-151`.
+
+Normalized storage -> page CSS px:
+5. `strokeBounds()` `src/ink.ts:297-313` returns width units; consumers multiply by the
+   page width: `src/PageView.tsx:887-898` (cull against the region) and `966-971` (wet
+   dirty box).
+6. `buildPenPath()` `src/ink.ts:521-557` (line 544) and `buildChiselPath()`
+   `src/ink.ts:638-723` (via `smoothCenterline()` `src/ink.ts:565-609`) multiply by
+   `pageWidthCss`. Stroke width is `size * pageWidthCss / 680` (`src/ink.ts:553`,
+   `763`).
+
+Region origin and margin (`src/PageView.tsx`):
+7. `computeRegion()` `756-795`: visible box of the surface inside `.viewer` divided by
+   `cssScale = sr.width / width` (line 768), then plus `INK_REGION_MARGIN` 260 (lines
+   85, 786-791), reusing the current region while the visible box stays 60 px inside it
+   (`INK_REGION_MIN_EDGE`, lines 86, 776-784), full page when rotated (763).
+8. `placeLayer()` `800-808`: region -> percentages of `clientWidth` / `clientHeight`
+   (lines 802-805). The containing block is the `.page-surface` padding box
+   (`src/App.css:517-523`, `.ink-layer` `559-566`).
+9. `redrawDry()` `811-931`: `region = computeRegion()` (819), `ratio = min(dpr,
+   max(1, capScale))` (824-827), backing `round(region.w * ratio) x round(region.h *
+   ratio)` (828-829), `offsetX/Y = -region.x/y * ratio` (831-832), scratch transform
+   (845), wet element reposition (855), per-run `placeLayer` + resize + `setTransform`
+   (859-866).
+
+Wet canvas (`src/PageView.tsx`):
+10. `syncWet()` `1044-1074`: `placeLayer(wet, region)` (1049), backing
+    `round(region.w * ratio) x round(region.h * ratio)` (1052-1057),
+    `setTransform(ratio, 0, 0, ratio, -region.x*ratio, -region.y*ratio)` (1060-1068).
+    It is called from `sync()` only (mount, 1100) and from the 180 ms resize timer
+    (1092-1096, `redrawDry()` then `syncWet()`).
+11. `drawWetFrame()` `934-1024`: clears the previous dirty box (943-946), builds the box
+    in page CSS px from the points times `sizeRef.current.width` (955-971), then draws
+    with the context transform `syncWet` left behind: pen 994, shape 981-992,
+    highlighter 1003-1018.
+
+Dry layers: `redrawDry()` only (9). Same `buildPenPath` / `drawShapeStroke` calls as the
+wet path, so the vector geometry is identical between wet and dry; only the canvas
+transform differs.
+
+Highlighter buffer (`src/ink.ts` `compositeHighlight()`, `730-810`):
+12. `scale = region.scale`, `offX/Y = region.offsetX/Y` (746-748) passed from
+    `src/PageView.tsx:922-925` (dry) and `1014-1017` (wet) as
+    `Math.round(region.x * ratio)`.
+13. Clear of the buffer in device px with an identity transform (749-760), fill of the
+    chisel ribbon with the scratch context's own transform (763-767), then a
+    pixel-for-pixel copy back with `globalAlpha = 0.45` and `multiply` (793-808).
+
+DPR: `window.devicePixelRatio` is read once per redraw at `src/PageView.tsx:818` and used
+at 827 for both the dry layers and (through `ratioRef`) the wet layer, so DPR itself
+never differs between the two.
+
+CSS transform: `src/App.css:517-523` (absolute, centred, `transform-origin: 50% 50%`) and
+`src/PageView.tsx:1963` (`translate(-50%,-50%) rotate`). At rotation 0 the mapping in
+`mappingFor()` is exact; `anchorErr` [0, 0] on the dry layers proves the whole chain from
+pointer sample to painted pixel is consistent.
+
+### 4. Where the wet and the dry layer disagree (exact)
+
+The dry layers are correct and the wet layer is not, and the reason is one missing call
+path, not a wrong formula:
+
+- `redrawDry()` repositions the wet canvas element with `placeLayer(wet, region, ...)`
+  at `src/PageView.tsx:855`, but neither the wet backing store nor the wet 2D transform
+  is touched anywhere in `redrawDry()` (856-930).
+- Both of those live only in `syncWet()` (`src/PageView.tsx:1044-1074`), which is called
+  from `sync()` on mount and from the 180 ms resize timer, and from nowhere else.
+- The scroll handler `src/PageView.tsx:1107-1126` recomputes the region and calls
+  `redrawDry()` (1121), which changes `regionRef` (820) and repositions the wet element
+  (855), but it never calls `syncWet()`. It only clears the wet bitmap (1122).
+- Net effect after any region move: wet element box = the new region, wet pixel mapping
+  and wet backing store = the old region. The wet paint is then mapped as
+  `clientY = elementTop + (pageY * ratio + f) * (elementCssHeight / backingHeight)` with
+  a stale `f` **and** a stale `backingHeight`, which is exactly the two errors measured
+  above (wrong origin and wrong vertical scale, so a stroke can also come out thinner).
+- On release the wet bitmap is cleared and `redrawDry()` paints the same stroke into a
+  freshly sized, correctly transformed run canvas, so the stroke lands on the pointer
+  path: that is the "jump on release".
+
+Stale values seen in the measurements: pen 100% kept `f = 0` and a full-page backing
+1188 px (last synced when the region was the whole page); pen 235% kept `f = -1768.57`,
+i.e. an origin of 1179.05 px while the region origin was 139.86 px; pen 400% kept
+`f = -1013` (origin 675.33) while `e = -533` was already correct, because scrolling moved
+the region in y only; highlighter and shape at 235% kept `f = 0`.
+
+### 5. Controls that isolate the trigger
+
+All four at 235%, page 20, scrolled, same pointer path, wet measured before release:
+
+- A (region moved by a 400 px scroll, no re-sync): wet anchorErr 0, +139.86; wet ink
+  y 494.65-500.07 for pointer y 258 (+239.4 px below, centre to centre); dry
+  y 255.3-260.63; jump -239.4.
+- B (same scroll, then a zoom step 235 -> 236 -> 235 so the 180 ms resize timer runs
+  `redrawDry()` + `syncWet()`, then scroll back to the same place and draw): wet
+  anchorErr 0, 0.0; wet bbox 503.41, 255.3, 728.11, 260.63 and dry bbox identical to
+  0.01 px. No offset, no jump.
+- C (scroll 40 px, inside the 60 px `INK_REGION_MIN_EDGE`, so the region is reused
+  unchanged): wet anchorErr 0, 0.0; wet and dry bboxes identical. No offset, no jump.
+- D (scroll 380 px back up so the region origin goes 139.86 -> 0): wet anchorErr
+  0, -117.65; wet ink y 93.61-98.1 for pointer y 258 (-162 px, above the cursor); dry
+  y 255.4-260.06; jump +162 downward.
+
+B and C prove the whole chain (mapping, normalization, DPR, region maths, CSS
+percentages) is consistent and that only the stale wet sync is wrong. D proves the same
+bug also pushes ink above the cursor, so the "always below" impression is the direction
+of the last scroll, not a fixed sign.
+
+### 6. Secondary findings (sub-pixel, not the reported bug, still open)
+
+- `placeLayer()` (`src/PageView.tsx:802-805`) divides by `clientWidth`/`clientHeight`,
+  which are integers, while the real layout box is fractional (1438.2 x 1861.2 CSS px at
+  235%). Worst case is about 0.5 CSS px, scaled by the region origin; measured dry error
+  stays under 0.34 px. Same for `mappingFor()` (`src/ink.ts:841-843`).
+- The highlighter buffer mixes a rounded offset (`Math.round(region.x * ratio)`,
+  `src/PageView.tsx:922-925`, `1014-1017`) with an unrounded transform
+  (`src/PageView.tsx:845`), so the cleared box and the copied box can sit up to 0.5
+  device px apart. Wet and dry use the same rounding, so this one is not a wet/dry
+  disagreement.
+- `mappingRef` is captured once at pointerdown (`src/PageView.tsx:1682`, used at 1751),
+  so a scroll or zoom during a stroke keeps the old mapping for the rest of that stroke.
+- The scroll handler skips clearing the wet layer while a stroke is in progress
+  (`src/PageView.tsx:1122`), so scrolling mid-stroke leaves old wet pixels on screen.
+
+### 7. Limits and handover
+
+- Audit only: no app code changed. Only `docs/PROGRESS.md` is touched in this step.
+- Only Reference 3.pdf page 20 was exercised; page rotation was 0 (a rotated page takes
+  the full-page region, `src/PageView.tsx:763`, so this bug cannot show there); one
+  display only, `devicePixelRatio` 1.5; every cause above was triggered by scrolling,
+  and the 180 ms window right after a zoom step has the same stale state but was not
+  measured separately.
+- The two measurement scripts stay in the local temp folder (`s32-measure.mjs`,
+  `s32b-controls.mjs`) and are described here rather than committed, like the earlier
+  steps.
+- Handover: Reference 3.pdf, page 20, Fit page (93%), windowed, Read-only, no selection,
+  drawing off, pen defaults (black ballpoint 3.2, no ruled or wavy line), highlighter
+  yellow 18 chisel, shapes rectangle with snap off, select marquee, pill horizontal and
+  collapsed, 0 ink pixels on the visible page (every test stroke was undone).
