@@ -2111,3 +2111,73 @@ html[data-theme="light"] .toolbar-button--strong,
 html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
   color: #ffffff;
 }
+
+/* Shapes: five separate vector tools sharing the pen colour and thickness. */
+.ink-shape-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 3px;
+}
+
+.ink-shape-kind {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--pill-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--pill-fg);
+  cursor: pointer;
+}
+
+.ink-shape-kind:hover {
+  background-color: var(--pill-hover);
+}
+
+.ink-shape-kind[aria-pressed="true"] {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+  box-shadow: inset 0 0 0 1px var(--pill-active-ring);
+}
+
+.ink-shape-snap,
+.ink-hl-edge,
+.ink-hl-straight {
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 1px solid var(--pill-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--pill-fg);
+  font: inherit;
+  font-size: 10.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ink-shape-snap:hover,
+.ink-hl-edge:hover,
+.ink-hl-straight:hover {
+  background-color: var(--pill-hover);
+}
+
+.ink-shape-snap[aria-pressed="true"],
+.ink-hl-edge[aria-pressed="true"],
+.ink-hl-straight[aria-pressed="true"] {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+  box-shadow: inset 0 0 0 1px var(--pill-active-ring);
+}
+
+/* Shapes are opaque vectors that stack in drawing order like pen runs. */
+.ink-layer--shape {
+  mix-blend-mode: normal;
+}

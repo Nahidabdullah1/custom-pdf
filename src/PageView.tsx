@@ -11,19 +11,24 @@ import {
 import {
   INK_COLOR,
   buildPenPath,
-  type AnnotationTool,
-  type EraserOptions,
-  type HighlightOptions,
-  type PenOptions,
-  clearCanvas,
-  compositeHighlight,
+  drawShapeStroke,
   eraserRadiusNorm,
   mappingFor,
   pointFromEvent,
+  recognizeStroke,
+  shapeEndpoints,
+  type AnnotationTool,
+  type EraserOptions,
+  type HighlightOptions,
   type PageMapping,
   type PagePoint,
+  type PenOptions,
+  type ShapeKind,
+  type ShapeOptions,
   type Stroke,
   type Tool,
+  clearCanvas,
+  compositeHighlight,
 } from "./ink";
 import { createTextAnalysis, type PageText } from "./textLayout";
 
@@ -122,6 +127,8 @@ type PageViewProps = {
   highlightOptions: HighlightOptions;
   /** Eraser mode, size and filters. */
   eraserOptions: EraserOptions;
+  /** Shape kind and snap used by the shape tool. */
+  shapeOptions: ShapeOptions;
   /** A new eraser gesture begins: the viewer records one undo step for it. */
   onEraseStart: (pageIndex: number) => void;
   /** The eraser swept over these page points (first point is the previous one). */
@@ -181,6 +188,7 @@ function PageViewComponent({
   penOptions,
   highlightOptions,
   eraserOptions,
+  shapeOptions,
   onEraseStart,
   onEraseSegment,
   textMarks,
@@ -220,6 +228,17 @@ function PageViewComponent({
   // viewer root (EraserCursor), so no page layer can clip it.
   const erasingRef = useRef(false);
   const eraserPointsRef = useRef<PagePoint[]>([]);
+
+  // Hold-to-convert: after about 600 ms of stillness a rough freehand stroke
+  // becomes a clean shape; moving again restores the freehand stroke.
+  const holdTimerRef = useRef<number | null>(null);
+  const lastHoldRef = useRef<PagePoint | null>(null);
+  const convertedRef = useRef<{
+    kind: ShapeKind;
+    from: PagePoint;
+    to: PagePoint;
+    anchor: PagePoint;
+  } | null>(null);
 
   const pageHeightCss = (widthCss * info.height) / Math.max(1, info.width);
   const quarterTurn = rotation % 180 !== 0;
@@ -283,7 +302,9 @@ function PageViewComponent({
       ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
       clearCanvas(ctx);
       for (const stroke of list[i].strokes) {
-        if (stroke.tool === "pen") {
+        if (stroke.tool === "shape") {
+          drawShapeStroke(ctx, stroke, width);
+        } else if (stroke.tool === "pen") {
           const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
           if (path) {
             ctx.fillStyle = stroke.color ?? INK_COLOR;
@@ -298,6 +319,7 @@ function PageViewComponent({
             width,
             stroke.color,
             stroke.size,
+            stroke.edge,
           );
         }
       }
@@ -316,7 +338,24 @@ function PageViewComponent({
     const stroke = currentStrokeRef.current;
     if (!stroke || stroke.points.length === 0) return;
 
-    if (stroke.tool === "pen") {
+    const converted = convertedRef.current;
+    if (converted) {
+      // The freehand stroke is still kept; only the preview shows the shape.
+      drawShapeStroke(
+        ctx,
+        {
+          ...stroke,
+          tool: "shape",
+          shape: converted.kind,
+          points: [converted.from, converted.to],
+        },
+        width,
+      );
+      return;
+    }
+    if (stroke.tool === "shape") {
+      drawShapeStroke(ctx, stroke, width);
+    } else if (stroke.tool === "pen") {
       const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
       if (!path) return;
       ctx.fillStyle = stroke.color ?? INK_COLOR;
@@ -333,6 +372,7 @@ function PageViewComponent({
         width,
         stroke.color,
         stroke.size,
+        stroke.edge,
       );
     }
   }, []);
@@ -833,6 +873,35 @@ function PageViewComponent({
     }
   }
 
+  function armHoldTimer(): void {
+    const stroke = currentStrokeRef.current;
+    if (!stroke) return;
+    if (stroke.tool !== "pen" && stroke.tool !== "highlighter") return;
+    if (stroke.tool === "highlighter" && highlightOptions.straight) return;
+    const last = stroke.points[stroke.points.length - 1];
+    const hold = lastHoldRef.current;
+    if (hold && Math.hypot(last[0] - hold[0], last[1] - hold[1]) <= 0.004) return;
+    lastHoldRef.current = last;
+    if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      convertHeldStroke();
+    }, 600);
+  }
+
+  // Hold-to-convert: the stroke itself is untouched, only the preview and the
+  // committed annotation become a shape.
+  function convertHeldStroke(): void {
+    const stroke = currentStrokeRef.current;
+    if (!stroke || convertedRef.current) return;
+    if (stroke.tool !== "pen" && stroke.tool !== "highlighter") return;
+    const recognized = recognizeStroke(stroke.points);
+    if (!recognized) return;
+    const anchor = stroke.points[stroke.points.length - 1];
+    convertedRef.current = { ...recognized, anchor };
+    scheduleWetDraw();
+  }
+
   function handlePointerDown(e: ReactPointerEvent<HTMLCanvasElement>) {
     if (!inkEnabled) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -865,13 +934,46 @@ function PageViewComponent({
     }
     if (tool === "read") return;
 
+    convertedRef.current = null;
+    lastHoldRef.current = null;
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+
+    if (tool === "shape") {
+      const kind = shapeOptions.kind;
+      const ends = shapeEndpoints(
+        kind,
+        point,
+        point,
+        e.shiftKey,
+        shapeOptions.snap,
+        mapping.width,
+      );
+      currentStrokeRef.current = {
+        tool: "shape",
+        shape: kind,
+        points: [ends.from, ends.to],
+        color: penOptions.color,
+        size: penOptions.size,
+      };
+      scheduleWetDraw();
+      return;
+    }
+
     currentStrokeRef.current = {
       tool,
       points: [point],
       ...(tool === "pen"
         ? { penType: penOptions.type, color: penOptions.color, size: penOptions.size }
-        : { color: highlightOptions.color, size: highlightOptions.size }),
+        : {
+            color: highlightOptions.color,
+            size: highlightOptions.size,
+            edge: highlightOptions.edge,
+          }),
     };
+    armHoldTimer();
     scheduleWetDraw();
   }
 
@@ -901,7 +1003,52 @@ function PageViewComponent({
     const stroke = currentStrokeRef.current;
     if (!stroke) return;
 
+    if (stroke.tool === "shape") {
+      const live = pointFromEvent(e, mapping);
+      const ends = shapeEndpoints(
+        stroke.shape ?? shapeOptions.kind,
+        stroke.points[0],
+        live,
+        e.shiftKey,
+        shapeOptions.snap,
+        mapping.width,
+      );
+      stroke.points = [ends.from, ends.to];
+      scheduleWetDraw();
+      return;
+    }
+
     appendCoalescedPoints(stroke.points, e.nativeEvent, mapping);
+
+    // A converted shape stays while the pointer rests; moving again brings the
+    // freehand stroke back, exactly as it was drawn.
+    if (convertedRef.current) {
+      const anchor = convertedRef.current.anchor;
+      const last = stroke.points[stroke.points.length - 1];
+      if (Math.hypot(last[0] - anchor[0], last[1] - anchor[1]) > 0.006) {
+        convertedRef.current = null;
+        lastHoldRef.current = null;
+        armHoldTimer();
+      }
+      scheduleWetDraw();
+      return;
+    }
+
+    // Straight-line highlighter: the stroke is locked to the dominant axis of
+    // its first direction, so it stays perfectly horizontal or vertical.
+    if (stroke.tool === "highlighter" && highlightOptions.straight) {
+      const start = stroke.points[0];
+      const last = stroke.points[stroke.points.length - 1];
+      const horizontal =
+        Math.abs(last[0] - start[0]) >= Math.abs(last[1] - start[1]);
+      stroke.points = horizontal
+        ? [start, [last[0], start[1]]]
+        : [start, [start[0], last[1]]];
+      scheduleWetDraw();
+      return;
+    }
+
+    armHoldTimer();
     scheduleWetDraw();
   }
 
@@ -917,6 +1064,17 @@ function PageViewComponent({
     const stroke = currentStrokeRef.current;
     if (!erasing && addFinalPoints && native && mapping && stroke) {
       appendCoalescedPoints(stroke.points, native, mapping);
+      // The release sample must follow the same lock, or a straight highlighter
+      // would grow a diagonal tail at the very end.
+      if (stroke.tool === "highlighter" && highlightOptions.straight && stroke.points.length > 1) {
+        const start = stroke.points[0];
+        const last = stroke.points[stroke.points.length - 1];
+        const horizontal =
+          Math.abs(last[0] - start[0]) >= Math.abs(last[1] - start[1]);
+        stroke.points = horizontal
+          ? [start, [last[0], start[1]]]
+          : [start, [start[0], last[1]]];
+      }
     }
 
     drawingRef.current = false;
@@ -938,9 +1096,28 @@ function PageViewComponent({
       return;
     }
 
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    lastHoldRef.current = null;
+    const converted = convertedRef.current;
+    convertedRef.current = null;
+
     currentStrokeRef.current = null;
     if (stroke && stroke.points.length > 0) {
-      onStrokeCommitted(pageIndex, stroke);
+      if (converted && (stroke.tool === "pen" || stroke.tool === "highlighter")) {
+        // The held stroke commits as the recognised vector shape.
+        onStrokeCommitted(pageIndex, {
+          ...stroke,
+          tool: "shape",
+          shape: converted.kind,
+          points: [converted.from, converted.to],
+          edge: undefined,
+        });
+      } else {
+        onStrokeCommitted(pageIndex, stroke);
+      }
     }
 
     if (wetCtxRef.current) clearCanvas(wetCtxRef.current);
@@ -1062,7 +1239,13 @@ function PageViewComponent({
                 if (el) runCanvasesRef.current.set(index, el);
                 else runCanvasesRef.current.delete(index);
               }}
-              className={`ink-layer ink-layer--${run.tool === "pen" ? "pen" : "highlight"}`}
+              className={`ink-layer ink-layer--${
+                run.tool === "highlighter"
+                  ? "highlight"
+                  : run.tool === "shape"
+                    ? "shape"
+                    : "pen"
+              }`}
               aria-hidden="true"
               // Stack the runs in drawing order, above the page and its text.
               style={{ zIndex: 10 + index }}
@@ -1078,7 +1261,7 @@ function PageViewComponent({
               cursor: inkEnabled ? (tool === "eraser" ? "none" : "crosshair") : "default",
               // The wet stroke is always the newest one: a pen stays solid on
               // top, a highlighter previews the multiply it will get on commit.
-              mixBlendMode: tool === "pen" ? "normal" : "multiply",
+              mixBlendMode: tool === "highlighter" ? "multiply" : "normal",
               zIndex: 10 + runs.length + 1,
             }}
             onPointerDown={handlePointerDown}

@@ -1,6 +1,33 @@
 import { getStroke, type StrokeOptions } from "perfect-freehand";
 
-export type Tool = "pen" | "highlighter";
+/** Hand-drawn tools; shapes are vector annotations drawn with the same ink. */
+export type Tool = "pen" | "highlighter" | "shape";
+
+/** The five vector shapes. Circle and ellipse stay separate tools. */
+export type ShapeKind = "rectangle" | "circle" | "ellipse" | "line" | "arrow";
+
+export const SHAPE_KINDS: { kind: ShapeKind; name: string }[] = [
+  { kind: "rectangle", name: "Rectangle" },
+  { kind: "circle", name: "Circle" },
+  { kind: "ellipse", name: "Ellipse" },
+  { kind: "line", name: "Line" },
+  { kind: "arrow", name: "Arrow" },
+];
+
+/** Shape drawing options. Colour and thickness are the pen options. */
+export type ShapeOptions = {
+  kind: ShapeKind;
+  /** Round endpoints to a coarse page grid so shapes line up. */
+  snap: boolean;
+};
+
+export const DEFAULT_SHAPE_OPTIONS: ShapeOptions = {
+  kind: "rectangle",
+  snap: false,
+};
+
+/** Highlighter end shape: flat chisel ends or rounded ends. */
+export type HighlightEdge = "chisel" | "round";
 
 /** Pen nib behaviour: ballpoint is uniform, fountain thins with speed. */
 export type PenType = "ballpoint" | "fountain";
@@ -68,6 +95,10 @@ export type Stroke = {
   penType?: PenType;
   color?: string;
   size?: number;
+  /** Shapes only: which vector shape this stroke represents. */
+  shape?: ShapeKind;
+  /** Highlighter end mode captured when the stroke was drawn. */
+  edge?: HighlightEdge;
 };
 
 
@@ -89,7 +120,7 @@ export function eraserDiameterCss(size: number, pageWidthCss: number): number {
 
 /** Half the drawn width of a stroke in normalized page units. */
 function strokeHalfWidthNorm(stroke: Stroke): number {
-  const fallback = stroke.tool === "pen" ? PEN_SIZE : HIGHLIGHT_WIDTH;
+  const fallback = stroke.tool === "highlighter" ? HIGHLIGHT_WIDTH : PEN_SIZE;
   return (stroke.size ?? fallback) / 2 / INK_REFERENCE_WIDTH;
 }
 
@@ -171,13 +202,69 @@ function segmentDiscInterval(
   return [lo, hi];
 }
 
+/**
+ * Polyline used for hit-testing a shape: the eraser has to touch the real
+ * outline, not the invisible diagonal from the first to the second point.
+ */
+function shapeHitPoints(stroke: Stroke): PagePoint[] {
+  const kind = stroke.shape;
+  if (!kind || stroke.points.length < 2) return stroke.points;
+  const [from, to] = stroke.points;
+  const points: PagePoint[] = [];
+  if (kind === "rectangle" || kind === "ellipse") {
+    const minX = Math.min(from[0], to[0]);
+    const maxX = Math.max(from[0], to[0]);
+    const minY = Math.min(from[1], to[1]);
+    const maxY = Math.max(from[1], to[1]);
+    if (kind === "rectangle") {
+      const steps = 12;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        points.push([minX + (maxX - minX) * t, minY]);
+        points.push([maxX, minY + (maxY - minY) * t]);
+        points.push([maxX - (maxX - minX) * t, maxY]);
+        points.push([minX, maxY - (maxY - minY) * t]);
+      }
+    } else {
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const rx = Math.abs(maxX - minX) / 2;
+      const ry = Math.abs(maxY - minY) / 2;
+      for (let i = 0; i <= 48; i++) {
+        const a = (i / 48) * Math.PI * 2;
+        points.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]);
+      }
+    }
+    return points;
+  }
+  if (kind === "circle") {
+    const radius = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    for (let i = 0; i <= 48; i++) {
+      const a = (i / 48) * Math.PI * 2;
+      points.push([from[0] + Math.cos(a) * radius, from[1] + Math.sin(a) * radius]);
+    }
+    return points;
+  }
+  points.push(from, to);
+  if (kind === "arrow") {
+    const length = Math.hypot(to[0] - from[0], to[1] - from[1]);
+    const angle = Math.atan2(to[1] - from[1], to[0] - from[0]);
+    const head = Math.min(length * 0.4, Math.max(0.013, 0.0053 * 3.6));
+    for (const side of [-1, 1]) {
+      const a = angle + side * (Math.PI / 7);
+      points.push([to[0] - Math.cos(a) * head, to[1] - Math.sin(a) * head], to);
+    }
+  }
+  return points;
+}
+
 /** True when any part of the stroke lies under the eraser path. */
 export function strokeTouchesEraser(
   stroke: Stroke,
   eraser: PagePoint[],
   radiusNorm: number,
 ): boolean {
-  const points = stroke.points;
+  const points = stroke.shape ? shapeHitPoints(stroke) : stroke.points;
   if (points.length === 0 || eraser.length === 0) return false;
   const reach = radiusNorm + strokeHalfWidthNorm(stroke);
   const eraserSegments =
@@ -335,11 +422,17 @@ export type HighlightOptions = {
   color: string;
   /** Width in the same units as PEN_SIZE; 18 is the original highlighter. */
   size: number;
+  /** Chisel keeps flat ends, round gives rounded ends. */
+  edge: HighlightEdge;
+  /** Lock the stroke to the first horizontal/vertical direction. */
+  straight: boolean;
 };
 
 export const DEFAULT_HIGHLIGHT_OPTIONS: HighlightOptions = {
   color: HIGHLIGHT_COLORS[0].value,
   size: HIGHLIGHT_WIDTH,
+  edge: "chisel",
+  straight: false,
 };
 
 function getSvgPathFromStroke(points: number[][]): string {
@@ -537,6 +630,7 @@ export function compositeHighlight(
   pageWidthCss: number,
   color: string = HIGHLIGHT_COLOR,
   size: number = HIGHLIGHT_WIDTH,
+  edge: HighlightEdge = "chisel",
 ): void {
   scratchCtx.save();
   scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -549,15 +643,28 @@ export function compositeHighlight(
   scratchCtx.fillStyle = color;
   scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
   // Round joins: a disc at every interior sample fills the outside of sharp
-  // direction changes so no notch can open. The two ends stay flat.
+  // direction changes so no notch can open. The two ends stay flat unless the
+  // round edge mode is selected, which also caps both ends with a disc. Chisel
+  // mode skips the last interior disc so the flat end is not rounded off.
   const centerline = smoothCenterline(points, pageWidthCss);
   const n = centerline.xs.length;
-  if (n > 2) {
+  const firstDisc = edge === "round" ? 1 : 2;
+  // A disc near an end sticks out past a flat cap by up to its radius, so the
+  // chisel mode keeps the discs far enough inside for the ends to stay flat.
+  const guard = Math.ceil(widthCss / 2) + 1;
+  const lastDisc = edge === "round" ? n - 2 : n - 2 - guard;
+  if (n > 2 && firstDisc <= lastDisc) {
     const radius = widthCss / 2;
     scratchCtx.beginPath();
-    for (let i = 1; i < n - 1; i++) {
+    for (let i = firstDisc; i <= lastDisc; i++) {
       scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
       scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
+    }
+    if (edge === "round") {
+      for (const i of [0, n - 1]) {
+        scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
+        scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
+      }
     }
     scratchCtx.fill();
   }
@@ -613,4 +720,249 @@ export function mappingFor(
     cos: Math.cos(rad),
     sin: Math.sin(rad),
   };
+}
+
+// ---- Shapes --------------------------------------------------------------
+
+/** Grid used by the shape Snap toggle, in CSS px at the reference width. */
+const SHAPE_SNAP_CSS = 8;
+
+/**
+ * Endpoints of a shape after the Shift constraint and the optional grid snap.
+ * Rectangle and ellipse are dragged corner to corner, a circle from its centre
+ * to its edge, line and arrow from end to end.
+ */
+export function shapeEndpoints(
+  kind: ShapeKind,
+  from: PagePoint,
+  to: PagePoint,
+  shift: boolean,
+  snap: boolean,
+  pageWidthCss: number,
+): { from: PagePoint; to: PagePoint } {
+  let end: PagePoint = [to[0], to[1]];
+  const dx = end[0] - from[0];
+  const dy = end[1] - from[1];
+  if (shift) {
+    if (kind === "rectangle" || kind === "ellipse") {
+      const side = Math.max(Math.abs(dx), Math.abs(dy));
+      end = [
+        from[0] + (dx >= 0 ? side : -side),
+        from[1] + (dy >= 0 ? side : -side),
+      ];
+    } else if (kind === "line" || kind === "arrow") {
+      const length = Math.hypot(dx, dy);
+      if (length > 0) {
+        const step = Math.PI / 4;
+        const angle = Math.round(Math.atan2(dy, dx) / step) * step;
+        end = [from[0] + Math.cos(angle) * length, from[1] + Math.sin(angle) * length];
+      }
+    }
+  }
+  if (!snap || pageWidthCss <= 0) return { from, to: end };
+  const grid = SHAPE_SNAP_CSS / pageWidthCss;
+  const snapPoint = (p: PagePoint): PagePoint => [
+    Math.round(p[0] / grid) * grid,
+    Math.round(p[1] / grid) * grid,
+  ];
+  return { from: snapPoint(from), to: snapPoint(end) };
+}
+
+/** Vector path of one shape at the current page width (CSS pixels). */
+export function shapePath(
+  kind: ShapeKind,
+  from: PagePoint,
+  to: PagePoint,
+  pageWidthCss: number,
+  size: number,
+): Path2D | null {
+  if (pageWidthCss <= 0) return null;
+  const fx = from[0] * pageWidthCss;
+  const fy = from[1] * pageWidthCss;
+  const tx = to[0] * pageWidthCss;
+  const ty = to[1] * pageWidthCss;
+  const minSize = 0.5;
+  const path = new Path2D();
+  if (kind === "rectangle") {
+    const w = Math.abs(tx - fx);
+    const h = Math.abs(ty - fy);
+    if (w < minSize && h < minSize) return null;
+    path.rect(Math.min(fx, tx), Math.min(fy, ty), Math.max(w, minSize), Math.max(h, minSize));
+    return path;
+  }
+  if (kind === "ellipse") {
+    const rx = Math.abs(tx - fx) / 2;
+    const ry = Math.abs(ty - fy) / 2;
+    if (rx < minSize && ry < minSize) return null;
+    path.ellipse(
+      (fx + tx) / 2,
+      (fy + ty) / 2,
+      Math.max(rx, minSize),
+      Math.max(ry, minSize),
+      0,
+      0,
+      Math.PI * 2,
+    );
+    return path;
+  }
+  if (kind === "circle") {
+    const radius = Math.hypot(tx - fx, ty - fy);
+    if (radius < minSize) return null;
+    path.arc(fx, fy, radius, 0, Math.PI * 2);
+    return path;
+  }
+  const length = Math.hypot(tx - fx, ty - fy);
+  if (length < minSize) return null;
+  path.moveTo(fx, fy);
+  path.lineTo(tx, ty);
+  if (kind === "arrow") {
+    const lineWidth = size * (pageWidthCss / INK_REFERENCE_WIDTH);
+    const head = Math.min(length * 0.4, Math.max(9, lineWidth * 3.6));
+    const angle = Math.atan2(ty - fy, tx - fx);
+    const spread = Math.PI / 7;
+    for (const side of [-1, 1]) {
+      const a = angle + side * spread;
+      path.moveTo(tx, ty);
+      path.lineTo(tx - Math.cos(a) * head, ty - Math.sin(a) * head);
+    }
+  }
+  return path;
+}
+
+/** Draw one finished shape stroke; width and colour come from the pen options. */
+export function drawShapeStroke(
+  ctx: CanvasRenderingContext2D,
+  stroke: Stroke,
+  pageWidthCss: number,
+): void {
+  const kind = stroke.shape;
+  if (!kind || stroke.points.length < 2 || pageWidthCss <= 0) return;
+  const size = stroke.size ?? PEN_SIZE;
+  const path = shapePath(kind, stroke.points[0], stroke.points[1], pageWidthCss, size);
+  if (!path) return;
+  ctx.save();
+  ctx.strokeStyle = stroke.color ?? INK_COLOR;
+  ctx.lineWidth = Math.max(0.6, size * (pageWidthCss / INK_REFERENCE_WIDTH));
+  ctx.lineCap = "round";
+  ctx.lineJoin = kind === "rectangle" ? "miter" : "round";
+  ctx.stroke(path);
+  ctx.restore();
+}
+
+/** A clean shape recovered from a rough freehand gesture. */
+export type RecognizedShape = { kind: ShapeKind; from: PagePoint; to: PagePoint };
+
+function clampUnit(value: number): number {
+  return Math.max(-1, Math.min(1, value));
+}
+
+/**
+ * Hold-to-convert recognizer: decides whether a rough freehand stroke is meant
+ * to be a rectangle, circle, ellipse, line or arrow. All tolerances are
+ * relative to the gesture's own bounding box, so it behaves the same at any
+ * zoom or page size.
+ */
+export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
+  const pts: PagePoint[] = [];
+  for (const p of points) {
+    const last = pts[pts.length - 1];
+    if (!last || Math.abs(last[0] - p[0]) > 1e-4 || Math.abs(last[1] - p[1]) > 1e-4) {
+      pts.push(p);
+    }
+  }
+  if (pts.length < 6) return null;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of pts) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const w = maxX - minX;
+  const h = maxY - minY;
+  const diag = Math.hypot(w, h);
+  if (diag < 0.03) return null;
+
+  let pathLength = 0;
+  for (let i = 1; i < pts.length; i++) {
+    pathLength += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  }
+  const from = pts[0];
+  const last = pts[pts.length - 1];
+  const closed = Math.hypot(last[0] - from[0], last[1] - from[1]) <= 0.22 * diag;
+
+  if (!closed) {
+    // The farthest point is the tip of a line or the point of an arrow.
+    let tipIndex = 0;
+    let tipDistance = -1;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.hypot(pts[i][0] - from[0], pts[i][1] - from[1]);
+      if (d > tipDistance) {
+        tipDistance = d;
+        tipIndex = i;
+      }
+    }
+    const tip = pts[tipIndex];
+    let maxDev = 0;
+    // Only the part before the tip must be straight; an arrowhead runs back
+    // from the tip and is checked separately below.
+    for (let i = 0; i <= tipIndex; i++) {
+      maxDev = Math.max(
+        maxDev,
+        pointSegmentDistance(pts[i][0], pts[i][1], from[0], from[1], tip[0], tip[1]),
+      );
+    }
+    const straight = tipDistance > 0.6 * diag && maxDev <= 0.08 * diag;
+    if (!straight) return null;
+    if (tipIndex > 1 && tipIndex < pts.length - 3) {
+      const backX = last[0] - tip[0];
+      const backY = last[1] - tip[1];
+      const back = Math.hypot(backX, backY);
+      if (back > 0.08 * tipDistance && back < 0.7 * tipDistance) {
+        const angle = Math.acos(
+          clampUnit(
+            ((tip[0] - from[0]) * backX + (tip[1] - from[1]) * backY) /
+              (tipDistance * back || 1),
+          ),
+        );
+        if (angle > 1.9) return { kind: "arrow", from, to: tip };
+      }
+    }
+    return { kind: "line", from, to: last };
+  }
+
+  // Closed gesture: a rectangle, or an ellipse/circle.
+  // On a rectangle every point sits on the bounding box, so the larger of the
+  // two normalised offsets is 1. On a circle or ellipse the radius is 1
+  // instead, which is what separates the two families.
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const rx = Math.max(w / 2, 1e-6);
+  const ry = Math.max(h / 2, 1e-6);
+  let squareHits = 0;
+  const radii: number[] = [];
+  for (const [x, y] of pts) {
+    const ux = Math.abs(x - cx) / rx;
+    const uy = Math.abs(y - cy) / ry;
+    if (Math.abs(Math.max(ux, uy) - 1) <= 0.14) squareHits++;
+    radii.push(Math.hypot(ux, uy));
+  }
+  if (squareHits / pts.length >= 0.85 && w > 0.2 * diag && h > 0.2 * diag) {
+    return { kind: "rectangle", from: [minX, minY], to: [maxX, maxY] };
+  }
+  const mean = radii.reduce((sum, value) => sum + value, 0) / radii.length;
+  const variance =
+    radii.reduce((sum, value) => sum + (value - mean) ** 2, 0) / radii.length;
+  const spread = Math.sqrt(variance) / Math.max(mean, 1e-6);
+  if (spread <= 0.2) {
+    if (Math.abs(w - h) <= 0.28 * Math.max(w, h)) {
+      return { kind: "circle", from: [cx, cy], to: [cx + rx, cy] };
+    }
+    return { kind: "ellipse", from: [minX, minY], to: [maxX, maxY] };
+  }
+  return null;
 }

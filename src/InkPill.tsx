@@ -11,6 +11,8 @@ import type {
   EraserOptions,
   HighlightOptions,
   PenOptions,
+  ShapeKind,
+  ShapeOptions,
 } from "./ink";
 import {
   ERASER_SIZE_MAX,
@@ -21,6 +23,7 @@ import {
   PEN_COLORS,
   PEN_SIZE_MAX,
   PEN_SIZE_MIN,
+  SHAPE_KINDS,
 } from "./ink";
 
 // The floating annotation pill remembers where it was left and whether it is
@@ -131,6 +134,11 @@ type InkPillProps = {
   /** Highlighter options popover, owned by the viewer like the pen one. */
   highlightOpen: boolean;
   onHighlightOpenChange: (open: boolean) => void;
+  /** Shape kind and snap used by the shape tool. */
+  shapeOptions: ShapeOptions;
+  onShapeOptionsChange: (patch: Partial<ShapeOptions>) => void;
+  shapeOpen: boolean;
+  onShapeOpenChange: (open: boolean) => void;
   /** Eraser mode, size and filters used by the next erase gesture. */
   eraserOptions: EraserOptions;
   onEraserOptionsChange: (patch: Partial<EraserOptions>) => void;
@@ -214,6 +222,24 @@ function HighlighterIcon() {
   );
 }
 
+/** Five distinct shape icons: circle and ellipse never share a drawing. */
+function ShapeIcon({ kind }: { kind: ShapeKind }) {
+  return (
+    <Icon>
+      {kind === "rectangle" && <rect x="4" y="6.5" width="16" height="11" />}
+      {kind === "circle" && <circle cx="12" cy="12" r="7" />}
+      {kind === "ellipse" && <ellipse cx="12" cy="12" rx="8.5" ry="5.5" />}
+      {kind === "line" && <path d="M4.5 19L19.5 5" />}
+      {kind === "arrow" && (
+        <>
+          <path d="M4.5 19L18.5 6" />
+          <path d="M12 5.5h7v7" />
+        </>
+      )}
+    </Icon>
+  );
+}
+
 function UndoIcon() {
   return (
     <Icon>
@@ -276,6 +302,10 @@ export function InkPill({
   onHighlightOptionsChange,
   highlightOpen,
   onHighlightOpenChange,
+  shapeOptions,
+  onShapeOptionsChange,
+  shapeOpen,
+  onShapeOpenChange,
   eraserOptions,
   onEraserOptionsChange,
   eraserOpen,
@@ -316,6 +346,11 @@ export function InkPill({
   const eraserPopoverRef = useRef<HTMLDivElement | null>(null);
   const eraserButtonRef = useRef<HTMLSpanElement | null>(null);
   const [eraserPos, setEraserPos] = useState<{ left: number; top: number } | null>(
+    null,
+  );
+  const shapePopoverRef = useRef<HTMLDivElement | null>(null);
+  const shapeButtonRef = useRef<HTMLSpanElement | null>(null);
+  const [shapePos, setShapePos] = useState<{ left: number; top: number } | null>(
     null,
   );
   // Trash asks once inline before it clears the current page.
@@ -599,6 +634,43 @@ export function InkPill({
     setEraserPos({ left: left - pr.left, top: top - pr.top });
   }, [eraserOpen, vertical, resizeTick, pos, shownTop]);
 
+  // Shape options popover: the same measured placement as the other cards.
+  useLayoutEffect(() => {
+    if (!shapeOpen) return;
+    const pill = pillRef.current;
+    const pop = shapePopoverRef.current;
+    if (!pill || !pop) return;
+    const pr = pill.getBoundingClientRect();
+    const pw = pop.offsetWidth || 196;
+    const ph = pop.offsetHeight || 220;
+    const gap = 8;
+    const edge = 8;
+    let left = vertical ? pr.right + gap : pr.left;
+    let top = vertical ? pr.top : pr.bottom + gap;
+    if (left + pw > window.innerWidth - edge) {
+      left = vertical ? pr.left - pw - gap : window.innerWidth - pw - edge;
+    }
+    if (left < edge) left = edge;
+    if (top + ph > window.innerHeight - edge) {
+      top = pr.top - ph - gap;
+    }
+    if (top < edge) top = edge;
+    setShapePos({ left: left - pr.left, top: top - pr.top });
+  }, [shapeOpen, vertical, resizeTick, pos, shownTop]);
+
+  useEffect(() => {
+    if (!shapeOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (shapePopoverRef.current?.contains(target)) return;
+      if (shapeButtonRef.current?.contains(target)) return;
+      onShapeOpenChange(false);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [shapeOpen, onShapeOpenChange]);
+
   useEffect(() => {
     if (!eraserOpen) return;
     const onDown = (e: PointerEvent) => {
@@ -767,6 +839,20 @@ export function InkPill({
           onDoubleClick={() => onEraserOpenChange(!eraserOpen)}
         >
           <EraserIcon />
+        </button>
+        <span className="ink-pill-corner" aria-hidden="true" />
+      </span>
+      <span className="ink-pill-pen" ref={shapeButtonRef}>
+        <button
+          type="button"
+          className="ink-pill-btn"
+          aria-label="Shapes"
+          aria-pressed={tool === "shape"}
+          data-tooltip="Shapes ? Double-click for options"
+          onClick={() => onSelectTool("shape")}
+          onDoubleClick={() => onShapeOpenChange(!shapeOpen)}
+        >
+          <ShapeIcon kind={shapeOptions.kind} />
         </button>
         <span className="ink-pill-corner" aria-hidden="true" />
       </span>
@@ -967,6 +1053,115 @@ export function InkPill({
                 backgroundColor: highlightOptions.color,
               }}
             />
+          </div>
+          <div className="ink-pen-row" role="group" aria-label="Highlighter edge">
+            <button
+              type="button"
+              className="ink-hl-edge"
+              aria-label="Round edge"
+              aria-pressed={highlightOptions.edge === "round"}
+              onClick={() => onHighlightOptionsChange({ edge: "round" })}
+            >
+              Round edge
+            </button>
+            <button
+              type="button"
+              className="ink-hl-edge"
+              aria-label="Rectangular edge"
+              aria-pressed={highlightOptions.edge === "chisel"}
+              onClick={() => onHighlightOptionsChange({ edge: "chisel" })}
+            >
+              Rectangular
+            </button>
+          </div>
+          <div className="ink-pen-row" role="group" aria-label="Highlighter line">
+            <button
+              type="button"
+              className="ink-hl-straight"
+              aria-label="Straight line"
+              aria-pressed={highlightOptions.straight}
+              onClick={() =>
+                onHighlightOptionsChange({ straight: !highlightOptions.straight })
+              }
+            >
+              Straight line
+            </button>
+          </div>
+        </div>
+      )}
+      {shapeOpen && (
+        <div
+          ref={shapePopoverRef}
+          className={`ink-pen-popover${vertical ? " ink-pen-popover--vertical" : ""}`}
+          role="dialog"
+          aria-label="Shape options"
+          style={{
+            left: `${shapePos?.left ?? 0}px`,
+            top: `${shapePos?.top ?? 0}px`,
+            visibility: shapePos ? "visible" : "hidden",
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="ink-shape-row" role="group" aria-label="Shape kind">
+            {SHAPE_KINDS.map((entry) => (
+              <button
+                key={entry.kind}
+                type="button"
+                className="ink-shape-kind"
+                aria-label={entry.name}
+                aria-pressed={shapeOptions.kind === entry.kind}
+                title={entry.name}
+                onClick={() => onShapeOptionsChange({ kind: entry.kind })}
+              >
+                <ShapeIcon kind={entry.kind} />
+              </button>
+            ))}
+          </div>
+          <div className="ink-pen-swatches" role="group" aria-label="Shape colour">
+            {PEN_COLORS.map((entry) => (
+              <button
+                key={entry.value}
+                type="button"
+                className="ink-pen-swatch"
+                title={entry.name}
+                aria-label={entry.name}
+                aria-pressed={penOptions.color === entry.value}
+                style={{ backgroundColor: entry.value }}
+                onClick={() => onPenOptionsChange({ color: entry.value })}
+              />
+            ))}
+          </div>
+          <div className="ink-pen-size">
+            <input
+              className="ink-pen-range"
+              type="range"
+              min={PEN_SIZE_MIN}
+              max={PEN_SIZE_MAX}
+              step={0.2}
+              value={penOptions.size}
+              aria-label="Shape size"
+              onChange={(e) => onPenOptionsChange({ size: Number(e.target.value) })}
+            />
+            <span
+              className="ink-pen-dot"
+              aria-hidden="true"
+              style={{
+                width: `${dotSize}px`,
+                height: `${dotSize}px`,
+                backgroundColor: penOptions.color,
+              }}
+            />
+          </div>
+          <div className="ink-pen-row" role="group" aria-label="Shape snapping">
+            <button
+              type="button"
+              className="ink-shape-snap"
+              aria-label="Snap"
+              aria-pressed={shapeOptions.snap}
+              onClick={() => onShapeOptionsChange({ snap: !shapeOptions.snap })}
+            >
+              Snap
+            </button>
           </div>
         </div>
       )}

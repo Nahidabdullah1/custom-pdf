@@ -41,6 +41,7 @@ import {
   type HighlightOptions,
   type PagePoint,
   type PenOptions,
+  type ShapeOptions,
   type Stroke,
 } from "./ink";
 import { InkPill } from "./InkPill";
@@ -49,10 +50,12 @@ import {
   loadEraserOptions,
   loadHighlightOptions,
   loadPenOptions,
+  loadShapeOptions,
   readLastPage,
   saveEraserOptions,
   saveHighlightOptions,
   savePenOptions,
+  saveShapeOptions,
   writeLastPage,
 } from "./settings";
 import "./App.css";
@@ -593,6 +596,10 @@ function DocViewerComponent({
   const [eraserOpen, setEraserOpen] = useState(false);
   const eraserOpenRef = useRef(false);
   eraserOpenRef.current = eraserOpen;
+  const [shapeOptions, setShapeOptions] = useState<ShapeOptions>(loadShapeOptions);
+  const [shapeOpen, setShapeOpen] = useState(false);
+  const shapeOpenRef = useRef(false);
+  shapeOpenRef.current = shapeOpen;
   const inkEnabled = activeTool !== "read";
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
@@ -1795,11 +1802,13 @@ function DocViewerComponent({
       if (list && (erasePen || eraseHighlight)) {
         const next: Stroke[] = [];
         for (const stroke of list) {
-          if (!(stroke.tool === "pen" ? erasePen : eraseHighlight)) {
+          if (!(stroke.tool === "highlighter" ? eraseHighlight : erasePen)) {
             next.push(stroke);
             continue;
           }
-          if (options.mode === "whole") {
+          // Shapes are vector objects: touching one in either mode removes the
+          // whole shape, because half a rectangle has no meaning.
+          if (options.mode === "whole" || stroke.tool === "shape") {
             if (strokeTouchesEraser(stroke, samples, radiusNorm)) {
               changed = true;
               continue;
@@ -2267,6 +2276,10 @@ function DocViewerComponent({
     saveEraserOptions(eraserOptions);
   }, [eraserOptions]);
 
+  useEffect(() => {
+    saveShapeOptions(shapeOptions);
+  }, [shapeOptions]);
+
   // The window needs the active tab's tool to time the F11 hover reveal
   // (drawing tools wait longer than Read-only).
   useEffect(() => {
@@ -2283,6 +2296,7 @@ function DocViewerComponent({
       if (next !== "pen") setPenOpen(false);
       if (next !== "highlighter") setHighlightOpen(false);
       if (next !== "eraser") setEraserOpen(false);
+    if (next !== "shape") setShapeOpen(false);
       inkEnabledRef.current = next !== "read";
       setActiveTool(next);
       setPillCollapsed(next === "read");
@@ -3600,7 +3614,12 @@ function DocViewerComponent({
         setHighlightOpen(false);
         return;
       }
-      if (e.key === "Escape" && eraserOpenRef.current) {
+      if (e.key === "Escape" && shapeOpenRef.current) {
+      e.preventDefault();
+      setShapeOpen(false);
+      return;
+    }
+    if (e.key === "Escape" && eraserOpenRef.current) {
         e.preventDefault();
         setEraserOpen(false);
         return;
@@ -4336,6 +4355,12 @@ function DocViewerComponent({
         onEraserOptionsChange={(patch) =>
           setEraserOptions((current) => ({ ...current, ...patch }))
         }
+        shapeOptions={shapeOptions}
+        shapeOpen={shapeOpen}
+        onShapeOpenChange={setShapeOpen}
+        onShapeOptionsChange={(patch) =>
+          setShapeOptions((current) => ({ ...current, ...patch }))
+        }
         onDragChange={onPillDragChange}
         onSelectTool={applyTool}
         onExpand={() => setPillCollapsed(false)}
@@ -4464,6 +4489,7 @@ function DocViewerComponent({
                     penOptions={penOptions}
                     highlightOptions={highlightOptions}
                     eraserOptions={eraserOptions}
+                    shapeOptions={shapeOptions}
                     onEraseStart={beginErase}
                     onEraseSegment={eraseSegment}
                     textMarks={textMarks}

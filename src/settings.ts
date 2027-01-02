@@ -6,6 +6,7 @@ import {
   DEFAULT_ERASER_OPTIONS,
   DEFAULT_HIGHLIGHT_OPTIONS,
   DEFAULT_PEN_OPTIONS,
+  DEFAULT_SHAPE_OPTIONS,
   ERASER_SIZE_MAX,
   ERASER_SIZE_MIN,
   HIGHLIGHT_COLORS,
@@ -14,10 +15,13 @@ import {
   PEN_COLORS,
   PEN_SIZE_MAX,
   PEN_SIZE_MIN,
+  SHAPE_KINDS,
   type EraserOptions,
   type HighlightOptions,
   type PenOptions,
   type PenType,
+  type ShapeKind,
+  type ShapeOptions,
 } from "./ink";
 
 export type ThemeName = "dark" | "light";
@@ -175,6 +179,8 @@ export function loadHighlightOptions(): HighlightOptions {
       size: Number.isFinite(size)
         ? Math.min(HIGHLIGHT_SIZE_MAX, Math.max(HIGHLIGHT_SIZE_MIN, size))
         : DEFAULT_HIGHLIGHT_OPTIONS.size,
+      edge: parsed.edge === "round" ? "round" : "chisel",
+      straight: parsed.straight === true,
     };
   } catch {
     return { ...DEFAULT_HIGHLIGHT_OPTIONS };
@@ -214,6 +220,35 @@ export function loadEraserOptions(): EraserOptions {
 export function saveEraserOptions(options: EraserOptions): void {
   try {
     window.localStorage.setItem(ERASER_OPTIONS_KEY, JSON.stringify(options));
+  } catch {
+    // Storage unavailable: the choice still applies to this session.
+  }
+}
+
+// Shape kind and snap are shared by every tab and survive a restart.
+const SHAPE_OPTIONS_KEY = "cpdf.shapeOptions";
+
+function isShapeKind(value: unknown): value is ShapeKind {
+  return SHAPE_KINDS.some((entry) => entry.kind === value);
+}
+
+export function loadShapeOptions(): ShapeOptions {
+  try {
+    const raw = window.localStorage.getItem(SHAPE_OPTIONS_KEY);
+    if (!raw) return { ...DEFAULT_SHAPE_OPTIONS };
+    const parsed = JSON.parse(raw) as Partial<ShapeOptions>;
+    return {
+      kind: isShapeKind(parsed.kind) ? parsed.kind : DEFAULT_SHAPE_OPTIONS.kind,
+      snap: parsed.snap === true,
+    };
+  } catch {
+    return { ...DEFAULT_SHAPE_OPTIONS };
+  }
+}
+
+export function saveShapeOptions(options: ShapeOptions): void {
+  try {
+    window.localStorage.setItem(SHAPE_OPTIONS_KEY, JSON.stringify(options));
   } catch {
     // Storage unavailable: the choice still applies to this session.
   }
