@@ -340,6 +340,8 @@ function PageViewComponent({
   const selOverlayRef = useRef<HTMLDivElement | null>(null);
   /** Live rotation readout, 0-359 degrees. */
   const selAngleRef = useRef<HTMLDivElement | null>(null);
+  /** The selected ink lifted onto its own canvas for a composited preview. */
+  const selPreviewRef = useRef<HTMLCanvasElement | null>(null);
   const selMarqueeRef = useRef<HTMLDivElement | null>(null);
   const selLassoRef = useRef<SVGSVGElement | null>(null);
   const selLassoPathRef = useRef<SVGPolylineElement | null>(null);
@@ -487,17 +489,6 @@ function PageViewComponent({
   const selectionBoxRef = useRef(selectionBox);
   selectionBoxRef.current = selectionBox;
 
-  function normFromClient(
-    clientX: number,
-    clientY: number,
-  ): PagePoint | null {
-    const surface = surfaceRef.current;
-    if (!surface) return null;
-    const mapping = mappingFor(surface, rotation);
-    if (!mapping) return null;
-    return pointFromEvent({ clientX, clientY }, mapping);
-  }
-
   function attachSelectionHandlers(
     move: (event: PointerEvent) => void,
     up: (event: PointerEvent) => void,
@@ -531,19 +522,105 @@ function PageViewComponent({
     el.style.width = `${box[2] * 100}%`;
     el.style.height = `${(box[3] / aspect) * 100}%`;
     el.style.transform = angle ? `rotate(${(angle * 180) / Math.PI}deg)` : "none";
+    // The readout lives outside the rotating overlay, so it always stays upright.
+    const label = selAngleRef.current;
+    if (label) {
+      const degrees = ((Math.round((angle * 180) / Math.PI) % 360) + 360) % 360;
+      label.style.display = angle ? "block" : "none";
+      if (angle) {
+        label.textContent = `${degrees}\u00b0`;
+        label.style.left = `${(box[0] + box[2] / 2) * 100}%`;
+        label.style.top = `${(box[1] / aspect) * 100}%`;
+      }
+    }
   }
 
-  /** Marks are skewed by the same transform while a gesture previews it. */
+  /**
+   * The selected ink is lifted onto its own canvas for the duration of a drag.
+   * The originals are removed from the dry layers once (one repaint at press),
+   * then every pointer move only writes a CSS matrix on the lifted canvas: one
+   * compositor update per move, no React state, no canvas repaint.
+   */
+  function liftSelection(strokes: Stroke[]): void {
+    const canvas = selPreviewRef.current;
+    const surface = surfaceRef.current;
+    const region = regionRef.current;
+    if (!canvas || !surface || !region) return;
+    const width = surface.clientWidth;
+    const height = surface.clientHeight;
+    if (width <= 0 || height <= 0) return;
+    const ratio = ratioRef.current;
+    const pixelWidth = Math.max(1, Math.round(region.w * ratio));
+    const pixelHeight = Math.max(1, Math.round(region.h * ratio));
+    placeLayer(canvas, region, width, height);
+    if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+      canvas.width = pixelWidth;
+      canvas.height = pixelHeight;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(ratio, 0, 0, ratio, -region.x * ratio, -region.y * ratio);
+    clearCanvas(ctx);
+    for (const stroke of strokes) {
+      paintStroke(
+        ctx,
+        stroke,
+        width,
+        scratchCanvasRef.current,
+        scratchCtxRef.current,
+        null,
+        region,
+        ratio,
+      );
+    }
+    canvas.style.display = "block";
+    canvas.style.transformOrigin = "0 0";
+    canvas.style.transform = "none";
+    canvas.style.willChange = "transform";
+  }
+
+  /** Move the lifted selection with the compositor; null clears and hides it. */
+  function applyInkTransform(m: Affine | null): void {
+    const canvas = selPreviewRef.current;
+    if (!canvas) return;
+    if (!m) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) {
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        clearCanvas(ctx);
+        ctx.restore();
+      }
+      canvas.style.display = "none";
+      canvas.style.transform = "";
+      canvas.style.willChange = "";
+      return;
+    }
+    const surface = surfaceRef.current;
+    const region = regionRef.current;
+    if (!surface || !region) return;
+    const width = surface.clientWidth;
+    if (width <= 0) return;
+    // The layer starts at the region origin, so the translation has to be
+    // expressed in the layer's own box: A * origin + t - origin.
+    const tx = m[0] * region.x + m[2] * region.y + m[4] * width - region.x;
+    const ty = m[1] * region.x + m[3] * region.y + m[5] * width - region.y;
+    canvas.style.transform = `matrix(${m[0]}, ${m[1]}, ${m[2]}, ${m[3]}, ${tx}, ${ty})`;
+  }
+
+  /** Text highlights in the selection are skewed by the same transform. */
   function applyMarkTransforms(m: Affine | null): void {
     const surface = surfaceRef.current;
     if (!surface) return;
     const width = surface.clientWidth;
     const height = surface.clientHeight;
+    const picked = new Set(activeSelectionMarksRef.current ?? []);
     const value =
       m && width > 0 && height > 0
         ? `matrix(${m[0]}, ${m[1] * (height / width)}, ${m[2] * (width / height)}, ${m[3]}, ${m[4] * width}px, ${m[5] * width}px)`
         : "";
     for (const el of surface.querySelectorAll<HTMLElement>("[data-mark-id]")) {
+      if (!picked.has(Number(el.dataset.markId))) continue;
       el.style.transform = value;
     }
   }
@@ -580,10 +657,50 @@ function PageViewComponent({
     if (selLassoRef.current) selLassoRef.current.style.display = "none";
   }
 
+  /** Copy the selected ink to the clipboard as a PNG cut from the painted layers. */
+  function copySelection(): void {
+    const surface = surfaceRef.current;
+    const box = selectionBox;
+    const region = regionRef.current;
+    if (!surface || !box || !region) return;
+    const width = surface.clientWidth;
+    if (width <= 0 || region.w <= 0) return;
+    const layers = [
+      ...surface.querySelectorAll<HTMLCanvasElement>("canvas.ink-layer"),
+    ].filter((layer) => layer.width > 1 && layer.height > 1);
+    if (layers.length === 0) return;
+    const scale = layers[0].width / region.w;
+    const sourceX = (box[0] * width - region.x) * scale;
+    const sourceY = (box[1] * width - region.y) * scale;
+    const sourceW = Math.max(1, box[2] * width * scale);
+    const sourceH = Math.max(1, box[3] * width * scale);
+    const out = document.createElement("canvas");
+    out.width = Math.round(sourceW);
+    out.height = Math.round(sourceH);
+    const ctx = out.getContext("2d");
+    if (!ctx) return;
+    for (const layer of layers) {
+      ctx.drawImage(layer, sourceX, sourceY, sourceW, sourceH, 0, 0, out.width, out.height);
+    }
+    try {
+      out.toBlob((blob) => {
+        if (!blob) return;
+        const item = new ClipboardItem({ "image/png": blob });
+        void navigator.clipboard.write([item]).catch(() => {});
+      }, "image/png");
+    } catch {
+      // A clipboard that refuses images changes nothing else in the app.
+    }
+  }
+
   /** Start a marquee or lasso pick. */
   function beginPick(native: PointerEvent): void {
-    const start = normFromClient(native.clientX, native.clientY);
-    if (!start) return;
+    const surface = surfaceRef.current;
+    const mapping = surface ? mappingFor(surface, rotation) : null;
+    const start = mapping
+      ? pointFromEvent({ clientX: native.clientX, clientY: native.clientY }, mapping)
+      : null;
+    if (!start || !mapping) return;
     const mode = selectOptions.mode;
     selPathRef.current = [start];
     selGestureRef.current = {
@@ -597,18 +714,32 @@ function PageViewComponent({
       additive: native.shiftKey,
     };
     showPickPreview(start, start, mode);
+    // One preview per frame at most: pointer events arrive faster than the
+    // compositor and every preview write was forcing a layout.
+    let frame = 0;
+    let latest: PagePoint = start;
+    const paint = () => {
+      frame = 0;
+      const first = selPathRef.current[0];
+      if (first) showPickPreview(first, latest, mode);
+    };
     const move = (event: PointerEvent) => {
-      const point = normFromClient(event.clientX, event.clientY);
+      const point = pointFromEvent(
+        { clientX: event.clientX, clientY: event.clientY },
+        mapping,
+      );
       if (!point) return;
       const path = selPathRef.current;
       const last = path[path.length - 1];
       if (!last || Math.hypot(point[0] - last[0], point[1] - last[1]) > 0.002) {
         path.push(point);
       }
-      showPickPreview(path[0], point, mode);
+      latest = point;
+      if (frame === 0) frame = window.requestAnimationFrame(paint);
     };
     const up = () => {
       detachSelectionHandlers();
+      if (frame !== 0) window.cancelAnimationFrame(frame);
       hidePickPreview();
       finishPick(mode);
     };
@@ -678,14 +809,22 @@ function PageViewComponent({
     }
     let polygon: PagePoint[];
     if (mode === "marquee") {
-      const first = path[0];
-      const last = path[path.length - 1];
-      const x0 = Math.min(first[0], last[0]);
-      const x1 = Math.max(first[0], last[0]);
-      const y0 = Math.min(first[1], last[1]);
-      const y1 = Math.max(first[1], last[1]);
+      // The rect comes from every sample, so a fast or curved drag still
+      // covers the whole area the pointer swept.
+      let x0 = Infinity;
+      let y0 = Infinity;
+      let x1 = -Infinity;
+      let y1 = -Infinity;
+      for (const [x, y] of path) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+      // A drag that barely moved is a click, not an empty marquee: pick what
+      // is under the pointer instead of silently clearing the selection.
       if (x1 - x0 < 0.005 && y1 - y0 < 0.005) {
-        onInkSelectionClear();
+        pickAtPoint(path[path.length - 1], additive);
         return;
       }
       polygon = [
@@ -736,9 +875,13 @@ function PageViewComponent({
     native: PointerEvent,
     handle = "",
   ): void {
-    const start = normFromClient(native.clientX, native.clientY);
+    const surfaceNow = surfaceRef.current;
+    const mapping = surfaceNow ? mappingFor(surfaceNow, rotation) : null;
+    const start = mapping
+      ? pointFromEvent({ clientX: native.clientX, clientY: native.clientY }, mapping)
+      : null;
     const box = selectionBoxRef.current;
-    if (!start || !box) return;
+    if (!start || !box || !mapping) return;
     const picked = new Set(activeSelectionIdsRef.current ?? []);
     const pickedMarks = new Set(activeSelectionMarksRef.current ?? []);
     const strokes = (strokesByPageRef.current.get(pageIndex) ?? []).filter(
@@ -763,9 +906,25 @@ function PageViewComponent({
     };
     // One undo step covers the whole gesture.
     onInkSelectionStart();
+    // Lift the selection out of the dry layers exactly once; the rest of the
+    // drag is a compositor transform on that one canvas.
+    const pickedIds = new Set(strokes.map((stroke) => stroke.id));
+    runsRef.current = recomputeRuns()
+      .map((run) => ({
+        tool: run.tool,
+        strokes: run.strokes.filter(
+          (stroke) => !stroke.id || !pickedIds.has(stroke.id),
+        ),
+      }))
+      .filter((run) => run.strokes.length > 0);
+    redrawDry();
+    liftSelection(strokes);
 
     const move = (event: PointerEvent) => {
-      const point = normFromClient(event.clientX, event.clientY);
+      const point = pointFromEvent(
+        { clientX: event.clientX, clientY: event.clientY },
+        mapping,
+      );
       const gesture = selGestureRef.current;
       if (!point || !gesture) return;
       let affine: Affine;
@@ -819,8 +978,8 @@ function PageViewComponent({
         affine = affineAround([cx, cy], 1, 1, delta);
       }
       selAffineRef.current = affine;
-      runsRef.current = recomputeRuns();
-      redrawDry();
+      // Preview only: a CSS matrix on the painted layers, no repaint at all.
+      applyInkTransform(affine);
       applyMarkTransforms(affine);
       applyOverlayBox(
         gesture.mode === "rotate"
@@ -828,16 +987,6 @@ function PageViewComponent({
           : transformRect(gesture.box, affine),
         angle,
       );
-      // Live readout while rotating; it stays upright on the screen.
-      const label = selAngleRef.current;
-      if (label) {
-        const degrees = ((Math.round((angle * 180) / Math.PI) % 360) + 360) % 360;
-        label.hidden = gesture.mode !== "rotate";
-        if (gesture.mode === "rotate") {
-          label.textContent = `${degrees}\u00b0`;
-          label.style.transform = `translate(-50%, -100%) rotate(${-degrees}deg)`;
-        }
-      }
     };
 
     const up = () => {
@@ -847,7 +996,16 @@ function PageViewComponent({
       selGestureRef.current = null;
       selAffineRef.current = null;
       applyMarkTransforms(null);
-      if (selAngleRef.current) selAngleRef.current.hidden = true;
+      applyInkTransform(null);
+      if (selAngleRef.current) selAngleRef.current.style.display = "none";
+      // The overlay's rotation was written straight to the DOM during the drag;
+      // React never owned that property, so clear it here or the finished box
+      // stays visually turned.
+      if (selOverlayRef.current) selOverlayRef.current.style.transform = "none";
+      // Put the ink back the way it was before the preview; the commit below
+      // applies the transform once and repaints through the normal render.
+      runsRef.current = recomputeRuns();
+      redrawDry();
       if (!gesture || !affine) return;
       const strokes = gesture.strokes.map((stroke) =>
         transformStroke(stroke, affine),
@@ -858,8 +1016,6 @@ function PageViewComponent({
           fromWidthRect(transformRect(toWidthRect(rect), affine)),
         ),
       }));
-      runsRef.current = recomputeRuns();
-      redrawDry();
       onInkSelectionCommit(pageIndex, strokes, marks);
     };
     attachSelectionHandlers(move, up);
@@ -954,6 +1110,49 @@ function PageViewComponent({
       }
     },
     [placeLayer],
+  );
+
+  /** Paint one stroke into a layer context working in page CSS coordinates. */
+  const paintStroke = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      stroke: Stroke,
+      width: number,
+      scratch: HTMLCanvasElement | null,
+      scratchCtx: CanvasRenderingContext2D | null,
+      clip: readonly [number, number, number, number] | null,
+      region: InkRegion,
+      ratio: number,
+    ) => {
+      if (stroke.tool === "shape") {
+        drawShapeStroke(ctx, stroke, width);
+      } else if (stroke.tool === "pen") {
+        const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
+        if (path) {
+          ctx.fillStyle = stroke.color ?? INK_COLOR;
+          ctx.fill(path);
+        }
+      } else if (scratch && scratchCtx) {
+        compositeHighlight(
+          ctx,
+          scratch,
+          scratchCtx,
+          stroke.points,
+          width,
+          stroke.color,
+          stroke.size,
+          stroke.edge,
+          clip ?? undefined,
+          {
+            offsetX: region.x * ratio,
+            offsetY: region.y * ratio,
+            scale: ratio,
+          },
+          stroke.shape,
+        );
+      }
+    },
+    [],
   );
 
   // Redraw every finished-stroke layer, stacked in drawing order.
@@ -1052,33 +1251,16 @@ function PageViewComponent({
         ) {
           continue;
         }
-        if (stroke.tool === "shape") {
-          drawShapeStroke(ctx, stroke, width);
-        } else if (stroke.tool === "pen") {
-          const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
-          if (path) {
-            ctx.fillStyle = stroke.color ?? INK_COLOR;
-            ctx.fill(path);
-          }
-        } else if (scratchCtx) {
-          compositeHighlight(
-            ctx,
-            scratch,
-            scratchCtx,
-            stroke.points,
-            width,
-            stroke.color,
-            stroke.size,
-            stroke.edge,
-            clip ?? undefined,
-            {
-              offsetX: region.x * ratio,
-              offsetY: region.y * ratio,
-              scale: ratio,
-            },
-            stroke.shape,
-          );
-        }
+        paintStroke(
+          ctx,
+          stroke,
+          width,
+          scratch,
+          scratchCtx,
+          clip,
+          region,
+          ratio,
+        );
       }
       if (clip) ctx.restore();
     }
@@ -2228,6 +2410,18 @@ function PageViewComponent({
           ))}
         {mountCanvas && (
           <canvas
+            ref={selPreviewRef}
+            className="ink-layer ink-layer--select-preview"
+            aria-hidden="true"
+            style={{
+              display: "none",
+              pointerEvents: "none",
+              zIndex: 10 + runs.length,
+            }}
+          />
+        )}
+        {mountCanvas && (
+          <canvas
             ref={wetCanvasRef}
             className="ink-layer ink-layer--wet"
             aria-hidden="true"
@@ -2268,6 +2462,86 @@ function PageViewComponent({
         )}
         {selectionBox && (
           <div
+            ref={selAngleRef}
+            className="ink-select-angle"
+            aria-hidden="true"
+            style={{ display: "none" }}
+          />
+        )}
+        {selectionBox && (
+          <div
+            className="ink-select-bar"
+            role="toolbar"
+            aria-label="Selection actions"
+            style={{
+              left: `${(selectionBox[0] + selectionBox[2] / 2) * 100}%`,
+              top: `${(selectionBox[1] / aspect) * 100}%`,
+              zIndex: 10 + runs.length + 3,
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            {SELECT_COLORS.map((entry) => (
+              <button
+                key={entry.value}
+                type="button"
+                className="ink-select-swatch"
+                aria-label={`Recolour ${entry.name}`}
+                title={entry.name}
+                style={{ backgroundColor: entry.value }}
+                onClick={() =>
+                  onInkSelectionRecolor(
+                    pageIndex,
+                    selectionIds ?? [],
+                    selectionMarkIds ?? [],
+                    entry.value,
+                  )
+                }
+              />
+            ))}
+            <span className="ink-select-divider" aria-hidden="true" />
+            <button
+              type="button"
+              className="ink-select-action"
+              aria-label="Copy selection"
+              title="Copy"
+              onClick={() => copySelection()}
+            >
+              Copy
+            </button>
+            <button
+              type="button"
+              className="ink-select-action"
+              aria-label="Duplicate selection"
+              title="Duplicate"
+              onClick={() =>
+                onInkSelectionDuplicate(
+                  pageIndex,
+                  selectionIds ?? [],
+                  selectionMarkIds ?? [],
+                )
+              }
+            >
+              Duplicate
+            </button>
+            <button
+              type="button"
+              className="ink-select-action ink-select-action--danger"
+              aria-label="Delete selection"
+              title="Delete"
+              onClick={() =>
+                onInkSelectionDelete(
+                  pageIndex,
+                  selectionIds ?? [],
+                  selectionMarkIds ?? [],
+                )
+              }
+            >
+              Delete
+            </button>
+          </div>
+        )}
+        {selectionBox && (
+          <div
             ref={selOverlayRef}
             className={`ink-select${tool === "select" ? " ink-select--live" : ""}`}
             style={{
@@ -2279,7 +2553,6 @@ function PageViewComponent({
             }}
           >
             <div className="ink-select-frame" aria-hidden="true" />
-            <div ref={selAngleRef} className="ink-select-angle" hidden />
             {(["nw", "ne", "se", "sw"] as const).map((corner) => (
               <button
                 key={corner}
@@ -2307,61 +2580,6 @@ function PageViewComponent({
                 beginTransform("rotate", e.nativeEvent);
               }}
             />
-            <div
-              className="ink-select-bar"
-              role="toolbar"
-              aria-label="Selection actions"
-              onPointerDown={(e) => e.stopPropagation()}
-            >
-              {SELECT_COLORS.map((entry) => (
-                <button
-                  key={entry.value}
-                  type="button"
-                  className="ink-select-swatch"
-                  aria-label={`Recolour ${entry.name}`}
-                  title={entry.name}
-                  style={{ backgroundColor: entry.value }}
-                  onClick={() =>
-                    onInkSelectionRecolor(
-                      pageIndex,
-                      selectionIds ?? [],
-                      selectionMarkIds ?? [],
-                      entry.value,
-                    )
-                  }
-                />
-              ))}
-              <button
-                type="button"
-                className="ink-select-action"
-                aria-label="Duplicate selection"
-                title="Duplicate"
-                onClick={() =>
-                  onInkSelectionDuplicate(
-                    pageIndex,
-                    selectionIds ?? [],
-                    selectionMarkIds ?? [],
-                  )
-                }
-              >
-                Copy
-              </button>
-              <button
-                type="button"
-                className="ink-select-action"
-                aria-label="Delete selection"
-                title="Delete"
-                onClick={() =>
-                  onInkSelectionDelete(
-                    pageIndex,
-                    selectionIds ?? [],
-                    selectionMarkIds ?? [],
-                  )
-                }
-              >
-                Delete
-              </button>
-            </div>
           </div>
         )}
         {selectionRects.length > 0 && (

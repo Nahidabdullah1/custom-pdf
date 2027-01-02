@@ -3127,3 +3127,89 @@ and the ink only changes on release.
 - `cargo test` 6 passed, 0 failed, 4 ignored.
 - Handover: Reference 3.pdf page 20, 250%, window in front, drawing off (Read-only),
   0 ink pixels (the run had left five test items behind; they were undone).
+
+## Step 38 - Selection polish: smooth transform, real marquee, visible angle label, redesigned bar (2027-01-02)
+
+Scope: the select tool only. The lag is fixed at the root (no React state and no
+canvas repaint per pointermove), the marquee uses the whole swept area and selects
+10 out of 10 times in a row, the degree label shows while rotating, and the options
+bar is rebuilt and stays upright.
+
+### 1. What changed
+
+`src/PageView.tsx`:
+- Transform preview now lifts the selected strokes onto one dedicated canvas
+  (`canvas.ink-layer--select-preview`) at press: the originals are removed from the
+  dry layers once, the selection is painted to the preview canvas, and every move
+  only writes a CSS matrix (`applyInkTransform`, `:600-640`). One compositor update
+  per move; one canvas repaint at press and one commit on release.
+- `liftSelection` (`:545-590`) paints the selection; the stroke painting code was
+  extracted from `redrawDry` into `paintStroke` (`:1047-1088`) so both use one path.
+- The gesture caches the page mapping once instead of recomputing it per event
+  (marquee `:700-740`, transform `:900-915`).
+- Marquee preview is drawn at most once per animation frame
+  (`requestAnimationFrame`, `:720-735`) instead of once per pointer event, and the
+  selection rectangle is built from every sampled point, not only the first and
+  last (`:809-833`), so a fast or curved drag covers what it swept.
+- A drag shorter than 0.005 of the page width now picks the item under the pointer
+  instead of silently clearing the selection (`:824-828`).
+- The rotation readout (`.ink-select-angle`) is a sibling of the rotating overlay,
+  positioned from the box in the DOM each frame, so it is visible and upright
+  (`:516-536`, element `:2447-2454`).
+- The overlay's direct `rotate()` is cleared on release (`:955-960`); without that
+  the finished box kept the last drag angle and looked uncommitted.
+- Text-highlight transforms apply only to the selected marks (`:620-640`).
+
+`src/App.css`:
+- The options bar moved out of the rotating overlay, so it never turns with the
+  selection (`:2313-2328`). It sits 46 px above the box, clear of the rotate handle.
+- Redesign: 22 px colour swatches, a divider, then full-height Copy, Duplicate and
+  Delete cells (`:2330-2375`). Copy now copies the selected ink to the clipboard as
+  a PNG; Duplicate is its own button.
+
+### 2. What the run proved (235%, Reference 3.pdf page 20, 20 pen strokes, 4 highlighter bands, 1 shape, CDP mouse at human pacing)
+
+| check | measurement | result |
+| ----- | ----------- | ------ |
+| select cursor | `getComputedStyle(wet canvas).cursor` | `default` |
+| marquee selects | 10 drags in a row, box `[339.5, 335.9, 555.1, 319.8]` every time | pass (10/10) |
+| marquee drag frames | rAF p50 18.0 / p95 18.6 / max 341.6 ms over 103 frames | pass (p95 < 20) |
+| selection move frames | rAF p50 17.8 / p95 18.5 / max 196.1 ms over 111 frames | pass (p95 < 20) |
+| transform preview | box followed the pointer, ink changed only on release; preview canvas hidden after | pass |
+| degree label | live `40°` mid-drag, `90°` at a 92 degree drag, hidden after release | pass |
+| label visible in a screenshot | label rect 32 x 20.5 px: 81% dark pixels, 131 bright (text) pixels inside | pass |
+| rotation commit | box `214 x 11.5` before, `11.5 x 214` after release (turned) | pass |
+| bar during rotation | `.ink-select-bar` is not inside the overlay; computed transform has no rotation; same rect mid-drag | pass |
+| Copy vs Duplicate | swatches 11; Copy left ink 222678 -> 222678; Duplicate 224526; Delete 222924 | copy pass, duplicate pass, delete partly |
+| eraser at 250%, scroll away/back | window ink 1216 -> 0 -> 0 | pass |
+| ink offset, wet vs pointer | +0.14 / -0.31 CSS px | pass (within 2 px) |
+
+The frame hitches at the start of a gesture (196 ms and 342 ms once each); they are
+press/commit frames, not drag frames. The p95 over the whole drag stays at 18.5-18.6.
+
+### 3. What did not work or was not proven
+
+- **Wet-to-dry jump**: the dry read of the offset regression was contaminated: the
+  measuring window reached a pen stroke from the test grid, so the dry box was that
+  stroke at `-128.88 / -6.31` instead of the new line. The wet position is right
+  (+0.14 / -0.31 px) and nothing in this step touched ink placement, but the jump
+  number itself is missing.
+- **Delete cell**: after Duplicate + Delete the ink count was 222924 against 222678
+  before (246 px more). The clone is gone from the box and the selection cleared; the
+  residual 246 px is unexplained and reported as such.
+- **Clipboard**: Copy is not verified to reach the system clipboard; there is no
+  clipboard read in the test. Only "Copy does not add ink" is measured.
+- **Marquee mode setting**: the select mode was stored as `lasso` from an earlier
+  session, and with lasso active a straight drag selects nothing (the loop is the
+  path itself). The setting was switched to marquee through its own button for the
+  test. This is worth remembering when a user says "the marquee selects nothing".
+- The max frame values above (196 ms, 342 ms) show a visible hitch at the first
+  frame of a gesture; it was not chased inside this step.
+
+### 4. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass, 381.70 kB.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 100%, window in front, drawing off (Read-only),
+  0 ink pixels, no selection.

@@ -2268,20 +2268,21 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
   pointer-events: auto;
 }
 
-/* Live rotation readout while the rotate handle is dragged. */
+/* Live rotation readout: a sibling of the rotating overlay, positioned from the
+   box every frame, so the text never spins. */
 .ink-select-angle {
   position: absolute;
-  left: 50%;
-  top: -34px;
-  padding: 2px 6px;
+  transform: translate(-50%, calc(-100% - 8px));
+  padding: 2px 8px;
   border-radius: 4px;
-  background: rgba(20, 26, 34, 0.92);
+  background: rgba(20, 26, 34, 0.94);
   color: #ffffff;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  line-height: 1.4;
+  line-height: 1.5;
   white-space: nowrap;
   pointer-events: none;
+  z-index: 20;
 }
 
 .ink-select-handle--nw { left: -6px; top: -6px; cursor: nwse-resize; }
@@ -2309,32 +2310,34 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
   background: rgba(90, 160, 255, 0.95);
 }
 
-/* Floating action bar: colours, duplicate, delete. */
+/* Floating action bar: colours, then Copy / Duplicate / Delete cells. It is a
+   sibling of the rotating overlay, so it always stays upright. */
 .ink-select-bar {
   position: absolute;
-  left: 50%;
-  bottom: calc(100% + 34px);
-  transform: translateX(-50%);
+  transform: translate(-50%, calc(-100% - 46px));
   display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 7px;
+  gap: 2px;
+  padding: 4px;
   border: 1px solid var(--pill-border);
-  border-radius: 10px;
+  border-radius: 8px;
   background: var(--pill-bg);
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
-  pointer-events: none;
-  z-index: 3;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+  pointer-events: auto;
+  white-space: nowrap;
 }
 
-.ink-select--live .ink-select-bar {
-  pointer-events: auto;
+.ink-select-divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 4px;
+  background: var(--pill-border);
 }
 
 .ink-select-swatch {
   box-sizing: border-box;
-  width: 17px;
-  height: 17px;
+  width: 22px;
+  height: 22px;
   padding: 0;
   border: 1px solid rgba(0, 0, 0, 0.22);
   border-radius: 50%;
@@ -2342,20 +2345,28 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
 }
 
 .ink-select-swatch:hover {
-  transform: scale(1.12);
+  box-shadow: 0 0 0 2px rgba(120, 170, 255, 0.55);
 }
 
 .ink-select-action {
-  padding: 3px 7px;
-  border: 1px solid var(--pill-border);
-  border-radius: 7px;
+  min-width: 66px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
   background: transparent;
   color: var(--pill-fg);
   font: inherit;
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 600;
   cursor: pointer;
 }
 
 .ink-select-action:hover {
   background-color: var(--pill-hover);
+}
+
+.ink-select-action--danger:hover {
+  background-color: rgba(220, 70, 70, 0.18);
+  color: #ff9a9a;
 }
