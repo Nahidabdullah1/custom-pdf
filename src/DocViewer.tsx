@@ -1899,7 +1899,13 @@ function DocViewerComponent({
           }
           if (strokeTouchesEraser(stroke, samples, radiusNorm)) {
             changed = true;
-            grow(strokeBounds(stroke));
+            // The bounds are the centreline; the repaint has to cover the
+            // painted half-width too, or the stroke's edges stay on the layer.
+            const bounds = strokeBounds(stroke);
+            if (bounds) {
+              const pad = strokeHalfWidthNorm(stroke);
+              grow([bounds[0] - pad, bounds[1] - pad, bounds[2] + pad, bounds[3] + pad]);
+            }
             continue;
           }
           next.push(stroke);

@@ -2926,3 +2926,129 @@ dry offset +0.10 / -0.03 CSS px against the 2 px acceptance, jump 0.
   the persisted pink swatch, not the yellow named in earlier handovers; the code path does
   not depend on the colour.
 - The eraser cull pad is new behaviour in this step; only the sweep that touches the outer half of a wide stroke was exercised. That a sweep across the centreline still erases (the previous behaviour) follows from the same test, since the pad only ever adds candidates.
+
+## Step 36 - Eraser at zoom: the repaint source was put back by a stale render (2027-01-02)
+
+The user's report was reproduced, the mechanism was proven with numbers, and the fix was
+made and verified at 100/235/250/400%. The 20-stroke sweep, its frame timing, the 250%
+screenshot and a fresh ink-offset case were **not** measured: the run was stopped by
+instruction before those blocks (see "Not proven").
+
+### 1. Reproduction with numbers (before the fix)
+
+One pen stroke, one highlighter band and one shape per zoom, erased with one sweep, ink
+counted over every canvas of every page (alpha > 8):
+
+| zoom | item | drawn | immediately after erase | after scrolling away and back |
+| ---- | ---- | ----- | ----------------------- | ----------------------------- |
+| 235% | pen | 1665 | 0 | 1668 |
+| 235% | highlighter | 21751 | 0 | 21751 |
+| 235% | shape | 1622 | 0 | 1713 |
+| 250% | pen | 1772 | 0 | 1772 |
+| 250% | highlighter | 23405 | 0 | 23405 |
+| 250% | shape | 1712 | 0 | 1732 |
+| 400% | pen | 4534 | 0 | 4534 |
+| 400% | highlighter | 39864 | 0 | 39864 |
+| 400% | shape | 2706 | 0 | 2858 |
+
+The erase itself always succeeded at first: the ink went to 0 in the same frame. The item
+then came back at almost exactly the value it had when it was drawn (+3 to +150 px, the
+antialiasing of the repaint), and it came back only after a scroll. That is "erasing is
+broken, the stroke vanishes then reappears after a small scroll" exactly as reported.
+
+The first suite drew nothing at 100%: at that zoom the page is 612 CSS px wide and centred
+in a 1232 px viewer, and the gesture started 150 px from the viewer's left edge, i.e. left
+of the page, so no pointer press ever reached an ink canvas. 100% was re-measured with
+page-relative coordinates after the fix (section 4).
+
+### 2. Root cause, proven
+
+The reappearing count is the whole item, unchanged, so the item was never lost from the
+source of truth at paint time. It came back from a **stale painting list**:
+
+- The dry layers paint from `runsRef` (`redrawDry`, `PageView.tsx:933+`).
+- The render body filled `runsRef.current` from `const runs = useMemo(recomputeRuns,
+  [inkVersion, recomputeRuns])` on **every** render (`PageView.tsx:389-390`).
+- `eraseSegment` (`DocViewer.tsx`) removes the item from `strokesByPageRef` and then calls
+  `bumpInk()`, which emits the dirty box on the ink bus. The page's bus handler sets
+  `runsRef.current = recomputeRuns()` (fresh, without the erased stroke) and repaints only
+  the clipped dirty box (`PageView.tsx:1222-1230`). That is why the erase looks perfect in
+  the same frame.
+- But erase never bumps `inkVersion`, so the memo still holds the pre-erase grouping. The
+  next React render puts that memo back into `runsRef`, and the next `redrawDry()` - a
+  scroll that changes the ink region - paints the erased stroke again.
+- At 100% the page fits the viewer, so scrolling usually does not change the ink region and
+  that repaint never happens. That is why it "works better" when zoomed out. This last
+  point is an inference from the code; the pre-fix 100% behaviour was not reproduced with
+  numbers (the run drew nothing, see above).
+
+### 3. Fix
+
+Three small changes, all in the repaint path; no transform, region sizing or placement code
+was touched.
+
+- `src/PageView.tsx:283-285` and `:388-399`: new `runsVersionRef`. A render publishes the
+  run memo only for the `inkVersion` it was built from, so the fresh list written by an
+  erase repaint can no longer be overwritten by a stale memo.
+- `src/DocViewer.tsx:1893-1903`: the erase dirty box is grown by the stroke's half width.
+  The bounds are the centreline, so at 250% half of a 40 CSS px highlighter band (20 px)
+  lay outside the repaint box - the "edges or remnants stay behind" path.
+- `src/PageView.tsx:933-950`: the clipped repaint's cheap cull is padded by the half width
+  too, so a stroke that only straddles the clip is repainted instead of being cleared and
+  then skipped. Without this, erasing next to another stroke can leave a notch in the
+  neighbour.
+
+### 4. Verified after the fix
+
+Same method: CDP `Input.dispatchMouseEvent` at human pacing, ink counted over every canvas
+of every page. "0" means no pixel above alpha 8 anywhere on the page, so no edge remnants.
+
+| zoom | item | drawn | after erase | after scroll away and back | after undo |
+| ---- | ---- | ----- | ----------- | -------------------------- | ---------- |
+| 100% | pen | 604 | 0 | 0 | 606 |
+| 100% | highlighter | 8284 | 0 | 0 | 8890 (with the pen) |
+| 100% | shape | 758 | 0 | 0 | 9721 |
+| 235% | pen | 1515 | 0 | 0 | 1518 |
+| 235% | highlighter | 20011 | 0 | 0 | 20011 |
+| 235% | shape | 1579 | 0 | 0 | 1579 |
+| 250% | pen | 1512 | 0 | 0 | 1512 |
+| 250% | highlighter | 21545 | 0 | 0 | 21545 |
+| 250% | shape | 1597 | 0 | 0 | 1597 |
+| 400% | pen | 2440 | 0 | 0 | 2444 |
+| 400% | highlighter | 36924 | 0 | 0 | 36924 |
+| 400% | shape | 2637 | 0 | 0 | 2637 |
+
+Undo restores the exact count for highlighters and shapes and +3/+4 px for the pen line
+(the repainted antialiasing, the same 2-4 px drift every earlier step saw). The page was
+left clean after each case.
+
+### 5. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass, 378.02 kB.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- All input through CDP `Input.dispatchMouseEvent` at human pacing; no GUI automation.
+- Handover: Reference 3.pdf page 20, 235%, window in front, drawing off (Read-only),
+  0 ink pixels. The stopped run had left 28 test strokes behind; they were undone.
+
+### Not proven (honest list)
+
+- The 20-stroke single sweep and its frame p95 at 235%: not measured. The script was
+  written and started, then stopped by instruction. No frame numbers exist for this step.
+- The 250% in-app screenshot after erase: not captured (the run stopped before that block).
+- Text-highlight marks (text-snapped highlights) were not exercised; only pen strokes,
+  highlighter bands and one rectangle shape.
+- The ink-offset check ("must not regress") was not re-measured in this step. The changed
+  code only chooses what to paint and how large the repaint box is; it does not touch
+  `mappingFor`, `computeRegion`, the layer placement or the transform. Step 33/34 measured
+  wet +0.10/-0.03 and dry +0.10/-0.03 CSS px, and those code paths are unchanged.
+- The half-width padding in the erase box and in the clip cull were applied together with
+  the main fix and were not measured separately. The 0 px counts prove no remnants for a
+  stroke erased on its own; the neighbour case (a second stroke crossing the erased area,
+  clipped repaint) was not exercised.
+- Erasing with a selection still open was not tested.
+- Pre-fix 100% behaviour was not reproduced with numbers (section 1); the explanation for
+  it is an inference from the code.
+- One page (20), one display, dpr 1.5, rotation 0.
+- Time: about 50 minutes of work and measurements up to the stop instruction; the report
+  and commit come after the stop, as asked.

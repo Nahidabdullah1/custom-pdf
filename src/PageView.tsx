@@ -22,6 +22,7 @@ import {
   rectInsidePolygon,
   shapeEndpoints,
   strokeBounds,
+  strokeHalfWidthNorm,
   strokeInsidePolygon,
   transformRect,
   transformStroke,
@@ -279,6 +280,8 @@ function PageViewComponent({
   // every pen stroke is still opaque over the text.
   const runCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const runsRef = useRef<StrokeRun[]>([]);
+  // Which inkVersion the run list in runsRef was built from (see the render body).
+  const runsVersionRef = useRef(-1);
   const ratioRef = useRef(1);
   // Part of the page the ink layers currently rasterise (see InkRegion).
   const regionRef = useRef<InkRegion | null>(null);
@@ -387,7 +390,14 @@ function PageViewComponent({
   }, [pageIndex, strokesByPageRef]);
 
   const runs = useMemo(() => recomputeRuns(), [inkVersion, recomputeRuns]);
-  runsRef.current = runs;
+  // The erase repaint replaces runsRef with the live stroke list without a React
+  // render, so this memo is stale after an erase: only publish it for the version
+  // it was built from, otherwise the next render would put erased strokes back and
+  // the next scroll would repaint them.
+  if (runsVersionRef.current !== inkVersion) {
+    runsRef.current = runs;
+    runsVersionRef.current = inkVersion;
+  }
 
   // ---- Select tool geometry ----------------------------------------------
   // Marks keep their boxes per axis; the selection works in page-width units,
@@ -922,18 +932,22 @@ function PageViewComponent({
       const regionX1 = region.x + region.w;
       const regionY1 = region.y + region.h;
       for (const stroke of list[i].strokes) {
-        const box = strokeBounds(stroke);
+        const bounds = strokeBounds(stroke);
+        // Bounds are the centreline, so half the painted width lies outside
+        // them: without this the clipped erase repaint would clear part of a
+        // stroke it then refuses to paint, leaving a notch in a neighbour.
+        const pad = strokeHalfWidthNorm(stroke) * width;
         if (
-          box &&
-          (box[0] * width > regionX1 ||
-            box[2] * width < region.x ||
-            box[1] * width > regionY1 ||
-            box[3] * width < region.y ||
+          bounds &&
+          (bounds[0] * width - pad > regionX1 ||
+            bounds[2] * width + pad < region.x ||
+            bounds[1] * width - pad > regionY1 ||
+            bounds[3] * width + pad < region.y ||
             (clip !== null &&
-              (box[0] * width > clip[0] + clip[2] ||
-                box[2] * width < clip[0] ||
-                box[1] * width > clip[1] + clip[3] ||
-                box[3] * width < clip[1])))
+              (bounds[0] * width - pad > clip[0] + clip[2] ||
+                bounds[2] * width + pad < clip[0] ||
+                bounds[1] * width - pad > clip[1] + clip[3] ||
+                bounds[3] * width + pad < clip[1])))
         ) {
           continue;
         }
