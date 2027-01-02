@@ -29,6 +29,7 @@ import {
   transformStroke,
   unionBounds,
   wavyPoints,
+  WAVE_LENGTH_RATIO,
   type Affine,
   type InkChangeBus,
   type AnnotationTool,
@@ -120,7 +121,7 @@ export const UNDERLINE_COLOR = "#e02b2b";
 
 /** A wavy rule as a repeating SVG background, so it scales with the page. */
 function wavyRule(color: string): string {
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4" preserveAspectRatio="none"><path d="M0 3 Q2 0.6 4 3 T8 3" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4" preserveAspectRatio="none"><path d="M0 3.2 Q2 1.9 4 3.2 T8 3.2" fill="none" stroke="${color}" stroke-width="1.2" stroke-linecap="round"/></svg>`;
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
 }
 
@@ -1805,6 +1806,24 @@ function PageViewComponent({
     }
   }
 
+  /** The text mark whose box contains the point, if any. */
+  function markAtPoint(point: PagePoint | null): TextMark | null {
+    if (!point || !textMarks) return null;
+    return (
+      textMarks.find(
+        (item) =>
+          item.page === pageIndex &&
+          item.rects.some(
+            ([rx, ry, rw, rh]) =>
+              point[0] >= rx &&
+              point[0] <= rx + rw &&
+              point[1] >= ry &&
+              point[1] <= ry + rh,
+          ),
+      ) ?? null
+    );
+  }
+
   function handleTextPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
     if (movePan(e)) return;
     const down = downPointRef.current;
@@ -1830,6 +1849,18 @@ function PageViewComponent({
     // under the pointer itself for the cursor and tooltip.
     const point = pagePointFrom(e);
     if (!point) return;
+    // A text mark behaves like a button: the hand cursor, never the I-beam.
+    const mark = markAtPoint(point);
+    if (mark) {
+      if (e.currentTarget.style.cursor !== "pointer") {
+        e.currentTarget.style.cursor = "pointer";
+      }
+      if (hoverRef.current) {
+        hoverRef.current = null;
+        setLinkTip(null);
+      }
+      return;
+    }
     // The I-beam only appears over real text; the rest of the page is blank
     // space where the arrow (and the hand tool) applies.
     const index = charIndexAt(point[0], point[1]);
@@ -1872,20 +1903,7 @@ function PageViewComponent({
       return;
     }
     const point = pagePointFrom(e);
-    const mark =
-      point && textMarks
-        ? textMarks.find(
-            (item) =>
-              item.page === pageIndex &&
-              item.rects.some(
-                ([rx, ry, rw, rh]) =>
-                  point[0] >= rx &&
-                  point[0] <= rx + rw &&
-                  point[1] >= ry &&
-                  point[1] <= ry + rh,
-              ),
-          ) ?? null
-        : null;
+    const mark = markAtPoint(point);
     if (mark) {
       resetClickSequence();
       suppressHighlightClickRef.current = true;
@@ -2384,7 +2402,9 @@ function PageViewComponent({
           ?.filter((mark) => mark.page === pageIndex)
           .map((mark) => {
             const rule = mark.kind === "underline" || mark.kind === "wavy";
-            const waveW = Math.max(5, widthCss * 0.0125);
+            // Same density as the wavy pen: one period per WAVE_LENGTH_RATIO
+            // page widths, so it scales with the page and the zoom.
+            const waveW = Math.max(4, widthCss * WAVE_LENGTH_RATIO);
             const thick = Math.max(1.4, widthCss * 0.0026);
             return mark.rects.map((rect, index) => (
               <div
@@ -2408,8 +2428,9 @@ function PageViewComponent({
                   backgroundSize: !rule
                     ? undefined
                     : mark.kind === "wavy"
-                      ? `${waveW}px ${waveW * 0.5}px`
+                      ? `${waveW}px ${waveW * 0.34}px`
                       : `100% ${thick}px`,
+                  backgroundPosition: rule ? "left bottom" : undefined,
                 }}
               />
             ));

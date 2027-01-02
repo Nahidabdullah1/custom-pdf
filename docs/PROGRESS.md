@@ -3295,3 +3295,84 @@ Regressions measured in the same step (100%):
 - `cargo test` 6 passed, 0 failed, 4 ignored.
 - Handover: Reference 3.pdf page 20, 100%, window in front, drawing off (Read-only),
   0 ink pixels, no text marks, wavy pen off.
+## Step 40 - Denser wavy underline, same density pen, hand cursor on marks (2027-01-02)
+
+Scope: the wavy underline mark, the wavy pen density and the cursor over a mark.
+
+### 1. What changed
+
+`src/ink.ts`:
+- Wave period shortened from `0.0181` to `0.0142` page widths. On the 612 px test
+  page that is 8.7 CSS px per wave, about 11.5 waves per 100 CSS px at 100% zoom
+  (step 39 measured 8.7 waves per 100 px). The period still comes from the swept
+  path length, so the drag speed cannot change it.
+- Pen wave amplitude lowered from 4 to 3 CSS px.
+- `WAVE_LENGTH_RATIO` is now exported and the text wavy underline imports it, so
+  the pen and the mark cannot drift apart again.
+
+`src/PageView.tsx`:
+- The wavy mark uses `widthCss * WAVE_LENGTH_RATIO` for its tile width instead of a
+  private `0.0125` factor, and the tile is now 0.34 of the period tall (was 0.5).
+- The rule sits at the bottom edge of the line box (`background-position: left
+  bottom`) instead of being lifted 1.5 px into the text; that lift was what put
+  the rule on top of the glyphs in step 39.
+- The wave inside the tile was moved down (`M0 3.2 Q2 1.9 4 3.2 T8 3.2`, stroke
+  1.2 instead of `M0 3 Q2 0.6 ...`, stroke 1.4): the wave is flatter and its
+  trough is at the very bottom of the tile, so the rule clears the baseline
+  instead of hugging it.
+- New `markAtPoint` helper, used by both the hover path and the click path, so the
+  hit test cannot differ between them. On hover the text layer gets
+  `cursor: pointer` over a mark, `text` over real text and `default` over blank
+  page; the link tooltip is cleared when a mark is hovered.
+
+### 2. What the run proved (Reference 3.pdf page 20, CDP mouse, human timing)
+
+| check | measurement | result |
+| ----- | ----------- | ------ |
+| wavy pen density, 200 px drag at 100% | 11.25 waves per 100 px, wavelength 8.89 px (step 39: 8.75 / 11.43) | pass, denser |
+| wavy mark tile | `background-size: 8.6904px 2.95474px`, `background-position: 0% 100%`, period = 6.91 % of the page width | pass, same ratio as the pen |
+| wavy mark density from canvas pixels at 100% | 11.44 waves per 100 px, wavelength 8.74 px | pass, matches the pen |
+| rule band height (closeup screenshot, 3x) | 2.0 CSS px | pass, smaller than the 2.4 px tile of step 39 |
+| gap from the glyph bottom to the rule top | 1.33 CSS px (step 39: 0.67 px) | pass, rule clear of the glyphs |
+| line below the marked line | next dark row 35.7 px under the rule, fully readable in the closeup | pass |
+| hover over a mark | text layer `cursor: pointer` (inline), hit element `.text-layer` | pass |
+| hover over plain text | `cursor: text` 15 px above the mark | pass |
+| hover over blank page | `cursor: default` | pass |
+| click a mark | popup opens; Escape closes it, mark stays | pass |
+| stray marks after the run | 0 marks, 0 ink pixels, zoom 100, page 20, drawing off | pass |
+
+Screenshot proof (100% zoom, 3x clip): `s40-wavy-100.png` shows the wavy rule under
+"Equating magnetic force on the electron beam to centrifugal force." with the
+formula line below it intact; `s40-wavy-100-both.png` shows the straight underline
+under the same line next to the wavy one.
+
+### 3. What did not work or was not proven
+
+- The first cursor probe read `getComputedStyle` from the first `.text-layer` in the
+  tab, which belongs to another page, so it reported `default` for both the mark
+  and the text. The re-run reads the layer inside the visible page surface and
+  also reports the element under the pointer.
+- Screenshot crops for the first two attempts panned the page instead of selecting:
+  the press started left of the text column (blank page space starts a pan), so the
+  page scrolled and the zoom reading drifted to about 196%. After a reload with the
+  press inside the text column the crop is correct and the zoom is back to 100%.
+- After that first failed scan the page had an empty text layer (`chars.length === 0`)
+  until the app was reloaded, so no drag could select anything. All numbers above
+  come from a freshly reloaded app.
+- The straight underline in the comparison crop landed on the same line as the wavy
+  one (the drag started 6 px below the line box, still inside the same line's hit
+  area), so it is a side-by-side style comparison, not a second line.
+- The wave counter on the 3x screenshot reports 19 waves over the same 250 px that
+  the CSS period puts at 28.8; the canvas measurement and the CSS tile agree, so the
+  density figure is taken from those and the screenshot is used only for the gap,
+  the band height and the readability of the next line.
+- Pen density was measured with one straight drag this run; speed and diagonal
+  independence were proven in step 39 and the period is derived from path length.
+
+### 4. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass, 383.87 kB.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 100%, window in front, drawing off (Read-only),
+  0 ink pixels, no text marks, wavy pen off, straight pen line off.

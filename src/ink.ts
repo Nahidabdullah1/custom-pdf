@@ -65,11 +65,12 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
 };
 
 /** Wavy pen: amplitude in CSS px, wavelength as a fraction of the page width. */
-const WAVE_AMPLITUDE_CSS = 4;
-// 0.0181 page widths per wave is 11.1 CSS px on a 612 px page, i.e. nine full
-// waves per 100 CSS px at 100% zoom on the reference test document. The period
-// is fixed in page units, so it scales with the zoom like the ink does.
-const WAVE_LENGTH_RATIO = 0.0181;
+const WAVE_AMPLITUDE_CSS = 3;
+// 0.0142 page widths per wave is 8.7 CSS px on a 612 px page, i.e. about 11.5
+// waves per 100 CSS px at 100% zoom. The text wavy underline uses the same
+// ratio, so both waves have the same density. The period is fixed in page
+// units, so it scales with the zoom like the ink does.
+export const WAVE_LENGTH_RATIO = 0.0142;
 
 /**
  * Replace a straight drag with an even sine wave along the line from start to
