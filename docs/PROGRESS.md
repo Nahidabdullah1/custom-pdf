@@ -1606,3 +1606,82 @@
   - Handover state: light theme, only `Reference 3.pdf`, page 20/1166 at Fit
     page, windowed, Read-only mini-pill at (1176, 98), no selection, drawing
     off, pen options reset to the defaults (black ballpoint, size 3.2).
+## Step 22 - Drawing-order ink layers, Esc hierarchy, hand tool (2027-01-02)
+
+- Ink layer order by drawing order, not a fixed stack (`src/PageView.tsx`,
+  `src/App.css`, `src/DocViewer.tsx`):
+  - Finished strokes are grouped into runs of consecutive strokes with the
+    same tool. Each run is its own canvas, stacked in drawing order with an
+    increasing z-index above the page. A highlighter run multiplies (so a
+    highlighter drawn after a pen still darkens that pen, and black text stays
+    black); a pen run is normal and fully opaque (so a pen drawn after a
+    highlighter stays solid on top, and a pen over text stays the pen colour).
+  - The in-progress (wet) stroke is always the newest layer: a pen preview is
+    opaque normal, a highlighter preview is multiply.
+  - Committing a stroke now bumps `inkVersion` so the page re-renders with the
+    new run (a tool change starts a new layer; repeating the same tool joins
+    the last one, so one highlighter stroke still has a flat colour).
+- Esc hierarchy, one action per Esc (`src/DocViewer.tsx`, `src/App.tsx`):
+  - A drawing tool (Pen/Highlighter) takes the first Esc: it returns to
+    Read-only and nothing else changes. Fullscreen stays on.
+  - Already Read-only: Esc clears the text selection only in a window; in
+    fullscreen, with no tool and no selection, the window leaves fullscreen.
+  - The window checks the tool reported by the active tab, so the same Esc
+    that returns from a tool to Read-only cannot also exit fullscreen. Esc
+    never switches the cursor to a pen.
+- Cursor and hand tool in Read-only (`src/PageView.tsx`, `src/App.css`):
+  - The text layer's base cursor is the normal arrow; the I-beam appears only
+    when the pointer is over real text (char hit test). Link hover is
+    unchanged.
+  - A press on blank page space shows the grabbing cursor immediately and
+    pans the viewer with the pointer (scroll follows the drag); release stops
+    it and restores the arrow. Panning never starts a selection.
+  - A press on text still drags a selection (char, word, sentence, Shift-click,
+    cross-page, auto-scroll) and never pans. Scanned pages without a text layer
+    get the same hand tool directly on the page surface.
+- Test:
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 419 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+  - Reference 3.pdf, page 20, Fit page, real mouse/keyboard input through CDP:
+    - Pen (purple #7a3cc4, size 6) over a text line: 1396 purple pixels, 16 of
+      them over dark glyph pixels, sample colour `[122,60,196,255]` (solid
+      pen, not multiplied into the text).
+    - Highlighter drawn after that pen: the highlight run sits above the pen
+      run (multiply, z 11 vs 10); 1368 of the 1396 pen pixels changed, e.g.
+      `[122,60,196]` -> `[122,57,108]`, the expected yellow multiply.
+    - Highlighter over plain text: 4372 yellow pixels and 404 near-black text
+      pixels in the same band, so black text stayed black.
+    - Clear, highlighter first, then pen: highlight run z 10, pen run z 11
+      (normal); 1383 purple pixels, 1379 of them exactly the pen colour,
+      sample `[122,60,196,255]`; 2583 yellow pixels still visible around it.
+    - Cursor: over text `cursor: text`, over blank page area `cursor: default`.
+      Pressing blank space showed `grabbing`, dragging 90 px moved scrollTop by
+      88 px, no selection was created; after release the arrow returned and
+      further mouse movement did not scroll. Dragging over text created a
+      selection and left scrollTop unchanged (0 px).
+    - Esc: with Pen active in a window, one Esc changed only Drawing on ->
+      off (pill back to mini, still windowed); a second Esc did nothing. With
+      a text selection in Read-only, Esc cleared the selection only. Pen
+      active in fullscreen: first Esc changed Drawing on -> off with fullscreen
+      still true, second Esc left fullscreen.
+  - CN Shankar Rao Principles of Sociology-Atun.pdf (942 pages), page 100,
+    Fit page: the same pixel checks gave 1136 purple pixels with 127 over dark
+    glyphs for pen over text; highlighter over that pen changed 1120 of 1136
+    pixels (`[122,60,196]` -> `[122,57,108]`); highlighter over text left 1516
+    near-black text pixels with 2633 yellow pixels; pen over that highlighter
+    stayed `[122,60,196,255]` with 130 pixels over dark glyphs, pen run above
+    the highlight run. Cursor/hand on this PDF: text `text`, blank `default`,
+    press `grabbing`, 90 px drag moved scrollTop by 88 px with no selection,
+    release stopped it; a text drag selected 2 boxes with 0 px scroll.
+- Problems/questions:
+  - In fullscreen, moving the pointer below 96 px hides the revealed chrome.
+    The floating pill hangs below that line (82-118 px), so clicking the pill's
+    centre in fullscreen hides the bars; the fullscreen Esc test therefore
+    activated Pen before pressing F11. This is existing Step 21 chrome
+    behaviour, not changed here.
+  - No GUI automation was used; all input was CDP `Input.dispatchMouseEvent`
+    / `Input.dispatchKeyEvent` with human pacing, plus screenshot pixel
+    sampling for the layer proof.
+  - Handover: light theme, Reference 3.pdf on page 20/1166 at Fit page,
+    windowed, Read-only, no selection, drawing off, pen options reset to the
+    default black ballpoint size 3.2, pill back at its default spot.

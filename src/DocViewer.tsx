@@ -3206,8 +3206,6 @@ function DocViewerComponent({
         setPenOpen(false);
         return;
       }
-      // In fullscreen, Esc leaves fullscreen (App handles it).
-      if (e.key === "Escape" && fullscreenRef.current) return;
       if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
@@ -3238,9 +3236,18 @@ function DocViewerComponent({
           closeFind();
           return;
         }
-        // Esc always returns to Read-only and clears any text selection.
-        if (selectionRef.current) clearSelection();
-        applyTool("read");
+        // A drawing tool takes only this Esc: back to the cursor. Fullscreen,
+        // selection and everything else stay unchanged.
+        if (inkEnabledRef.current) {
+          applyTool("read");
+          return;
+        }
+        // Read-only: Esc clears the selection only. The window exits
+        // fullscreen on its own when no tool is active.
+        if (selectionRef.current) {
+          clearSelection();
+          return;
+        }
         return;
       }
 
@@ -3315,6 +3322,9 @@ function DocViewerComponent({
     if (list) list.push(stroke);
     else strokesByPageRef.current.set(pageIndex, [stroke]);
     historyRef.current.push({ pageIndex, stroke });
+    // Re-render the page so the finished stroke gets its own layer in drawing
+    // order (a tool change starts a new run, a repeat joins the last one).
+    setInkVersion((version) => version + 1);
   }, []);
 
   function handleClear() {

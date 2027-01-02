@@ -309,6 +309,9 @@ function App() {
       if (e.key === "Escape") {
         // The presenting viewer handles its own Esc (exit presentation).
         if (presentingTabIdRef.current !== null) return;
+        // A drawing tool owns the first Esc (it returns to the cursor); the
+        // viewer reports that through onToolChange.
+        if (fullscreenRef.current && activeToolRef.current !== "read") return;
         if (fullscreenRef.current) {
           e.preventDefault();
           setFullscreen(false);

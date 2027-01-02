@@ -68,6 +68,8 @@ type RefLike<T> = { current: T };
 
 type SelectionDrag = { mode: "char" | "word" | "sentence" };
 
+type StrokeRun = { tool: Tool; strokes: Stroke[] };
+
 type PageViewProps = {
   pageIndex: number;
   info: PageInfo;
@@ -157,9 +159,15 @@ function PageViewComponent({
 }: PageViewProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const surfaceRef = useRef<HTMLDivElement | null>(null);
-  const dryCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Finished ink is split into runs of consecutive strokes with the same tool.
+  // The runs are stacked in drawing order, so a later highlighter multiplies
+  // over an earlier pen stroke and a later pen stays solid on top, while every
+  // highlighter still multiplies with the page (black text stays black) and
+  // every pen stroke is still opaque over the text.
+  const runCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
+  const runsRef = useRef<StrokeRun[]>([]);
+  const ratioRef = useRef(1);
   const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const dryCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const wetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
 
   // Offscreen buffer (not in the DOM) used to flatten highlighter strokes.
@@ -181,31 +189,73 @@ function PageViewComponent({
   const frameWidth = quarterTurn ? pageHeightCss : widthCss;
   const frameHeight = quarterTurn ? widthCss : pageHeightCss;
 
-  // Redraw the dry layer only (finished strokes on this page).
+  // Strokes drawn with the same tool form one run; a tool change starts a new
+  // run so the layers follow the real drawing order.
+  const runs = useMemo(() => {
+    const strokes = strokesByPageRef.current.get(pageIndex) ?? [];
+    const list: StrokeRun[] = [];
+    for (const stroke of strokes) {
+      const last = list[list.length - 1];
+      if (last && last.tool === stroke.tool) last.strokes.push(stroke);
+      else list.push({ tool: stroke.tool, strokes: [stroke] });
+    }
+    return list;
+  }, [inkVersion, pageIndex, strokesByPageRef]);
+  runsRef.current = runs;
+
+  // Redraw every finished-stroke layer, stacked in drawing order.
   const redrawDry = useCallback(() => {
-    const ctx = dryCtxRef.current;
-    if (!ctx) return;
-    const { width, height } = sizeRef.current;
+    const surface = surfaceRef.current;
+    if (!surface) return;
+    const width = surface.clientWidth;
+    const height = surface.clientHeight;
     if (width <= 0 || height <= 0) return;
 
-    clearCanvas(ctx);
-    const strokes = strokesByPageRef.current.get(pageIndex);
-    if (!strokes || strokes.length === 0) return;
+    const dpr = window.devicePixelRatio || 1;
+    const capScale = Math.sqrt(INK_MAX_CANVAS_PIXELS / Math.max(1, width * height));
+    const ratio = Math.max(0.25, Math.min(dpr, capScale));
+    const pixelWidth = Math.max(1, Math.round(width * ratio));
+    const pixelHeight = Math.max(1, Math.round(height * ratio));
+    sizeRef.current = { width, height };
+    ratioRef.current = ratio;
 
+    if (!scratchCanvasRef.current) {
+      scratchCanvasRef.current = document.createElement("canvas");
+    }
     const scratch = scratchCanvasRef.current;
-    const scratchCtx = scratchCtxRef.current;
-    for (const stroke of strokes) {
-      if (stroke.tool === "pen") {
-        const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
-        if (path) {
-          ctx.fillStyle = stroke.color ?? INK_COLOR;
-          ctx.fill(path);
+    if (scratch.width !== pixelWidth || scratch.height !== pixelHeight) {
+      scratch.width = pixelWidth;
+      scratch.height = pixelHeight;
+    }
+    const scratchCtx = scratch.getContext("2d");
+    if (scratchCtx) scratchCtx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    scratchCtxRef.current = scratchCtx;
+
+    const list = runsRef.current;
+    for (let i = 0; i < list.length; i++) {
+      const canvas = runCanvasesRef.current.get(i);
+      if (!canvas) continue;
+      if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
+        canvas.width = pixelWidth;
+        canvas.height = pixelHeight;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      clearCanvas(ctx);
+      for (const stroke of list[i].strokes) {
+        if (stroke.tool === "pen") {
+          const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
+          if (path) {
+            ctx.fillStyle = stroke.color ?? INK_COLOR;
+            ctx.fill(path);
+          }
+        } else if (scratchCtx) {
+          compositeHighlight(ctx, scratch, scratchCtx, stroke.points, width);
         }
-      } else if (scratch && scratchCtx) {
-        compositeHighlight(ctx, scratch, scratchCtx, stroke.points, width);
       }
     }
-  }, [pageIndex, strokesByPageRef]);
+  }, []);
 
   // Redraw the wet layer only (stroke in progress). One call per animation frame.
   const drawWetFrame = useCallback(() => {
@@ -242,48 +292,22 @@ function PageViewComponent({
   useLayoutEffect(() => {
     if (!mountCanvas) return;
     const surface = surfaceRef.current;
-    const dry = dryCanvasRef.current;
     const wet = wetCanvasRef.current;
-    if (!surface || !dry || !wet) return;
-
-    if (!scratchCanvasRef.current) {
-      scratchCanvasRef.current = document.createElement("canvas");
-    }
-    const scratch = scratchCanvasRef.current;
+    if (!surface || !wet) return;
 
     const sync = () => {
-      // clientWidth/clientHeight ignore the CSS rotation, so the canvas keeps
-      // the page's own (unrotated) pixel grid.
-      const width = surface.clientWidth;
-      const height = surface.clientHeight;
+      redrawDry();
+      const { width, height } = sizeRef.current;
+      const ratio = ratioRef.current;
       if (width <= 0 || height <= 0) return;
-
-      const dpr = window.devicePixelRatio || 1;
-      // Cap the backing store at very high zoom (see INK_MAX_CANVAS_PIXELS);
-      // below the cap this is exactly the device pixel ratio, so nothing about
-      // the stroke rendering changes at normal zoom.
-      const capScale = Math.sqrt(
-        INK_MAX_CANVAS_PIXELS / Math.max(1, width * height),
-      );
-      const ratio = Math.max(0.25, Math.min(dpr, capScale));
       const pixelWidth = Math.max(1, Math.round(width * ratio));
       const pixelHeight = Math.max(1, Math.round(height * ratio));
-      sizeRef.current = { width, height };
-
-      for (const canvas of [dry, wet, scratch]) {
-        if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
-          canvas.width = pixelWidth;
-          canvas.height = pixelHeight;
-        }
-        const ctx = canvas.getContext("2d");
-        if (ctx) ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      if (wet.width !== pixelWidth || wet.height !== pixelHeight) {
+        wet.width = pixelWidth;
+        wet.height = pixelHeight;
       }
-
-      dryCtxRef.current = dry.getContext("2d");
       wetCtxRef.current = wet.getContext("2d");
-      scratchCtxRef.current = scratch.getContext("2d");
-
-      redrawDry();
+      if (wetCtxRef.current) wetCtxRef.current.setTransform(ratio, 0, 0, ratio, 0, 0);
       if (drawingRef.current && currentStrokeRef.current) {
         scheduleWetDraw();
       } else if (wetCtxRef.current) {
@@ -306,17 +330,17 @@ function PageViewComponent({
         activePointerIdRef.current = null;
         currentStrokeRef.current = null;
       }
-      dryCtxRef.current = null;
       wetCtxRef.current = null;
       scratchCtxRef.current = null;
       scratchCanvasRef.current = null;
+      runCanvasesRef.current.clear();
       sizeRef.current = { width: 0, height: 0 };
     };
   }, [mountCanvas, redrawDry, scheduleWetDraw, drawingRef]);
 
   // Clear/Undo changes the stroke list; redraw this page if its canvas is mounted.
   useLayoutEffect(() => {
-    if (!dryCtxRef.current) return;
+    if (!sizeRef.current.width) return;
     redrawDry();
     if (!(drawingRef.current && currentStrokeRef.current) && wetCtxRef.current) {
       clearCanvas(wetCtxRef.current);
@@ -341,6 +365,14 @@ function PageViewComponent({
     () => {},
   );
   const [linkTip, setLinkTip] = useState<{ x: number; y: number } | null>(null);
+  /** Read-only blank-area press: the page is panned like a hand tool. */
+  const panRef = useRef<{
+    pointerId: number;
+    x: number;
+    y: number;
+    scroll: HTMLElement;
+    target: HTMLElement;
+  } | null>(null);
   const hoverRef = useRef<{
     el: HTMLElement;
     link: PageLinkBox;
@@ -474,6 +506,51 @@ function PageViewComponent({
     }
   }
 
+  // ---- Hand tool (Read-only blank area) ------------------------------------
+  // A press on empty page space grabs the page and pans the viewer; a press on
+  // text keeps the normal selection drag. The two never run at the same time.
+  function startPan(e: ReactPointerEvent<HTMLElement>): boolean {
+    if (e.pointerType === "mouse" && e.button !== 0) return false;
+    const scroll = surfaceRef.current?.closest(".viewer") as HTMLElement | null;
+    if (!scroll) return false;
+    const target = e.currentTarget;
+    panRef.current = {
+      pointerId: e.pointerId,
+      x: e.clientX,
+      y: e.clientY,
+      scroll,
+      target,
+    };
+    target.style.cursor = "grabbing";
+    capturePointer(target, e.pointerId);
+    return true;
+  }
+
+  function movePan(e: ReactPointerEvent<HTMLElement>): boolean {
+    const pan = panRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return false;
+    pan.scroll.scrollTop -= e.clientY - pan.y;
+    pan.scroll.scrollLeft -= e.clientX - pan.x;
+    pan.x = e.clientX;
+    pan.y = e.clientY;
+    return true;
+  }
+
+  function endPan(e: ReactPointerEvent<HTMLElement>): boolean {
+    const pan = panRef.current;
+    if (!pan || pan.pointerId !== e.pointerId) return false;
+    panRef.current = null;
+    pan.target.style.cursor = "";
+    try {
+      if (pan.target.hasPointerCapture(e.pointerId)) {
+        pan.target.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore a capture that was already released.
+    }
+    return true;
+  }
+
   function handleTextPointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     if (inkEnabled || chars.length === 0) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
@@ -516,10 +593,13 @@ function PageViewComponent({
     } else {
       pendingRef.current = null;
       onSelectionClear?.();
+      // Empty page space: grab the page and pan it instead of selecting.
+      startPan(e);
     }
   }
 
   function handleTextPointerMove(e: ReactPointerEvent<HTMLDivElement>) {
+    if (movePan(e)) return;
     const down = downPointRef.current;
     if (down) {
       if (Math.hypot(e.clientX - down.x, e.clientY - down.y) > MOVE_SLOP) {
@@ -543,10 +623,18 @@ function PageViewComponent({
     // under the pointer itself for the cursor and tooltip.
     const point = pagePointFrom(e);
     if (!point) return;
-    updateLinkHover(e, linkAt(point[0], point[1]), e.currentTarget, "text");
+    // The I-beam only appears over real text; the rest of the page is blank
+    // space where the arrow (and the hand tool) applies.
+    const index = charIndexAt(point[0], point[1]);
+    updateLinkHover(e, linkAt(point[0], point[1]), e.currentTarget, index >= 0 ? "text" : "default");
   }
 
   function handleTextPointerUp(e: ReactPointerEvent<HTMLDivElement>) {
+    if (endPan(e)) {
+      downPointRef.current = null;
+      resetClickSequence();
+      return;
+    }
     const down = downPointRef.current;
     downPointRef.current = null;
     const drag = dragRef.current;
@@ -602,6 +690,7 @@ function PageViewComponent({
   }
 
   function handleTextPointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    endPan(e);
     downPointRef.current = null;
     const drag = dragRef.current;
     dragRef.current = null;
@@ -761,6 +850,22 @@ function PageViewComponent({
         // Click count is tracked here so a press on a selection highlight and a
         // press on the text layer take part in the same double/triple click.
         onPointerDownCapture={trackClick}
+        // Pages without a text layer (scanned pages) get the same hand tool
+        // directly on the surface; the text layer handles text pages.
+        onPointerDown={(e) => {
+          if (e.target !== e.currentTarget || inkEnabled) return;
+          e.preventDefault();
+          startPan(e);
+        }}
+        onPointerMove={(e) => {
+          if (e.target === e.currentTarget) movePan(e);
+        }}
+        onPointerUp={(e) => {
+          if (e.target === e.currentTarget) endPan(e);
+        }}
+        onPointerCancel={(e) => {
+          if (e.target === e.currentTarget) endPan(e);
+        }}
         style={{
           width: `${Math.max(1, widthCss)}px`,
           height: `${Math.max(1, pageHeightCss)}px`,
@@ -818,9 +923,20 @@ function PageViewComponent({
             )}
           </div>
         )}
-        {mountCanvas && (
-          <canvas ref={dryCanvasRef} className="ink-layer" aria-hidden="true" />
-        )}
+        {mountCanvas &&
+          runs.map((run, index) => (
+            <canvas
+              key={index}
+              ref={(el) => {
+                if (el) runCanvasesRef.current.set(index, el);
+                else runCanvasesRef.current.delete(index);
+              }}
+              className={`ink-layer ink-layer--${run.tool === "pen" ? "pen" : "highlight"}`}
+              aria-hidden="true"
+              // Stack the runs in drawing order, above the page and its text.
+              style={{ zIndex: 10 + index }}
+            />
+          ))}
         {mountCanvas && (
           <canvas
             ref={wetCanvasRef}
@@ -829,6 +945,10 @@ function PageViewComponent({
             style={{
               pointerEvents: inkEnabled ? "auto" : "none",
               cursor: inkEnabled ? "crosshair" : "default",
+              // The wet stroke is always the newest one: a pen stays solid on
+              // top, a highlighter previews the multiply it will get on commit.
+              mixBlendMode: tool === "pen" ? "normal" : "multiply",
+              zIndex: 10 + runs.length + 1,
             }}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
@@ -950,7 +1070,7 @@ function PageViewComponent({
             onPointerUp={handleTextPointerUp}
             onPointerCancel={handleTextPointerCancel}
             onPointerLeave={(e) => {
-              if (!dragRef.current) clearLinkHover(e.currentTarget, "text");
+              if (!dragRef.current) clearLinkHover(e.currentTarget, "default");
             }}
           />
         ) : null}
