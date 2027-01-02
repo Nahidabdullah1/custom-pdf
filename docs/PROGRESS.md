@@ -3376,3 +3376,110 @@ under the same line next to the wavy one.
 - `cargo test` 6 passed, 0 failed, 4 ignored.
 - Handover: Reference 3.pdf page 20, 100%, window in front, drawing off (Read-only),
   0 ink pixels, no text marks, wavy pen off, straight pen line off.
+## Step 41 - Hold-to-convert shape recognition upgrade (2027-01-02)
+
+Scope: the hold-to-convert recognizer and its shapes. Nothing else changed.
+
+### 1. What changed
+
+`src/ink.ts`:
+
+- `ShapeKind` gained `square`, `triangle`, `pentagon` and `cloud`. The shape tool
+  row still shows its five kinds (`SHAPE_KINDS`), so the new ones can only come
+  from a held sketch.
+- `polygonOutline` draws the new shapes in page units: a triangle (point-up or
+  point-down, remembered by the sign of the box height), a regular pentagon and a
+  cloud made of nine quadratic bumps whose tips reach the sketch's own box.
+  `shapePath` and `shapeHitPoints` both use it, so drawing and hit-testing (eraser,
+  selection bounds) agree.
+- Squares use miter joins like rectangles in both the pen and the highlighter path.
+- `recognizeStroke` was rewritten:
+  - the closed test is now relative to the path length (`gap <= 20% of the path`),
+    so a sketch that stops short of its own start still counts as closed;
+  - the gesture is resampled to 96 evenly spaced loop samples, so drag speed no
+    longer changes the result;
+  - corners are found by concentrated turning (a five-sample window turning more
+    than 29 degrees), then merged when two of them sit on the same vertex, and
+    dropped when the join is flatter than 140 degrees;
+  - a polygon needs straight edges between its corners (max deviation 6% of the
+    diagonal, measured away from the corner windows), which is what keeps a cloud
+    out of the pentagon branch;
+  - the box test (nearly every sample on the bounding box) is the fallback for a
+    box sketched so fast that its corners are rounded, and it decides square vs
+    rectangle by the aspect ratio (0.82-1.22 is a square);
+  - the round family is a flat normalized radius profile (circle when the box is
+    within 1.25 of square, ellipse otherwise);
+  - a cloud is a loop that dips inside its own convex hull (area ratio <= 0.96 at
+    radius-bump count 4-14), which is exactly what bumps do and what a wobbly
+    circle does not;
+  - scribble guards: more path than 5.8 diagonals (3.7 when open), more than 2.5
+    turns around the loop, or an open gesture that is not straight all stay
+    freehand.
+- `debugStroke` is exported for the offline self-test; it returns the measured
+  features of a gesture.
+
+### 2. Offline self-test (48 rough samples, deterministic)
+
+`recognizeStroke` was run on generated sketches (jitter 1.2-3 px, low frequency
+wobble, 4-13% of each outline removed, speeds 1-3) for every shape at three seeds:
+
+| shape | samples | correct |
+| ----- | ------- | ------- |
+| square (incl. very rough, rounded corners, open corner) | 6 | 6 |
+| rectangle (3:2 and wide) | 6 | 6 |
+| circle (incl. heavy jitter, 12% open) | 6 | 6 |
+| ellipse | 3 | 3 |
+| triangle (point up and point down) | 6 | 6 |
+| pentagon | 3 | 3 |
+| cloud (6 and 8 bumps) | 6 | 6 |
+| line | 3 | 3 |
+| arrow | 3 | 3 |
+| scribble (3 rows + loop) | 3 | 3 (stayed freehand) |
+| handwriting-like open squiggle | 3 | 3 (stayed freehand) |
+
+Total 48/48. The failures found on the way and their fixes: turning was counted
+four times too fast, rectangles were read as pentagons when the closure made a
+fifth corner, triangles lost to the box test, and clouds were read as circles
+until the convex-hull test replaced the radius-amplitude test.
+
+### 3. Visible test (Reference 3.pdf, CDP mouse at human speed, 100%)
+
+Each shape was sketched with jitter, then the pointer was held still for 950 ms
+(the convert timer is 600 ms) and released.
+
+Pen, page 20 - all nine converted to clean vectors (`s41-pen.png`): square,
+rectangle, circle, ellipse, triangle, pentagon, line, arrow with head, cloud.
+
+Highlighter, page 21 - `s41-highlighter.png` shows square, rectangle, circle,
+ellipse, triangle, pentagon and cloud as clean vector outlines in the highlighter
+tint, and the page text reads through every one of them, so the multiply/alpha
+character is intact. The pen shapes stay fully opaque black.
+
+### 4. What did not work or was not proven
+
+- With the highlighter, the line and arrow samples came out as long diagonal
+  bands across the page instead of short shapes, in both runs. The pen draws the
+  same two samples correctly, and the offline recognizer returns `line` and
+  `arrow` for them, so the fault is in the highlighter's rendering of a converted
+  open shape, not in the recogniser. Not fixed in this step.
+- The pen had been left in straight-line mode (and red, and fountain) by a stray
+  click earlier in the session; that silently disables hold-to-convert. It was
+  turned off and the pen restored to black ballpoint size 1.2 before the run.
+- The highlighter is pink, size 18, round edge. The first two runs of this step
+  clicked inside the pill while its popover was moving, which may have changed
+  the highlighter colour; the original value is not recorded anywhere, so it was
+  left as found.
+- Both screenshots show a leftover selection box and the selection options bar
+  from a mis-aimed pill click between the two grids; the shapes themselves are
+  unaffected.
+- Cloud detection depends on the outline dipping inside its hull; a very shallow
+  cloud (bump height under ~8% of the radius) is still read as a circle.
+
+### 5. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 100%, window in front, drawing off
+  (Read-only), 0 ink pixels, no text marks, no selection, no popup, pen black
+  ballpoint size 1.2 with straight and wavy off.

@@ -3,8 +3,33 @@ import { getStroke, type StrokeOptions } from "perfect-freehand";
 /** Hand-drawn tools; shapes are vector annotations drawn with the same ink. */
 export type Tool = "pen" | "highlighter" | "shape";
 
-/** The five vector shapes. Circle and ellipse stay separate tools. */
-export type ShapeKind = "rectangle" | "circle" | "ellipse" | "line" | "arrow";
+/**
+ * Vector shapes. The first five are the shape tool's own kinds; the rest only
+ * ever come out of hold-to-convert, so they never appear in the tool row.
+ */
+export type ShapeKind =
+  | "rectangle"
+  | "circle"
+  | "ellipse"
+  | "line"
+  | "arrow"
+  | "square"
+  | "triangle"
+  | "pentagon"
+  | "cloud";
+
+/** Kinds a rough held stroke can turn into. */
+export const RECOGNIZED_KINDS: ShapeKind[] = [
+  "square",
+  "rectangle",
+  "circle",
+  "ellipse",
+  "triangle",
+  "pentagon",
+  "line",
+  "arrow",
+  "cloud",
+];
 
 export const SHAPE_KINDS: { kind: ShapeKind; name: string }[] = [
   { kind: "rectangle", name: "Rectangle" },
@@ -241,6 +266,77 @@ function segmentDiscInterval(
 }
 
 /**
+ * Outline of the shapes that are not one rect, ellipse or segment, in page
+ * units. A triangle and a pentagon are regular polygons inside `from`/`to`; a
+ * cloud is a ring of rounded bumps. The polyline is dense enough for both
+ * stroking and hit-testing.
+ *
+ * A triangle with `to` above `from` is drawn point-down, which is how the
+ * recognizer remembers an upside-down sketch.
+ */
+function polygonOutline(kind: ShapeKind, from: PagePoint, to: PagePoint): PagePoint[] {
+  const minX = Math.min(from[0], to[0]);
+  const maxX = Math.max(from[0], to[0]);
+  const minY = Math.min(from[1], to[1]);
+  const maxY = Math.max(from[1], to[1]);
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const rx = (maxX - minX) / 2;
+  const ry = (maxY - minY) / 2;
+  const points: PagePoint[] = [];
+  if (kind === "triangle") {
+    const pointDown = to[1] < from[1];
+    points.push([cx, pointDown ? maxY : minY]);
+    points.push([minX, pointDown ? minY : maxY]);
+    points.push([maxX, pointDown ? minY : maxY]);
+    points.push([cx, pointDown ? maxY : minY]);
+    return points;
+  }
+  if (kind === "pentagon") {
+    for (let i = 0; i <= 5; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / 5;
+      points.push([cx + Math.cos(a) * rx, cy + Math.sin(a) * ry]);
+    }
+    return points;
+  }
+  // Cloud: a ring of quadratic bumps. The base ring is pulled in by the bump
+  // height so the tips land on the gesture's own bounding box.
+  const bumps = 9;
+  const radius = Math.max(Math.min(rx, ry), 1e-6);
+  const bump = (0.62 * Math.PI * radius) / bumps;
+  const shrink = Math.max(0.55, 1 - bump / radius);
+  const base = (a: number): PagePoint => [
+    cx + Math.cos(a) * rx * shrink,
+    cy + Math.sin(a) * ry * shrink,
+  ];
+  for (let j = 0; j < bumps; j++) {
+    const a0 = (j * Math.PI * 2) / bumps;
+    const a1 = ((j + 1) * Math.PI * 2) / bumps;
+    const am = (a0 + a1) / 2;
+    const p0 = base(a0);
+    const p1 = base(a1);
+    const pm = base(am);
+    let nx = Math.cos(am) / Math.max(rx, 1e-9);
+    let ny = Math.sin(am) / Math.max(ry, 1e-9);
+    const normalLength = Math.hypot(nx, ny) || 1;
+    nx /= normalLength;
+    ny /= normalLength;
+    const ctrl: PagePoint = [pm[0] + nx * bump, pm[1] + ny * bump];
+    const steps = 6;
+    for (let s = 0; s < steps; s++) {
+      const t = s / steps;
+      const u = 1 - t;
+      points.push([
+        u * u * p0[0] + 2 * u * t * ctrl[0] + t * t * p1[0],
+        u * u * p0[1] + 2 * u * t * ctrl[1] + t * t * p1[1],
+      ]);
+    }
+  }
+  points.push(points[0]);
+  return points;
+}
+
+/**
  * Polyline used for hit-testing a shape: the eraser has to touch the real
  * outline, not the invisible diagonal from the first to the second point.
  */
@@ -249,6 +345,9 @@ function shapeHitPoints(stroke: Stroke): PagePoint[] {
   if (!kind || stroke.points.length < 2) return stroke.points;
   const [from, to] = stroke.points;
   const points: PagePoint[] = [];
+  if (kind === "triangle" || kind === "pentagon" || kind === "cloud") {
+    return polygonOutline(kind, from, to);
+  }
   if (kind === "rectangle" || kind === "ellipse") {
     const minX = Math.min(from[0], to[0]);
     const maxX = Math.max(from[0], to[0]);
@@ -778,7 +877,7 @@ export function compositeHighlight(
     scratchCtx.strokeStyle = color;
     scratchCtx.lineWidth = lineWidth;
     scratchCtx.lineCap = "round";
-    scratchCtx.lineJoin = shape === "rectangle" ? "miter" : "round";
+    scratchCtx.lineJoin = shape === "rectangle" || shape === "square" ? "miter" : "round";
     scratchCtx.stroke(outline);
   } else {
     const path = buildChiselPath(points, pageWidthCss, widthCss, edge === "round");
@@ -935,7 +1034,7 @@ export function shapePath(
   const ty = to[1] * pageWidthCss;
   const minSize = 0.5;
   const path = new Path2D();
-  if (kind === "rectangle") {
+  if (kind === "rectangle" || kind === "square") {
     const w = Math.abs(tx - fx);
     const h = Math.abs(ty - fy);
     if (w < minSize && h < minSize) return null;
@@ -961,6 +1060,16 @@ export function shapePath(
     const radius = Math.hypot(tx - fx, ty - fy);
     if (radius < minSize) return null;
     path.arc(fx, fy, radius, 0, Math.PI * 2);
+    return path;
+  }
+  if (kind === "triangle" || kind === "pentagon" || kind === "cloud") {
+    const outline = polygonOutline(kind, from, to);
+    if (outline.length < 2) return null;
+    path.moveTo(outline[0][0] * pageWidthCss, outline[0][1] * pageWidthCss);
+    for (let i = 1; i < outline.length; i++) {
+      path.lineTo(outline[i][0] * pageWidthCss, outline[i][1] * pageWidthCss);
+    }
+    path.closePath();
     return path;
   }
   const length = Math.hypot(tx - fx, ty - fy);
@@ -996,7 +1105,7 @@ export function drawShapeStroke(
   ctx.strokeStyle = stroke.color ?? INK_COLOR;
   ctx.lineWidth = Math.max(0.6, size * (pageWidthCss / INK_REFERENCE_WIDTH));
   ctx.lineCap = "round";
-  ctx.lineJoin = kind === "rectangle" ? "miter" : "round";
+  ctx.lineJoin = kind === "rectangle" || kind === "square" ? "miter" : "round";
   ctx.stroke(path);
   ctx.restore();
 }
@@ -1008,11 +1117,437 @@ function clampUnit(value: number): number {
   return Math.max(-1, Math.min(1, value));
 }
 
+/** Points per loop used by the corner and roundness tests. */
+const LOOP_SAMPLES = 96;
+/** Smallest gap between two corners, in loop samples. */
+const CORNER_GAP = 7;
+/** Turning inside five samples that counts as a corner: 29 degrees. */
+const CORNER_TURN = 0.5;
+/** A vertex wider than this is a straight join, not a corner. */
+const FLAT_INTERIOR = (140 * Math.PI) / 180;
+
 /**
- * Hold-to-convert recognizer: decides whether a rough freehand stroke is meant
- * to be a rectangle, circle, ellipse, line or arrow. All tolerances are
- * relative to the gesture's own bounding box, so it behaves the same at any
- * zoom or page size.
+ * Resample a closed sketch into a fixed number of evenly spaced points, so the
+ * corner and radius tests do not depend on how fast the gesture was drawn.
+ */
+function loopResample(points: PagePoint[], count: number): PagePoint[] {
+  const loop = points.concat([points[0]]);
+  const segments: number[] = [];
+  let total = 0;
+  for (let i = 1; i < loop.length; i++) {
+    const d = Math.hypot(loop[i][0] - loop[i - 1][0], loop[i][1] - loop[i - 1][1]);
+    segments.push(d);
+    total += d;
+  }
+  if (total <= 0) return points.slice(0, count);
+  const step = total / count;
+  const out: PagePoint[] = [];
+  let segment = 0;
+  let walked = 0;
+  for (let k = 0; k < count; k++) {
+    const target = k * step;
+    while (segment < segments.length - 1 && walked + segments[segment] < target) {
+      walked += segments[segment];
+      segment++;
+    }
+    const t = segments[segment] > 0 ? (target - walked) / segments[segment] : 0;
+    out.push([
+      loop[segment][0] + (loop[segment + 1][0] - loop[segment][0]) * t,
+      loop[segment][1] + (loop[segment + 1][1] - loop[segment][1]) * t,
+    ]);
+  }
+  return out;
+}
+
+/** Signed direction change per loop sample, in radians. */
+function loopTurns(loop: PagePoint[]): number[] {
+  const n = loop.length;
+  const turns: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const a = loop[(i - 2 + n) % n];
+    const b = loop[i];
+    const c = loop[(i + 2) % n];
+    const ux = b[0] - a[0];
+    const uy = b[1] - a[1];
+    const vx = c[0] - b[0];
+    const vy = c[1] - b[1];
+    // The two vectors each span two samples, so the angle covers four steps:
+    // divide it back to one step so sums read as real angles.
+    turns.push(Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy) / 4);
+  }
+  return turns;
+}
+
+/** Interior angle at one loop index, in radians: pi on a straight join. */
+function cornerAngle(loop: PagePoint[], index: number, span: number): number {
+  const n = loop.length;
+  const a = loop[(index - span + n) % n];
+  const b = loop[index];
+  const c = loop[(index + span) % n];
+  const ux = a[0] - b[0];
+  const uy = a[1] - b[1];
+  const vx = c[0] - b[0];
+  const vy = c[1] - b[1];
+  return Math.abs(Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy));
+}
+
+/**
+ * Corners as loop indices. A corner is a short stretch that turns far more
+ * than an arc of the same length would, which a polygon has and a circle does
+ * not. Only turns in the loop's own direction count, so the concave creases
+ * between cloud bumps are ignored.
+ */
+function loopCorners(turns: number[], direction: number): number[] {
+  const n = turns.length;
+  const window = 5;
+  const sharp: boolean[] = [];
+  const score: number[] = [];
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (let k = 0; k < window; k++) sum += turns[(i + k) % n];
+    score.push(direction * sum);
+    sharp.push(direction * sum > CORNER_TURN);
+  }
+  const corners: number[] = [];
+  let i = 0;
+  while (i < n) {
+    if (!sharp[i]) {
+      i++;
+      continue;
+    }
+    let j = i;
+    let best = i;
+    while (j < n && sharp[j]) {
+      if (score[j] > score[best]) best = j;
+      j++;
+    }
+    corners.push((best + 2) % n);
+    i = j + CORNER_GAP;
+  }
+  // A corner split by the wrap point is one corner, not two.
+  if (corners.length > 1 && corners[0] + n - corners[corners.length - 1] <= CORNER_GAP) {
+    corners.pop();
+  }
+  return corners;
+}
+
+/** Merge corners that are too close together to be two different vertices. */
+function mergeCloseCorners(loop: PagePoint[], corners: number[], minGap: number): number[] {
+  let list = [...corners].sort((a, b) => a - b);
+  for (let guard = 0; guard < 4 && list.length > 3; guard++) {
+    let worst = -1;
+    let worstGap = minGap;
+    for (let i = 0; i < list.length; i++) {
+      const next = list[(i + 1) % list.length];
+      const gap = (next - list[i] + loop.length) % loop.length;
+      if (gap < worstGap) {
+        worstGap = gap;
+        worst = i;
+      }
+    }
+    if (worst < 0) break;
+    const first = list[worst];
+    const second = list[(worst + 1) % list.length];
+    const merged = Math.round(first + worstGap / 2) % loop.length;
+    const kept = list.filter((index) => index !== first && index !== second);
+    kept.push(merged);
+    list = kept.sort((a, b) => a - b);
+  }
+  return list;
+}
+
+/** Drop corners that are almost straight, so one corner cannot be counted twice. */
+function refineCorners(loop: PagePoint[], corners: number[]): number[] {
+  let kept = [...corners];
+  for (let pass = 0; pass < 3 && kept.length > 3; pass++) {
+    const span = Math.max(4, Math.round(loop.length / (kept.length * 3)));
+    let flattest = -1;
+    let flattestAngle = 0;
+    for (let i = 0; i < kept.length; i++) {
+      const angle = cornerAngle(loop, kept[i], span);
+      if (angle > flattestAngle) {
+        flattestAngle = angle;
+        flattest = i;
+      }
+    }
+    if (flattest < 0 || flattestAngle < FLAT_INTERIOR) break;
+    kept.splice(flattest, 1);
+  }
+  return kept.sort((a, b) => a - b);
+}
+
+/**
+ * True when every stretch between two corners is a straight edge. The end of
+ * each span is skipped, because a detected corner index sits at the centre of
+ * a window and can be a few samples away from the real vertex.
+ */
+function loopEdgesStraight(loop: PagePoint[], corners: number[], diag: number): boolean {
+  const n = loop.length;
+  const sorted = [...corners].sort((a, b) => a - b);
+  for (let i = 0; i < sorted.length; i++) {
+    const start = sorted[i];
+    const end = i + 1 < sorted.length ? sorted[i + 1] : sorted[0] + n;
+    const a = loop[start % n];
+    const b = loop[end % n];
+    const margin = Math.max(3, Math.round((end - start) * 0.2));
+    for (let k = start + margin; k <= end - margin; k++) {
+      const p = loop[((k % n) + n) % n];
+      if (pointSegmentDistance(p[0], p[1], a[0], a[1], b[0], b[1]) > 0.06 * diag) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/**
+ * Bumps in a normalized radius profile: how many outward lobes the outline
+ * has and how deep they are compared to the mean radius. A circle drawn by
+ * hand has a shallow profile, a cloud has obvious lobes.
+ */
+function radiusProfile(radii: number[]): { bumps: number; prominence: number } {
+  const n = radii.length;
+  const smooth: number[] = [];
+  const reach = 3;
+  for (let i = 0; i < n; i++) {
+    let sum = 0;
+    for (let k = -reach; k <= reach; k++) sum += radii[(i + k + n) % n];
+    smooth.push(sum / (reach * 2 + 1));
+  }
+  const mean = smooth.reduce((sum, value) => sum + value, 0) / n;
+  const max = Math.max(...smooth);
+  const min = Math.min(...smooth);
+  if (max - min < 1e-6) return { bumps: 0, prominence: 0 };
+  const threshold = mean + 0.35 * (max - mean);
+  const peaks: number[] = [];
+  let lastPeak = -Infinity;
+  for (let i = 0; i < n; i++) {
+    if (smooth[i] <= threshold) continue;
+    const previous = smooth[(i - 1 + n) % n];
+    const next = smooth[(i + 1) % n];
+    if (!(smooth[i] > previous && smooth[i] >= next)) continue;
+    if (i - lastPeak < 8) continue;
+    lastPeak = i;
+    peaks.push(i);
+  }
+  if (peaks.length < 2) return { bumps: peaks.length, prominence: 0 };
+  let peakSum = 0;
+  for (const index of peaks) peakSum += smooth[index];
+  let troughSum = 0;
+  for (let i = 0; i < peaks.length; i++) {
+    const start = peaks[i];
+    const end = i + 1 < peaks.length ? peaks[i + 1] : peaks[0] + n;
+    let lowest = Infinity;
+    for (let k = start + 1; k < end; k++) lowest = Math.min(lowest, smooth[k % n]);
+    troughSum += Number.isFinite(lowest) ? lowest : smooth[start];
+  }
+  const peakMean = peakSum / peaks.length;
+  const troughMean = troughSum / peaks.length;
+  return {
+    bumps: peaks.length,
+    prominence: (peakMean - troughMean) / Math.max(mean, 1e-6),
+  };
+}
+
+/** Area of a closed polyline. */
+function loopArea(loop: PagePoint[]): number {
+  let sum = 0;
+  for (let i = 0; i < loop.length; i++) {
+    const a = loop[i];
+    const b = loop[(i + 1) % loop.length];
+    sum += a[0] * b[1] - b[0] * a[1];
+  }
+  return Math.abs(sum) / 2;
+}
+
+/** Convex hull of a point set, by the monotone chain walk. */
+function hullPoints(points: PagePoint[]): PagePoint[] {
+  const sorted = [...points].sort((a, b) => (a[0] === b[0] ? a[1] - b[1] : a[0] - b[0]));
+  if (sorted.length < 3) return sorted;
+  const cross = (o: PagePoint, a: PagePoint, b: PagePoint) =>
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower: PagePoint[] = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: PagePoint[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  upper.pop();
+  lower.pop();
+  return lower.concat(upper);
+}
+
+/** Everything the closed-shape tests need, measured once. */
+type LoopFeatures = {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+  w: number;
+  h: number;
+  diag: number;
+  cx: number;
+  cy: number;
+  rx: number;
+  ry: number;
+  /** Width over height of the bounding box. */
+  aspect: number;
+  /** Share of the raw samples sitting on the bounding box itself. */
+  boxFrac: number;
+  /** Standard deviation of the normalized radius over its mean. */
+  spread: number;
+  /** Peak-to-peak of the normalized radius over its mean. */
+  relief: number;
+  bumps: number;
+  /** How far the bumps stand out of the profile, over the mean radius. */
+  prominence: number;
+  /** Loop area over hull area: 1 on a convex outline, less when it dips in. */
+  convexity: number;
+  /** Interior angle of every corner, in degrees. */
+  angles: number[];
+  corners: number;
+  edgesStraight: boolean;
+  /** Every corner of a four-corner loop is close to a right angle. */
+  cornersRight: boolean;
+  /** Signed turning around the loop; one round is 2 pi. */
+  totalTurn: number;
+  /** Windowed turning score the corner test uses. */
+  maxScore: number;
+  loop: PagePoint[];
+  cornerIndices: number[];
+};
+
+function loopFeatures(points: PagePoint[]): LoopFeatures | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of points) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  const w = maxX - minX;
+  const h = maxY - minY;
+  const diag = Math.hypot(w, h);
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const rx = Math.max(w / 2, 1e-6);
+  const ry = Math.max(h / 2, 1e-6);
+  const loop = loopResample(points, LOOP_SAMPLES);
+  let boxHits = 0;
+  for (const [x, y] of points) {
+    const ux = Math.abs(x - cx) / rx;
+    const uy = Math.abs(y - cy) / ry;
+    if (Math.abs(Math.max(ux, uy) - 1) <= 0.16) boxHits++;
+  }
+  const radii: number[] = [];
+  for (const [x, y] of loop) {
+    radii.push(Math.hypot((x - cx) / rx, (y - cy) / ry));
+  }
+  const mean = radii.reduce((sum, value) => sum + value, 0) / radii.length;
+  const variance = radii.reduce((sum, value) => sum + (value - mean) ** 2, 0) / radii.length;
+  const turns = loopTurns(loop);
+  const totalTurn = turns.reduce((sum, value) => sum + value, 0);
+  const direction = totalTurn >= 0 ? 1 : -1;
+  const cornerIndices = refineCorners(loop, loopCorners(turns, direction));
+  const profile = radiusProfile(radii);
+  const scores: number[] = [];
+  for (let i = 0; i < turns.length; i++) {
+    let sum = 0;
+    for (let k = 0; k < 5; k++) sum += turns[(i + k) % turns.length];
+    scores.push(direction * sum);
+  }
+  let cornersRight = cornerIndices.length === 4;
+  if (cornersRight) {
+    const span = 5;
+    for (const index of cornerIndices) {
+      const angle = cornerAngle(loop, index, span);
+      if (angle < (70 * Math.PI) / 180 || angle > (110 * Math.PI) / 180) {
+        cornersRight = false;
+        break;
+      }
+    }
+  }
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    w,
+    h,
+    diag,
+    cx,
+    cy,
+    rx,
+    ry,
+    aspect: rx / ry,
+    boxFrac: boxHits / points.length,
+    spread: Math.sqrt(variance) / Math.max(mean, 1e-6),
+    relief: (Math.max(...radii) - Math.min(...radii)) / Math.max(mean, 1e-6),
+    bumps: profile.bumps,
+    prominence: profile.prominence,
+    convexity: loopArea(loop) / Math.max(loopArea(hullPoints(loop)), 1e-9),
+    angles: cornerIndices.map((index) => (cornerAngle(loop, index, 5) * 180) / Math.PI),
+    corners: cornerIndices.length,
+    edgesStraight: loopEdgesStraight(loop, cornerIndices, diag),
+    cornersRight,
+    totalTurn,
+    maxScore: Math.max(...scores),
+    loop,
+    cornerIndices,
+  };
+}
+
+/** A five-corner loop with even edges and blunt angles: a drawn pentagon. */
+function pentagonLike(loop: PagePoint[], corners: number[]): boolean {
+  const points = corners.map((index) => loop[index]);
+  const lengths: number[] = [];
+  for (let i = 0; i < points.length; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % points.length];
+    lengths.push(Math.hypot(b[0] - a[0], b[1] - a[1]));
+  }
+  const shortest = Math.min(...lengths);
+  const longest = Math.max(...lengths);
+  // One tiny edge means one corner was split in two, not a fifth side.
+  if (shortest < 0.3 * longest) return false;
+  for (const index of corners) {
+    const angle = cornerAngle(loop, index, 5);
+    if (angle < (85 * Math.PI) / 180 || angle > (135 * Math.PI) / 180) return false;
+  }
+  return true;
+}
+
+/** A square or a rectangle for the given box and aspect ratio. */
+function boxShape(aspect: number): ShapeKind {
+  return aspect >= 0.82 && aspect <= 1.22 ? "square" : "rectangle";
+}
+
+/** Debug view of the recognizer's measurements, used by the self-test. */
+export function debugStroke(points: PagePoint[]): Omit<LoopFeatures, "loop"> | null {
+  const features = loopFeatures(points);
+  if (!features) return null;
+  const { loop, ...rest } = features;
+  return rest;
+}
+
+/**
+ * Hold-to-convert recognizer: turns a rough freehand loop into a square,
+ * rectangle, circle, ellipse, triangle, pentagon or cloud, and a rough open
+ * gesture into a line or an arrow. Everything is judged against the gesture's
+ * own bounding box, so zoom, page size and stroke length do not matter, and a
+ * scribble fails every test and stays freehand.
  */
 export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
   const pts: PagePoint[] = [];
@@ -1034,18 +1569,24 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
   }
-  const w = maxX - minX;
-  const h = maxY - minY;
-  const diag = Math.hypot(w, h);
+  const diag = Math.hypot(maxX - minX, maxY - minY);
   if (diag < 0.03) return null;
 
   let pathLength = 0;
   for (let i = 1; i < pts.length; i++) {
     pathLength += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
   }
+
   const from = pts[0];
   const last = pts[pts.length - 1];
-  const closed = Math.hypot(last[0] - from[0], last[1] - from[1]) <= 0.22 * diag;
+  const gap = Math.hypot(last[0] - from[0], last[1] - from[1]);
+  // A sketch may stop short of its own starting point; a C or a scribble keeps
+  // a much bigger share of the path open.
+  const closed = gap <= Math.min(0.2 * pathLength, 0.5 * diag);
+  // One outline never walks much further than its own diagonal; a scribble
+  // covers the same ground several times. A bumpy cloud is naturally longer
+  // than a plain loop, so the closed branch gets more room.
+  if (pathLength > (closed ? 5.8 : 3.7) * diag) return null;
 
   if (!closed) {
     // The farthest point is the tip of a line or the point of an arrow.
@@ -1068,7 +1609,7 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
         pointSegmentDistance(pts[i][0], pts[i][1], from[0], from[1], tip[0], tip[1]),
       );
     }
-    const straight = tipDistance > 0.6 * diag && maxDev <= 0.08 * diag;
+    const straight = tipDistance > 0.6 * diag && maxDev <= 0.09 * diag;
     if (!straight) return null;
     if (tipIndex > 1 && tipIndex < pts.length - 3) {
       const backX = last[0] - tip[0];
@@ -1087,34 +1628,77 @@ export function recognizeStroke(points: PagePoint[]): RecognizedShape | null {
     return { kind: "line", from, to: last };
   }
 
-  // Closed gesture: a rectangle, or an ellipse/circle.
-  // On a rectangle every point sits on the bounding box, so the larger of the
-  // two normalised offsets is 1. On a circle or ellipse the radius is 1
-  // instead, which is what separates the two families.
-  const cx = (minX + maxX) / 2;
-  const cy = (minY + maxY) / 2;
-  const rx = Math.max(w / 2, 1e-6);
-  const ry = Math.max(h / 2, 1e-6);
-  let squareHits = 0;
-  const radii: number[] = [];
-  for (const [x, y] of pts) {
-    const ux = Math.abs(x - cx) / rx;
-    const uy = Math.abs(y - cy) / ry;
-    if (Math.abs(Math.max(ux, uy) - 1) <= 0.14) squareHits++;
-    radii.push(Math.hypot(ux, uy));
-  }
-  if (squareHits / pts.length >= 0.85 && w > 0.2 * diag && h > 0.2 * diag) {
-    return { kind: "rectangle", from: [minX, minY], to: [maxX, maxY] };
-  }
-  const mean = radii.reduce((sum, value) => sum + value, 0) / radii.length;
-  const variance =
-    radii.reduce((sum, value) => sum + (value - mean) ** 2, 0) / radii.length;
-  const spread = Math.sqrt(variance) / Math.max(mean, 1e-6);
-  if (spread <= 0.2) {
-    if (Math.abs(w - h) <= 0.28 * Math.max(w, h)) {
-      return { kind: "circle", from: [cx, cy], to: [cx + rx, cy] };
+  const f = loopFeatures(pts);
+  if (!f) return null;
+  const box = { from: [f.minX, f.minY] as PagePoint, to: [f.maxX, f.maxY] as PagePoint };
+  // More than one round of the loop means the gesture crossed its own outline.
+  if (Math.abs(f.totalTurn) > Math.PI * 2.5) return null;
+
+  if (f.edgesStraight) {
+    let corners = f.cornerIndices;
+    if (corners.length > 5) corners = mergeCloseCorners(f.loop, corners, 14);
+    if (corners.length === 4 && !f.cornersRight) {
+      const angles = corners.map((index) => cornerAngle(f.loop, index, 6));
+      const flattest = angles.indexOf(Math.max(...angles));
+      if (angles[flattest] > (140 * Math.PI) / 180) {
+        const reduced = corners.filter((_, i) => i !== flattest);
+        corners = loopEdgesStraight(f.loop, reduced, f.diag) ? reduced : corners;
+      }
+      if (corners.length === 4) {
+        const merged = mergeCloseCorners(f.loop, corners, 14);
+        if (merged.length === 3 && loopEdgesStraight(f.loop, merged, f.diag)) corners = merged;
+      }
     }
-    return { kind: "ellipse", from: [minX, minY], to: [maxX, maxY] };
+    if (corners.length === 3) {
+      // The flattest edge is the base; the third corner is the apex, and its
+      // side of the base tells which way the sketch pointed.
+      const cornerPoints = corners.map((index) => f.loop[index]);
+      let base: [number, number] = [0, 1];
+      let flatness = Infinity;
+      for (const edge of [
+        [0, 1],
+        [1, 2],
+        [2, 0],
+      ] as [number, number][]) {
+        const dy = Math.abs(cornerPoints[edge[0]][1] - cornerPoints[edge[1]][1]);
+        if (dy < flatness) {
+          flatness = dy;
+          base = edge;
+        }
+      }
+      const apex = 3 - base[0] - base[1];
+      const baseY = (cornerPoints[base[0]][1] + cornerPoints[base[1]][1]) / 2;
+      return cornerPoints[apex][1] > baseY
+        ? { kind: "triangle", from: [f.minX, f.maxY], to: [f.maxX, f.minY] }
+        : { kind: "triangle", from: [f.minX, f.minY], to: [f.maxX, f.maxY] };
+    }
+    if (corners.length === 4 && f.cornersRight) return { kind: boxShape(f.aspect), ...box };
+    if (corners.length === 5 && pentagonLike(f.loop, corners)) {
+      return { kind: "pentagon", ...box };
+    }
+  }
+
+  // A box sketched fast has rounded corners, so the corner count can miss;
+  // every sample sitting on the bounding box is still decisive.
+  if (f.boxFrac >= 0.78 && f.w > 0.22 * f.diag && f.h > 0.22 * f.diag) {
+    return { kind: boxShape(f.aspect), ...box };
+  }
+
+  // Round family: a hand-drawn circle wobbles but has no real lobes, a cloud
+  // is nothing but lobes.
+  if (f.convexity <= 0.96 && f.bumps >= 4 && f.bumps <= 14) {
+    return { kind: "cloud", ...box };
+  }
+  const roundish = f.relief <= 0.55;
+  if (roundish && (f.bumps <= 3 || f.prominence <= 0.17)) {
+    if (f.aspect <= 1.25 && f.aspect >= 0.8) {
+      const radius = (f.rx + f.ry) / 2;
+      return { kind: "circle", from: [f.cx, f.cy], to: [f.cx + radius, f.cy] };
+    }
+    return { kind: "ellipse", ...box };
+  }
+  if (f.bumps >= 4 && f.bumps <= 14 && f.prominence <= 0.85) {
+    return { kind: "cloud", ...box };
   }
   return null;
 }
