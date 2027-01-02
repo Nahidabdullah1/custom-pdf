@@ -6,8 +6,15 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import type { AnnotationTool, PenOptions } from "./ink";
-import { PEN_COLORS, PEN_SIZE_MAX, PEN_SIZE_MIN } from "./ink";
+import type { AnnotationTool, HighlightOptions, PenOptions } from "./ink";
+import {
+  HIGHLIGHT_COLORS,
+  HIGHLIGHT_SIZE_MAX,
+  HIGHLIGHT_SIZE_MIN,
+  PEN_COLORS,
+  PEN_SIZE_MAX,
+  PEN_SIZE_MIN,
+} from "./ink";
 
 // The floating annotation pill remembers where it was left and whether it is
 // horizontal or vertical. Stored in localStorage so it survives a restart.
@@ -111,6 +118,12 @@ type InkPillProps = {
   /** Pen options popover, owned by the viewer so Esc can close it first. */
   penOpen: boolean;
   onPenOpenChange: (open: boolean) => void;
+  /** Highlighter colour and size used by the next stroke. */
+  highlightOptions: HighlightOptions;
+  onHighlightOptionsChange: (patch: Partial<HighlightOptions>) => void;
+  /** Highlighter options popover, owned by the viewer like the pen one. */
+  highlightOpen: boolean;
+  onHighlightOpenChange: (open: boolean) => void;
   onDragChange?: (dragging: boolean, pointer?: { x: number; y: number }) => void;
   onSelectTool: (tool: AnnotationTool) => void;
   onExpand: () => void;
@@ -226,6 +239,10 @@ export function InkPill({
   onPenOptionsChange,
   penOpen,
   onPenOpenChange,
+  highlightOptions,
+  onHighlightOptionsChange,
+  highlightOpen,
+  onHighlightOpenChange,
   onDragChange,
   onSelectTool,
   onExpand,
@@ -255,6 +272,9 @@ export function InkPill({
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const penButtonRef = useRef<HTMLSpanElement | null>(null);
   const [penPos, setPenPos] = useState<{ left: number; top: number } | null>(null);
+  const hlPopoverRef = useRef<HTMLDivElement | null>(null);
+  const hlButtonRef = useRef<HTMLSpanElement | null>(null);
+  const [hlPos, setHlPos] = useState<{ left: number; top: number } | null>(null);
   const onDragChangeRef = useRef(onDragChange);
   onDragChangeRef.current = onDragChange;
 
@@ -275,6 +295,9 @@ export function InkPill({
   // Live pen-size preview: the dot grows with the slider, 3..18 CSS px.
   const dotSize =
     3 + ((penOptions.size - PEN_SIZE_MIN) / (PEN_SIZE_MAX - PEN_SIZE_MIN)) * 15;
+  // Live highlighter-size preview: a short bar 8..30 CSS px tall.
+  const hlPreview =
+    8 + ((highlightOptions.size - HIGHLIGHT_SIZE_MIN) / (HIGHLIGHT_SIZE_MAX - HIGHLIGHT_SIZE_MIN)) * 22;
 
   // The pill follows the top bar. While it is flush against the bar, hiding
   // the toolbar (normal window) or the whole chrome (fullscreen) lifts it by
@@ -467,6 +490,43 @@ export function InkPill({
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [penOpen, onPenOpenChange]);
 
+  // Highlighter options popover: same measured placement as the pen one.
+  useLayoutEffect(() => {
+    if (!highlightOpen) return;
+    const pill = pillRef.current;
+    const pop = hlPopoverRef.current;
+    if (!pill || !pop) return;
+    const pr = pill.getBoundingClientRect();
+    const pw = pop.offsetWidth || 196;
+    const ph = pop.offsetHeight || 150;
+    const gap = 8;
+    const edge = 8;
+    let left = vertical ? pr.right + gap : pr.left;
+    let top = vertical ? pr.top : pr.bottom + gap;
+    if (left + pw > window.innerWidth - edge) {
+      left = vertical ? pr.left - pw - gap : window.innerWidth - pw - edge;
+    }
+    if (left < edge) left = edge;
+    if (top + ph > window.innerHeight - edge) {
+      top = pr.top - ph - gap;
+    }
+    if (top < edge) top = edge;
+    setHlPos({ left: left - pr.left, top: top - pr.top });
+  }, [highlightOpen, vertical, resizeTick, pos, shownTop]);
+
+  useEffect(() => {
+    if (!highlightOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (hlPopoverRef.current?.contains(target)) return;
+      if (hlButtonRef.current?.contains(target)) return;
+      onHighlightOpenChange(false);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [highlightOpen, onHighlightOpenChange]);
+
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (dragRef.current || !posRef.current) return;
@@ -581,43 +641,28 @@ export function InkPill({
           className="ink-pill-btn"
           aria-label="Pen"
           aria-pressed={tool === "pen"}
-          data-tooltip="Pen"
+          data-tooltip="Pen · Double-click for options"
           onClick={() => onSelectTool("pen")}
           onDoubleClick={() => onPenOpenChange(!penOpen)}
         >
           <PenIcon color={penOptions.color} />
         </button>
+        <span className="ink-pill-corner" aria-hidden="true" />
+      </span>
+      <span className="ink-pill-pen" ref={hlButtonRef}>
         <button
           type="button"
-          className="ink-pill-tick"
-          aria-label="Pen options"
-          title="Pen options"
-          aria-expanded={penOpen}
-          onClick={(e) => {
-            e.stopPropagation();
-            onPenOpenChange(!penOpen);
-          }}
+          className="ink-pill-btn"
+          aria-label="Highlighter"
+          aria-pressed={tool === "highlighter"}
+          data-tooltip="Highlighter · Double-click for options"
+          onClick={() => onSelectTool("highlighter")}
+          onDoubleClick={() => onHighlightOpenChange(!highlightOpen)}
         >
-          <svg viewBox="0 0 8 8" width="8" height="8" aria-hidden="true">
-            <path
-              d="M1 2.5L4 6l3-3.5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="1.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
+          <HighlighterIcon />
         </button>
+        <span className="ink-pill-corner" aria-hidden="true" />
       </span>
-      {renderButton(
-        "highlighter",
-        "Highlighter",
-        "Highlighter",
-        tool === "highlighter",
-        () => onSelectTool("highlighter"),
-        <HighlighterIcon />,
-      )}
       <span className="ink-pill-sep" aria-hidden="true" />
       {renderButton("undo", "Undo", "Undo last stroke", undefined, onUndo, <UndoIcon />)}
       {renderButton("clear", "Clear", "Clear all strokes", undefined, onClear, <ClearIcon />)}
@@ -714,6 +759,57 @@ export function InkPill({
                 width: `${dotSize}px`,
                 height: `${dotSize}px`,
                 backgroundColor: penOptions.color,
+              }}
+            />
+          </div>
+        </div>
+      )}
+      {highlightOpen && (
+        <div
+          ref={hlPopoverRef}
+          className={`ink-pen-popover${vertical ? " ink-pen-popover--vertical" : ""}`}
+          role="dialog"
+          aria-label="Highlighter options"
+          style={{
+            left: `${hlPos?.left ?? 0}px`,
+            top: `${hlPos?.top ?? 0}px`,
+            visibility: hlPos ? "visible" : "hidden",
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="ink-pen-swatches" role="group" aria-label="Highlighter colour">
+            {HIGHLIGHT_COLORS.map((entry) => (
+              <button
+                key={entry.value}
+                type="button"
+                className="ink-pen-swatch"
+                title={entry.name}
+                aria-label={entry.name}
+                aria-pressed={highlightOptions.color === entry.value}
+                style={{ backgroundColor: entry.value }}
+                onClick={() => onHighlightOptionsChange({ color: entry.value })}
+              />
+            ))}
+          </div>
+          <div className="ink-pen-size">
+            <input
+              className="ink-hl-range"
+              type="range"
+              min={HIGHLIGHT_SIZE_MIN}
+              max={HIGHLIGHT_SIZE_MAX}
+              step={1}
+              value={highlightOptions.size}
+              aria-label="Highlighter size"
+              onChange={(e) =>
+                onHighlightOptionsChange({ size: Number(e.target.value) })
+              }
+            />
+            <span
+              className="ink-hl-preview"
+              aria-hidden="true"
+              style={{
+                height: `${hlPreview}px`,
+                backgroundColor: highlightOptions.color,
               }}
             />
           </div>

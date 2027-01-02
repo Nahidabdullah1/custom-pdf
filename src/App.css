@@ -621,6 +621,16 @@ body {
   -webkit-user-drag: element;
 }
 
+/* Text-snapped highlighter marks: pastel boxes multiplied with the page so the
+   black text underneath stays black, and below the ink layers. */
+.text-mark {
+  position: absolute;
+  border-radius: 1px;
+  pointer-events: none;
+  mix-blend-mode: multiply;
+  z-index: 1;
+}
+
 .text-layer {
   position: absolute;
   inset: 0;
@@ -834,6 +844,25 @@ body {
   align-items: center;
 }
 
+/* Tiny corner triangle hinting that double-click opens tool options. It sits
+   inside the button so the icon never leaves the pill in either orientation. */
+.ink-pill-corner {
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 0;
+  height: 0;
+  border-left: 4px solid transparent;
+  border-bottom: 4px solid currentColor;
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.ink-pill--vertical .ink-pill-corner {
+  right: 3px;
+  bottom: 3px;
+}
+
 .ink-pill-tick {
   box-sizing: border-box;
   display: grid;
@@ -858,6 +887,64 @@ body {
 .ink-pill--vertical .ink-pill-tick {
   width: 28px;
   height: 13px;
+}
+
+/* Select-to-highlight colour popup: floats beside the selection or an existing
+   text highlight. Fixed, so page scrolling never moves it with the text. */
+.text-mark-popup {
+  position: fixed;
+  z-index: 80;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 1px solid var(--pill-border);
+  border-radius: 11px;
+  background-color: var(--pill-bg);
+  color: var(--pill-fg);
+  box-shadow: var(--pill-shadow);
+  backdrop-filter: blur(8px);
+  cursor: default;
+  user-select: none;
+}
+
+.text-mark-swatch {
+  box-sizing: border-box;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.text-mark-swatch:hover {
+  transform: scale(1.12);
+}
+
+.text-mark-swatch[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px #6cb6ff;
+}
+
+.text-mark-remove {
+  box-sizing: border-box;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--pill-border);
+  border-radius: 50%;
+  background: transparent;
+  color: var(--pill-fg);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.text-mark-remove:hover {
+  background-color: var(--pill-hover);
 }
 
 /* Compact pen options card, parked beside the pill and flipped to stay on
@@ -941,6 +1028,22 @@ body {
   min-width: 0;
   accent-color: #6cb6ff;
   cursor: pointer;
+}
+
+.ink-hl-range {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: #6cb6ff;
+  cursor: pointer;
+}
+
+.ink-hl-preview {
+  flex: 0 0 auto;
+  width: 34px;
+  border-radius: 3px;
+  opacity: 0.75;
+  box-shadow: 0 0 0 1px rgba(120, 120, 120, 0.4);
+  mix-blend-mode: multiply;
 }
 
 .ink-pen-dot {

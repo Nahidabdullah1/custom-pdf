@@ -3,10 +3,15 @@
 // restart.
 
 import {
+  DEFAULT_HIGHLIGHT_OPTIONS,
   DEFAULT_PEN_OPTIONS,
+  HIGHLIGHT_COLORS,
+  HIGHLIGHT_SIZE_MAX,
+  HIGHLIGHT_SIZE_MIN,
   PEN_COLORS,
   PEN_SIZE_MAX,
   PEN_SIZE_MIN,
+  type HighlightOptions,
   type PenOptions,
   type PenType,
 } from "./ink";
@@ -143,6 +148,38 @@ export function loadPenOptions(): PenOptions {
 export function savePenOptions(options: PenOptions): void {
   try {
     window.localStorage.setItem(PEN_OPTIONS_KEY, JSON.stringify(options));
+  } catch {
+    // Storage unavailable: the choice still applies to this session.
+  }
+}
+
+// Highlighter colour and size are shared by every tab and survive a restart.
+const HIGHLIGHT_OPTIONS_KEY = "cpdf.highlightOptions";
+
+export function loadHighlightOptions(): HighlightOptions {
+  try {
+    const raw = window.localStorage.getItem(HIGHLIGHT_OPTIONS_KEY);
+    if (!raw) return { ...DEFAULT_HIGHLIGHT_OPTIONS };
+    const parsed = JSON.parse(raw) as Partial<HighlightOptions>;
+    const color =
+      typeof parsed.color === "string" && HIGHLIGHT_COLORS.some((c) => c.value === parsed.color)
+        ? parsed.color
+        : DEFAULT_HIGHLIGHT_OPTIONS.color;
+    const size = Number(parsed.size);
+    return {
+      color,
+      size: Number.isFinite(size)
+        ? Math.min(HIGHLIGHT_SIZE_MAX, Math.max(HIGHLIGHT_SIZE_MIN, size))
+        : DEFAULT_HIGHLIGHT_OPTIONS.size,
+    };
+  } catch {
+    return { ...DEFAULT_HIGHLIGHT_OPTIONS };
+  }
+}
+
+export function saveHighlightOptions(options: HighlightOptions): void {
+  try {
+    window.localStorage.setItem(HIGHLIGHT_OPTIONS_KEY, JSON.stringify(options));
   } catch {
     // Storage unavailable: the choice still applies to this session.
   }

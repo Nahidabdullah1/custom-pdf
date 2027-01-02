@@ -11,6 +11,7 @@ import {
 import {
   INK_COLOR,
   buildPenPath,
+  type HighlightOptions,
   type PenOptions,
   clearCanvas,
   compositeHighlight,
@@ -70,6 +71,15 @@ type SelectionDrag = { mode: "char" | "word" | "sentence" };
 
 type StrokeRun = { tool: Tool; strokes: Stroke[] };
 
+/** A text-snapped highlight: pastel boxes over the selected text. */
+export type TextMark = {
+  id: number;
+  page: number;
+  /** Normalized [x, y, width, height] boxes on that page. */
+  rects: [number, number, number, number][];
+  color: string;
+};
+
 type PageViewProps = {
   pageIndex: number;
   info: PageInfo;
@@ -105,6 +115,11 @@ type PageViewProps = {
   tool: Tool;
   /** Pen type, colour and size used by new strokes. */
   penOptions: PenOptions;
+  /** Highlighter colour and size used by new strokes. */
+  highlightOptions: HighlightOptions;
+  /** Text-snapped highlights for this page, drawn under the text. */
+  textMarks?: TextMark[];
+  onTextMarkClick?: (mark: TextMark, clientX: number, clientY: number) => void;
   inkEnabled: boolean;
   inkVersion: number;
   strokesByPageRef: RefLike<Map<number, Stroke[]>>;
@@ -151,6 +166,9 @@ function PageViewComponent({
   selectionText,
   tool,
   penOptions,
+  highlightOptions,
+  textMarks,
+  onTextMarkClick,
   inkEnabled,
   inkVersion,
   strokesByPageRef,
@@ -251,7 +269,15 @@ function PageViewComponent({
             ctx.fill(path);
           }
         } else if (scratchCtx) {
-          compositeHighlight(ctx, scratch, scratchCtx, stroke.points, width);
+          compositeHighlight(
+            ctx,
+            scratch,
+            scratchCtx,
+            stroke.points,
+            width,
+            stroke.color,
+            stroke.size,
+          );
         }
       }
     }
@@ -278,7 +304,15 @@ function PageViewComponent({
       const scratch = scratchCanvasRef.current;
       const scratchCtx = scratchCtxRef.current;
       if (!scratch || !scratchCtx) return;
-      compositeHighlight(ctx, scratch, scratchCtx, stroke.points, width);
+      compositeHighlight(
+        ctx,
+        scratch,
+        scratchCtx,
+        stroke.points,
+        width,
+        stroke.color,
+        stroke.size,
+      );
     }
   }, []);
 
@@ -665,6 +699,26 @@ function PageViewComponent({
       return;
     }
     const point = pagePointFrom(e);
+    const mark =
+      point && textMarks
+        ? textMarks.find(
+            (item) =>
+              item.page === pageIndex &&
+              item.rects.some(
+                ([rx, ry, rw, rh]) =>
+                  point[0] >= rx &&
+                  point[0] <= rx + rw &&
+                  point[1] >= ry &&
+                  point[1] <= ry + rh,
+              ),
+          ) ?? null
+        : null;
+    if (mark) {
+      resetClickSequence();
+      suppressHighlightClickRef.current = true;
+      onTextMarkClick?.(mark, e.clientX, e.clientY);
+      return;
+    }
     const link = point ? linkAt(point[0], point[1]) : null;
     // Links only open with Ctrl held; a plain click never follows a link.
     if ((e.ctrlKey || e.metaKey) && link) {
@@ -777,7 +831,7 @@ function PageViewComponent({
       points: [pointFromEvent(e, mapping)],
       ...(tool === "pen"
         ? { penType: penOptions.type, color: penOptions.color, size: penOptions.size }
-        : {}),
+        : { color: highlightOptions.color, size: highlightOptions.size }),
     };
     drawingRef.current = true;
     try {
@@ -923,6 +977,24 @@ function PageViewComponent({
             )}
           </div>
         )}
+        {textMarks
+          ?.filter((mark) => mark.page === pageIndex)
+          .map((mark) =>
+            mark.rects.map((rect, index) => (
+              <div
+                key={`${mark.id}-${index}`}
+                className="text-mark"
+                aria-hidden="true"
+                style={{
+                  left: `${rect[0] * 100}%`,
+                  top: `${rect[1] * 100}%`,
+                  width: `${rect[2] * 100}%`,
+                  height: `${rect[3] * 100}%`,
+                  backgroundColor: mark.color,
+                }}
+              />
+            )),
+          )}
         {mountCanvas &&
           runs.map((run, index) => (
             <canvas

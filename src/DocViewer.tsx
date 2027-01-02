@@ -18,6 +18,7 @@ import type {
   PageRegion,
   PdfInfo,
   RenderedPage,
+  TextMark,
 } from "./PageView";
 import {
   compareTextPoints,
@@ -31,14 +32,23 @@ import {
   type TextSelection,
 } from "./textLayout";
 import {
+  HIGHLIGHT_COLORS,
   mappingFor,
   type AnnotationTool,
+  type HighlightOptions,
   type PenOptions,
   type Stroke,
   type Tool,
 } from "./ink";
 import { InkPill } from "./InkPill";
-import { loadPenOptions, readLastPage, savePenOptions, writeLastPage } from "./settings";
+import {
+  loadHighlightOptions,
+  loadPenOptions,
+  readLastPage,
+  saveHighlightOptions,
+  savePenOptions,
+  writeLastPage,
+} from "./settings";
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
@@ -520,6 +530,11 @@ function DocViewerComponent({
   const [penOpen, setPenOpen] = useState(false);
   const penOpenRef = useRef(false);
   penOpenRef.current = penOpen;
+  const [highlightOptions, setHighlightOptions] =
+    useState<HighlightOptions>(loadHighlightOptions);
+  const [highlightOpen, setHighlightOpen] = useState(false);
+  const highlightOpenRef = useRef(false);
+  highlightOpenRef.current = highlightOpen;
   const tool: Tool = activeTool === "highlighter" ? "highlighter" : "pen";
   const inkEnabled = activeTool !== "read";
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
@@ -1631,6 +1646,121 @@ function DocViewerComponent({
     setSelection(null);
   }, [stopAutoScroll]);
 
+  // ---- Text-snapped highlights and their floating colour popup ------------
+  const [textMarks, setTextMarks] = useState<TextMark[]>([]);
+  const [markPopup, setMarkPopup] = useState<{
+    /** Mark group being recoloured, or null for a fresh selection. */
+    id: number | null;
+    color: string;
+    x: number;
+    y: number;
+    boxes: { page: number; rects: [number, number, number, number][] }[];
+  } | null>(null);
+  const markPopupRef = useRef(markPopup);
+  markPopupRef.current = markPopup;
+  const markIdRef = useRef(1);
+
+  const openSelectionPopup = useCallback(() => {
+    if (inkEnabledRef.current || !selectionRef.current) return;
+    const panel = document.querySelector(".tab-panel--active");
+    if (!panel) return;
+    const byPage = new Map<number, [number, number, number, number][]>();
+    let last: DOMRect | null = null;
+    for (const box of panel.querySelectorAll<HTMLElement>(".text-selection")) {
+      const frame = box.closest<HTMLElement>(".page-frame[data-page-index]");
+      const page = frame ? Number(frame.dataset.pageIndex) : NaN;
+      if (!frame || Number.isNaN(page)) continue;
+      const left = parseFloat(box.style.left);
+      const top = parseFloat(box.style.top);
+      const width = parseFloat(box.style.width);
+      const height = parseFloat(box.style.height);
+      if (![left, top, width, height].every(Number.isFinite)) continue;
+      const list = byPage.get(page);
+      const rect: [number, number, number, number] = [
+        left / 100,
+        top / 100,
+        width / 100,
+        height / 100,
+      ];
+      if (list) list.push(rect);
+      else byPage.set(page, [rect]);
+      const rectNow = box.getBoundingClientRect();
+      if (!last || rectNow.bottom > last.bottom || rectNow.right > last.right) {
+        last = rectNow;
+      }
+    }
+    if (byPage.size === 0) return;
+    const anchor = last;
+    const popW = 196;
+    const x = anchor
+      ? Math.max(8, Math.min(anchor.right + 10, window.innerWidth - popW - 8))
+      : 8;
+    const y = anchor
+      ? Math.max(8, Math.min(anchor.top - 6, window.innerHeight - 64))
+      : 8;
+    setMarkPopup({
+      id: null,
+      color: HIGHLIGHT_COLORS[0].value,
+      x,
+      y,
+      boxes: [...byPage].map(([page, rects]) => ({ page, rects })),
+    });
+  }, []);
+
+  const applyMarkColor = useCallback(
+    (color: string) => {
+      const popup = markPopupRef.current;
+      if (!popup) return;
+      if (popup.id !== null) {
+        setTextMarks((list) =>
+          list.map((mark) => (mark.id === popup.id ? { ...mark, color } : mark)),
+        );
+      } else {
+        const id = markIdRef.current++;
+        setTextMarks((list) => [
+          ...list,
+          ...popup.boxes.map((box) => ({
+            id,
+            page: box.page,
+            rects: box.rects,
+            color,
+          })),
+        ]);
+        clearSelection();
+      }
+      setMarkPopup(null);
+    },
+    [clearSelection],
+  );
+
+  const removeMark = useCallback(() => {
+    const popup = markPopupRef.current;
+    if (!popup || popup.id === null) return;
+    setTextMarks((list) => list.filter((mark) => mark.id !== popup.id));
+    setMarkPopup(null);
+  }, []);
+
+  const showExistingMarkPopup = useCallback(
+    (mark: TextMark, clientX: number, clientY: number) => {
+      const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - 204));
+      const y = Math.max(8, Math.min(clientY + 14, window.innerHeight - 64));
+      setMarkPopup({ id: mark.id, color: mark.color, x, y, boxes: [] });
+    },
+    [],
+  );
+
+  // A popup is dismissed by pressing anywhere outside it.
+  useEffect(() => {
+    if (!markPopup) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (target?.closest(".text-mark-popup")) return;
+      setMarkPopup(null);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [markPopup]);
+
   /**
    * Resolve the character or word/sentence block under a viewport point on any
    * live page, so a drag can continue across page boundaries and gaps.
@@ -1842,7 +1972,9 @@ function DocViewerComponent({
   const endTextSelectionDrag = useCallback(() => {
     stopAutoScroll();
     textDragRef.current = null;
-  }, [stopAutoScroll]);
+    // Let the selection boxes paint, then offer the colour popup beside them.
+    window.setTimeout(() => openSelectionPopup(), 0);
+  }, [stopAutoScroll, openSelectionPopup]);
 
   const extendSelectionTo = useCallback(
     (page: number, index: number) => {
@@ -1885,6 +2017,9 @@ function DocViewerComponent({
   useEffect(() => {
     savePenOptions(penOptions);
   }, [penOptions]);
+  useEffect(() => {
+    saveHighlightOptions(highlightOptions);
+  }, [highlightOptions]);
 
   // The window needs the active tab's tool to time the F11 hover reveal
   // (drawing tools wait longer than Read-only).
@@ -1900,6 +2035,7 @@ function DocViewerComponent({
       if (drawingRef.current) return;
       if (next !== "read") clearSelection();
       if (next !== "pen") setPenOpen(false);
+      if (next !== "highlighter") setHighlightOpen(false);
       inkEnabledRef.current = next !== "read";
       setActiveTool(next);
       setPillCollapsed(next === "read");
@@ -3200,10 +3336,21 @@ function DocViewerComponent({
       if (!activeRef.current) return;
       // Presentation mode owns the keyboard while it is on.
       if (presentingRef.current) return;
-      // The pen options popover takes the first Esc, in fullscreen too.
+      // The select-to-highlight popup takes the first Esc, anywhere.
+      if (e.key === "Escape" && markPopupRef.current) {
+        e.preventDefault();
+        setMarkPopup(null);
+        return;
+      }
+      // The pen options popover takes the next Esc, in fullscreen too.
       if (e.key === "Escape" && penOpenRef.current) {
         e.preventDefault();
         setPenOpen(false);
+        return;
+      }
+      if (e.key === "Escape" && highlightOpenRef.current) {
+        e.preventDefault();
+        setHighlightOpen(false);
         return;
       }
       if (
@@ -3887,12 +4034,52 @@ function DocViewerComponent({
         onPenOptionsChange={(patch) =>
           setPenOptions((current) => ({ ...current, ...patch }))
         }
+        highlightOptions={highlightOptions}
+        highlightOpen={highlightOpen}
+        onHighlightOpenChange={setHighlightOpen}
+        onHighlightOptionsChange={(patch) =>
+          setHighlightOptions((current) => ({ ...current, ...patch }))
+        }
         onDragChange={onPillDragChange}
         onSelectTool={applyTool}
         onExpand={() => setPillCollapsed(false)}
         onUndo={handleUndo}
         onClear={handleClear}
       />
+
+      {markPopup && (
+        <div
+          className="text-mark-popup"
+          role="dialog"
+          aria-label="Highlight colour"
+          style={{ left: `${markPopup.x}px`, top: `${markPopup.y}px` }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          {HIGHLIGHT_COLORS.map((entry) => (
+            <button
+              key={entry.value}
+              type="button"
+              className="text-mark-swatch"
+              title={entry.name}
+              aria-label={entry.name}
+              aria-pressed={markPopup.color === entry.value}
+              style={{ backgroundColor: entry.value }}
+              onClick={() => applyMarkColor(entry.value)}
+            />
+          ))}
+          {markPopup.id !== null && (
+            <button
+              type="button"
+              className="text-mark-remove"
+              aria-label="Remove highlight"
+              title="Remove highlight"
+              onClick={removeMark}
+            >
+              ×
+            </button>
+          )}
+        </div>
+      )}
 
       <span className="ink-status">
         {inkEnabled ? "Drawing: on · Esc" : "Drawing: off · Esc"}
@@ -3976,6 +4163,9 @@ function DocViewerComponent({
                     onOpenLink={handleOpenLink}
                     tool={tool}
                     penOptions={penOptions}
+                    highlightOptions={highlightOptions}
+                    textMarks={textMarks}
+                    onTextMarkClick={showExistingMarkPopup}
                     inkEnabled={inkEnabled}
                     inkVersion={inkVersion}
                     strokesByPageRef={strokesByPageRef}

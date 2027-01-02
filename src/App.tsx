@@ -398,6 +398,9 @@ function App() {
     (e: ReactPointerEvent<HTMLElement>) => {
       if (!fullscreenRef.current || presentingTabIdRef.current !== null) return;
       if (pillDragRef.current) return;
+      // The floating pill hangs below the 96px hide line; reaching for it must
+      // not hide the revealed bars.
+      if ((e.target as HTMLElement | null)?.closest?.(".ink-pill")) return;
       const y = e.clientY;
       if (y > CHROME_REVEAL_TOP_PX) {
         cancelChromeReveal();

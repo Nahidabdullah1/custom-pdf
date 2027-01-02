@@ -1685,3 +1685,77 @@
   - Handover: light theme, Reference 3.pdf on page 20/1166 at Fit page,
     windowed, Read-only, no selection, drawing off, pen options reset to the
     default black ballpoint size 3.2, pill back at its default spot.
+## Step 23 - Highlighter options, select-to-highlight popup, pen tick fix (2027-01-02)
+
+- Pen tick removed (`src/InkPill.tsx`, `src/App.css`):
+  - The separate tick button beside Pen is gone. Single click selects Pen,
+    double-click opens the pen options. A small triangle inside the Pen button
+    corner hints at the options, and the Pen icon stays fully inside the pill in
+    both orientations (checked from element rects: icon left/right inside the
+    button, 0 tick buttons, 2 corner hints for Pen/Highlighter).
+  - Highlighter works the same way: single click selects it, double-click opens
+    its own options popover, corner triangle included.
+- Highlighter options (`src/ink.ts`, `src/settings.ts`, `src/InkPill.tsx`,
+  `src/PageView.tsx`, `src/DocViewer.tsx`):
+  - Five pastel colours (yellow #ffe000, green #8ff0a4, pink #ffadd2, orange
+    #ffc078, cyan #8ce5f0) and a size slider 8-48 with a live bar preview.
+    Choices are stored under `cpdf.highlightOptions` and survive a reload.
+  - New highlighter strokes carry `color` and `size`; older strokes without
+    them still draw yellow at 18. The popover flips beside the pill like the
+    pen one and Esc closes it first.
+  - Freehand smoothing: the chisel ribbon now resamples the stroke at ~2px,
+    applies a two-pass three-point smoothing, and fills a round disc at every
+    sample point in the flattening buffer, so slow strokes lose their jagged
+    corners and fast turns cannot open a notch. Multiply and drawing-order
+    layer rules are unchanged.
+- Select-to-highlight popup (`src/DocViewer.tsx`, `src/PageView.tsx`,
+  `src/App.css`):
+  - Releasing a text selection in Read-only shows a small floating card with
+    the five pastel circles beside the selection. One click adds text-snapped
+    highlight boxes over exactly the selected boxes (one record per page, so a
+    cross-page selection produces a mark on every page it touches), closes the
+    card and clears the selection.
+  - Marks are pastel boxes with `mix-blend-mode: multiply` on a layer under the
+    ink, so black text stays black. Clicking an existing mark opens the same
+    card with a remove button; a colour click recolours that mark group.
+  - Outside click or Esc dismisses the card without highlighting. The card is
+    clamped on screen. Marks are per-session (not saved to disk; only the
+    highlighter options are remembered).
+- Fullscreen pill (`src/App.tsx`):
+  - The "hide chrome below 96px" rule now ignores pointer moves whose target is
+    inside `.ink-pill`, so reaching for the floating pill no longer hides the
+    revealed top bars.
+- Test (CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, human
+  pacing, no GUI automation):
+  - Reference 3.pdf, page 20, Fit page:
+    - Pen/Highlighter: 0 tick buttons, 2 corner triangles, Pen icon inside.
+      Double-click Highlighter opened the card (5 swatches, slider min 8 max 48,
+      inside the window). Choosing green + size 30 stored
+      `{"color":"#8ff0a4","size":30}`; Esc closed the card and kept Drawing on.
+    - A deliberately sharp zigzag highlighter stroke gave 0 transparent holes
+      at all five sampled turn points, 11464 coloured pixels, blend multiply,
+      layer z 10.
+    - Selecting a text line opened the colour card at (650, 282) with 5 circles,
+      fully on screen. Pink created 1 mark `rgb(255,173,210)`, multiply, card
+      closed, selection cleared. Clicking the mark reopened the card with a
+      remove button; green recoloured it to `rgb(143,240,164)`; remove deleted
+      it (0 marks). Esc on a fresh selection closed the card with 0 marks.
+    - Fullscreen: after revealing the bars, hovering the mini pill at y=100 kept
+      `app--chrome` true (previously this hid the bars).
+  - dr.pdf (C:\\Users\\USER\\Downloads\\soil lab\\dr.pdf), page 24:
+    - Highlighter double-click card opened with 5 swatches; a text selection
+      showed the 5-circle popup; Yellow applied one mark
+      `rgb(255,224,0)` with multiply.
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 276 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+- Problems / not covered:
+  - No separate cross-page selection test was run (the popup groups the DOM
+    selection boxes per page, so each page gets its own record).
+  - Text-snapped marks live in memory for the tab; they are not written to
+    localStorage (the task only required the highlighter options to be
+    remembered).
+  - The 40-minute target was missed (about 55 minutes); the first test run was
+    blocked by a stale Vite module cache after the edits.
+  - Handover: Reference 3.pdf, page 20/1166, Fit page, windowed, Read-only, no
+    selection, drawing off, pen defaults (black ballpoint 3.2), highlighter
+    defaults (yellow, size 18), no text marks, pill mini at its default spot.

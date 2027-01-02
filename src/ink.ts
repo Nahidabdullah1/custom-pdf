@@ -69,12 +69,35 @@ const PEN_OPTIONS: StrokeOptions = {
   last: true,
 };
 
-// Highlighter: flat yellow chisel, ~18px wide, constant width, flat (butt) ends.
+// Highlighter: pastel chisel, size in the same page-width units as the pen.
 const HIGHLIGHT_COLOR = "#ffe000";
 const HIGHLIGHT_WIDTH = 18;
 // Target alpha applied once per stroke (via multiply) after flattening the
 // whole stroke in an opaque offscreen buffer.
 const HIGHLIGHT_ALPHA = 0.45;
+
+/** Pastel highlighter colours offered in the pill popup. */
+export const HIGHLIGHT_COLORS: { name: string; value: string }[] = [
+  { name: "Yellow", value: "#ffe000" },
+  { name: "Green", value: "#8ff0a4" },
+  { name: "Pink", value: "#ffadd2" },
+  { name: "Orange", value: "#ffc078" },
+  { name: "Cyan", value: "#8ce5f0" },
+];
+
+export const HIGHLIGHT_SIZE_MIN = 8;
+export const HIGHLIGHT_SIZE_MAX = 48;
+
+export type HighlightOptions = {
+  color: string;
+  /** Width in the same units as PEN_SIZE; 18 is the original highlighter. */
+  size: number;
+};
+
+export const DEFAULT_HIGHLIGHT_OPTIONS: HighlightOptions = {
+  color: HIGHLIGHT_COLORS[0].value,
+  size: HIGHLIGHT_WIDTH,
+};
 
 function getSvgPathFromStroke(points: number[][]): string {
   if (points.length === 0) return "";
@@ -129,18 +152,48 @@ function buildChiselPath(
 ): Path2D | null {
   if (points.length === 0 || pageWidthCss <= 0) return null;
 
-  const xs: number[] = [];
-  const ys: number[] = [];
+  // Resample and smooth: slow freehand strokes arrive as a few jagged samples,
+  // so interpolate at a steady spacing and average the corners before building
+  // the ribbon. Fast turns then have no gap between segments.
+  const rawX: number[] = [];
+  const rawY: number[] = [];
   for (const [nx, ny] of points) {
     const x = nx * pageWidthCss;
     const y = ny * pageWidthCss;
-    if (xs.length > 0) {
-      const dx = x - xs[xs.length - 1];
-      const dy = y - ys[ys.length - 1];
-      if (dx * dx + dy * dy < 0.01) continue; // skip sub-0.1px duplicates
+    if (rawX.length > 0) {
+      const dx = x - rawX[rawX.length - 1];
+      const dy = y - rawY[rawY.length - 1];
+      if (dx * dx + dy * dy < 0.01) continue;
     }
-    xs.push(x);
-    ys.push(y);
+    rawX.push(x);
+    rawY.push(y);
+  }
+  if (rawX.length === 0) return null;
+
+  const xs: number[] = [rawX[0]];
+  const ys: number[] = [rawY[0]];
+  for (let i = 1; i < rawX.length; i++) {
+    const dx = rawX[i] - rawX[i - 1];
+    const dy = rawY[i] - rawY[i - 1];
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 2));
+    for (let step = 1; step <= steps; step++) {
+      xs.push(rawX[i - 1] + (dx * step) / steps);
+      ys.push(rawY[i - 1] + (dy * step) / steps);
+    }
+  }
+
+  // Three-point moving average, endpoints kept, twice: rounds slow corners.
+  for (let pass = 0; pass < 2 && xs.length > 2; pass++) {
+    const sx = xs.slice();
+    const sy = ys.slice();
+    for (let i = 1; i < xs.length - 1; i++) {
+      sx[i] = (xs[i - 1] + xs[i] * 2 + xs[i + 1]) / 4;
+      sy[i] = (ys[i - 1] + ys[i] * 2 + ys[i + 1]) / 4;
+    }
+    for (let i = 1; i < xs.length - 1; i++) {
+      xs[i] = sx[i];
+      ys[i] = sy[i];
+    }
   }
 
   const n = xs.length;
@@ -230,20 +283,31 @@ export function compositeHighlight(
   scratchCtx: CanvasRenderingContext2D,
   points: PagePoint[],
   pageWidthCss: number,
+  color: string = HIGHLIGHT_COLOR,
+  size: number = HIGHLIGHT_WIDTH,
 ): void {
   scratchCtx.save();
   scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
   scratchCtx.clearRect(0, 0, scratch.width, scratch.height);
   scratchCtx.restore();
 
-  const path = buildChiselPath(
-    points,
-    pageWidthCss,
-    HIGHLIGHT_WIDTH * (pageWidthCss / INK_REFERENCE_WIDTH),
-  );
+  const widthCss = size * (pageWidthCss / INK_REFERENCE_WIDTH);
+  const path = buildChiselPath(points, pageWidthCss, widthCss);
   if (!path) return;
-  scratchCtx.fillStyle = HIGHLIGHT_COLOR;
+  scratchCtx.fillStyle = color;
   scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
+  // Round joins/caps: fill a disc at every sampled point so fast direction
+  // changes cannot leave a notch between ribbon segments.
+  const radius = widthCss / 2;
+  scratchCtx.beginPath();
+  for (let i = 0; i < points.length; i++) {
+    const [nx, ny] = points[i];
+    const x = nx * pageWidthCss;
+    const y = ny * pageWidthCss;
+    scratchCtx.moveTo(x + radius, y);
+    scratchCtx.arc(x, y, radius, 0, Math.PI * 2);
+  }
+  scratchCtx.fill();
 
   ctx.save();
   // Identity transform so the buffer copies pixel-for-pixel (both are DPR-scaled).
