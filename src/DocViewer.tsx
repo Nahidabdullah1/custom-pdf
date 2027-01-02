@@ -44,6 +44,7 @@ import {
   type Stroke,
 } from "./ink";
 import { InkPill } from "./InkPill";
+import { EraserCursor } from "./EraserCursor";
 import {
   loadEraserOptions,
   loadHighlightOptions,
@@ -4342,6 +4343,8 @@ function DocViewerComponent({
         onRedo={handleRedo}
         onClear={handleClear}
       />
+
+      <EraserCursor active={activeTool === "eraser"} size={eraserOptions.size} />
 
       {markPopup && (
         <div

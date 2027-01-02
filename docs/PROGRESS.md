@@ -1845,3 +1845,68 @@
     selection, drawing off, pen defaults (black ballpoint 3.2), highlighter
     defaults (yellow, 18), eraser defaults (whole, 22, no filters), clear
     confirmation closed, no ink or highlights, pill mini at its default spot.
+## Step 25 - Eraser cursor, partial-erase stability, clear confirm layout (2027-01-02)
+
+- Eraser cursor (`src/EraserCursor.tsx` new, `src/PageView.tsx`,
+  `src/DocViewer.tsx`, `src/App.css`):
+  - The ring was rendered inside each page, so page transforms, the scroll
+    container and clipping layers could hide it or shift it. It now lives once
+    at the viewer root and is driven by window-level pointer events, so every
+    page shares the same cursor.
+  - A small centre dot was added (`.eraser-ring-dot`, 4 px) so the eraser
+    position is visible even when the ring is large.
+  - Position is written straight to the element inside a
+    `requestAnimationFrame` callback (no React re-render per move), and the
+    size is recomputed from the hovered page width, so the ring matches the
+    eraser diameter at the current zoom.
+  - The ring shows only while the pointer is over a page surface and hides on
+    pointer cancel, window blur or tool change.
+- Partial-erase stability (`src/ink.ts`, unchanged geometry by design, now
+  proven): `splitStrokeByEraser` keeps every original point that is outside
+  the eraser disc and only appends the two new boundary points inside the
+  erased span, so untouched segments keep their exact coordinates.
+- Clear-page confirm layout (`src/App.css`): the confirmation is a
+  non-growing flex group; in the vertical pill the tick and cross stack in the
+  same 26 px column as the tools instead of overflowing the pill.
+- Test (CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, human
+  pacing, no GUI automation), Reference 3.pdf:
+  - Cursor at 100% (size 55, page width 443 px, expected diameter 47.15 px):
+    page centre, all four page corners, ring width/height 47.15 px, position
+    within 0.6 px of the pointer, centre dot present, opacity 1. Five of five
+    points on the page had a visible ring.
+  - Cursor at 235% (page width 1438 px, expected diameter 116.31 px): page
+    centre and four viewport corners (70,130 / 1160,130 / 70,720 / 1160,720)
+    all showed a 116.3 px ring exactly at the pointer, dot present, no jump or
+    lag between moves.
+  - Partial erase, pen, page 26: a 30-point wavy stroke was cut at x=702. The
+    far window (76x107 px area, 80 px from the cut) had an identical pixel
+    hash and identical ink count before and after; a second near window
+    (61x107 px, ~70 px from the cut) also matched exactly; only the cut itself
+    lost ink.
+  - Partial erase, highlighter, page 27: far window hash identical, near
+    window hash identical, cut area reduced as expected.
+  - Point-level check of `splitStrokeByEraser` on a 41-point synthetic stroke
+    with a 0.02 radius cut: 36 points outside the erased span, 36 preserved
+    byte-for-byte, 0 missing, and the only 2 new points lie inside the span.
+  - Clear confirm, horizontal pill (283.3x36 px at 1026.7,38): tick 28x28 at
+    1214.3,42-1242.3,70 and cross 28x28 at 1244.3,42-1272.3,70 - both fully
+    inside with a 4 px margin.
+  - Clear confirm, vertical pill (36x279.3 px): tick 26x26 at
+    1031.7,225.7-1057.7,251.7 and cross 26x26 at 1031.7,253.7-1057.7,279.7 -
+    both inside the 36 px column with a 5 px margin.
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 410 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+- Problems / limits:
+  - Time: the step ran past the 35-minute target. The code changes were done
+    early; the extra time went to replaying the CDP test script (the first
+    pixel-diff windows straddled the cut and were ambiguous, and the
+    clear-confirm check ran while the pill was already vertical), not to new
+    features. Nothing was dropped.
+  - The cursor is a DOM overlay, not a CSS `cursor: none` swap, so the system
+    arrow is still visible next to the ring.
+  - Only proven on single-page erasing inside one page surface; dragging an
+    eraser across a page boundary still erases only the page under the press.
+  - Handover: Reference 3.pdf, page 20, Fit page, windowed, Read-only, no
+    selection, drawing off, pen defaults (black ballpoint 3.2), highlighter
+    defaults (yellow, 18), eraser defaults (whole, 22, no filters), pill
+    horizontal and collapsed, no ink or highlights on the visible page.

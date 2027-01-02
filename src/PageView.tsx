@@ -17,7 +17,6 @@ import {
   type PenOptions,
   clearCanvas,
   compositeHighlight,
-  eraserDiameterCss,
   eraserRadiusNorm,
   mappingFor,
   pointFromEvent,
@@ -217,19 +216,10 @@ function PageViewComponent({
   const mappingRef = useRef<PageMapping | null>(null);
   const rafRef = useRef<number | null>(null);
 
-  // Eraser gesture: the swept page points, and the ring that shows its size.
+  // Eraser gesture: the swept page points. The visible ring lives at the
+  // viewer root (EraserCursor), so no page layer can clip it.
   const erasingRef = useRef(false);
   const eraserPointsRef = useRef<PagePoint[]>([]);
-  const ringRef = useRef<HTMLDivElement | null>(null);
-  const eraserDiameter = eraserDiameterCss(eraserOptions.size, widthCss);
-
-  const moveEraserRing = (clientX: number, clientY: number) => {
-    const ring = ringRef.current;
-    if (!ring) return;
-    ring.style.left = `${clientX}px`;
-    ring.style.top = `${clientY}px`;
-    ring.style.opacity = "1";
-  };
 
   const pageHeightCss = (widthCss * info.height) / Math.max(1, info.width);
   const quarterTurn = rotation % 180 !== 0;
@@ -871,7 +861,6 @@ function PageViewComponent({
       // One undo step per eraser gesture, recorded before the first change.
       onEraseStart(pageIndex);
       onEraseSegment(pageIndex, [point], eraserRadiusNorm(eraserOptions.size));
-      moveEraserRing(e.clientX, e.clientY);
       return;
     }
     if (tool === "read") return;
@@ -906,7 +895,6 @@ function PageViewComponent({
           eraserRadiusNorm(eraserOptions.size),
         );
       }
-      moveEraserRing(e.clientX, e.clientY);
       return;
     }
 
@@ -1094,18 +1082,7 @@ function PageViewComponent({
               zIndex: 10 + runs.length + 1,
             }}
             onPointerDown={handlePointerDown}
-            onPointerMove={(e) => {
-              if (tool === "eraser" && inkEnabled) {
-                moveEraserRing(e.clientX, e.clientY);
-              }
-              handlePointerMove(e);
-            }}
-            onPointerEnter={(e) => {
-              if (tool === "eraser" && inkEnabled) moveEraserRing(e.clientX, e.clientY);
-            }}
-            onPointerLeave={() => {
-              if (ringRef.current) ringRef.current.style.opacity = "0";
-            }}
+            onPointerMove={handlePointerMove}
             onPointerUp={(e) => finishStroke(e.pointerId, e.nativeEvent, true)}
             onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
             onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
@@ -1267,14 +1244,6 @@ function PageViewComponent({
           </div>
         )}
       </div>
-      {tool === "eraser" && mountCanvas && (
-        <div
-          ref={ringRef}
-          className="eraser-ring"
-          aria-hidden="true"
-          style={{ width: `${eraserDiameter}px`, height: `${eraserDiameter}px` }}
-        />
-      )}
       {linkTip && (
         <div
           className="link-tooltip"

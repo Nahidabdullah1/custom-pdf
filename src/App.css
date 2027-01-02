@@ -1093,18 +1093,32 @@ body {
   opacity: 0.8;
 }
 
-/* Inline clear-page confirmation inside the pill. */
+/* Inline clear-page confirmation inside the pill. It never adds width in the
+   vertical pill: the two buttons stack in the same 26 px column as the tools. */
 .ink-pill-confirm {
   display: flex;
+  flex: 0 0 auto;
+  flex-direction: row;
   align-items: center;
   gap: 2px;
+}
+
+.ink-pill--vertical .ink-pill-confirm {
+  flex-direction: column;
+}
+
+.ink-pill--vertical .ink-pill-confirm .ink-pill-btn {
+  width: 26px;
+  height: 26px;
 }
 
 .ink-pill-confirm-yes {
   color: #ff8f8f;
 }
 
-/* Live eraser-size ring that follows the pointer over the page. */
+/* Live eraser cursor: a ring plus a small centre point, positioned at the
+   viewer root so it follows the pointer over every page and cannot be clipped
+   or shifted by a page transform or scroll container. */
 .eraser-ring {
   position: fixed;
   z-index: 90;
@@ -1113,13 +1127,26 @@ body {
   box-sizing: border-box;
   border: 1.5px solid rgba(255, 255, 255, 0.95);
   border-radius: 50%;
+  background-color: rgba(120, 120, 120, 0.08);
   box-shadow:
     0 0 0 1px rgba(0, 0, 0, 0.55),
     inset 0 0 0 1px rgba(0, 0, 0, 0.35);
   transform: translate(-50%, -50%);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 80ms linear;
+  will-change: transform;
+}
+
+.eraser-ring-dot {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -2px 0 0 -2px;
+  border-radius: 50%;
+  background-color: rgba(255, 255, 255, 0.95);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
 }
 
 .ink-pen-dot {
