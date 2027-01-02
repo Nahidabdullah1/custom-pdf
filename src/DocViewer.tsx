@@ -11,7 +11,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { PageView } from "./PageView";
+import { PageView, UNDERLINE_COLOR } from "./PageView";
 import type {
   FindHighlight,
   PageLinkBox,
@@ -64,6 +64,10 @@ import {
 import "./App.css";
 
 const MAX_CACHED_PAGES = 20;
+/** Popup order asked for by the design: pink, orange, yellow, green, cyan. */
+const MARK_POPUP_COLORS = ["Pink", "Orange", "Yellow", "Green", "Cyan"]
+  .map((name) => HIGHLIGHT_COLORS.find((entry) => entry.name === name))
+  .filter((entry): entry is { name: string; value: string } => !!entry);
 const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 200, 300, 400, 600] as const;
 const MIN_ZOOM = ZOOM_STEPS[0];
 const MAX_ZOOM = ZOOM_STEPS[ZOOM_STEPS.length - 1];
@@ -1754,6 +1758,8 @@ function DocViewerComponent({
     /** Mark group being recoloured, or null for a fresh selection. */
     id: number | null;
     color: string;
+    /** Which kind the popup is offering; the two red rules are their own kinds. */
+    kind: "highlight" | "underline" | "wavy";
     x: number;
     y: number;
     boxes: { page: number; rects: [number, number, number, number][] }[];
@@ -2020,7 +2026,7 @@ function DocViewerComponent({
     }
     if (byPage.size === 0) return;
     const anchor = last;
-    const popW = 196;
+    const popW = 320;
     const x = anchor
       ? Math.max(8, Math.min(anchor.right + 10, window.innerWidth - popW - 8))
       : 8;
@@ -2030,6 +2036,7 @@ function DocViewerComponent({
     setMarkPopup({
       id: null,
       color: HIGHLIGHT_COLORS[0].value,
+      kind: "highlight",
       x,
       y,
       boxes: [...byPage].map(([page, rects]) => ({ page, rects })),
@@ -2042,13 +2049,15 @@ function DocViewerComponent({
       if (!popup) return;
       if (popup.id !== null) {
         const current = textMarksRef.current.find((mark) => mark.id === popup.id);
-        if (current?.color === color) {
+        if (current?.color === color && (current.kind ?? "highlight") === "highlight") {
           setMarkPopup(null);
           return;
         }
         pushUndo(snapshotNow());
         const next = textMarksRef.current.map((mark) =>
-          mark.id === popup.id ? { ...mark, color } : mark,
+          mark.id === popup.id
+            ? { ...mark, kind: "highlight" as const, color }
+            : mark,
         );
         textMarksRef.current = next;
         setTextMarks(next);
@@ -2062,6 +2071,48 @@ function DocViewerComponent({
             page: box.page,
             rects: box.rects,
             color,
+            kind: "highlight" as const,
+          })),
+        ];
+        textMarksRef.current = next;
+        setTextMarks(next);
+        clearSelection();
+      }
+      setMarkPopup(null);
+    },
+    [clearSelection, pushUndo, snapshotNow],
+  );
+
+  /** Apply a red rule (underline or wavy underline) to the whole selection. */
+  const applyMarkKind = useCallback(
+    (kind: "underline" | "wavy") => {
+      const popup = markPopupRef.current;
+      if (!popup) return;
+      if (popup.id !== null) {
+        const current = textMarksRef.current.find((mark) => mark.id === popup.id);
+        if ((current?.kind ?? "highlight") === kind) {
+          setMarkPopup(null);
+          return;
+        }
+        pushUndo(snapshotNow());
+        const next = textMarksRef.current.map((mark) =>
+          mark.id === popup.id
+            ? { ...mark, kind, color: UNDERLINE_COLOR }
+            : mark,
+        );
+        textMarksRef.current = next;
+        setTextMarks(next);
+      } else {
+        const id = markIdRef.current++;
+        pushUndo(snapshotNow());
+        const next: TextMark[] = [
+          ...textMarksRef.current,
+          ...popup.boxes.map((box) => ({
+            id,
+            page: box.page,
+            rects: box.rects,
+            color: UNDERLINE_COLOR,
+            kind,
           })),
         ];
         textMarksRef.current = next;
@@ -2085,9 +2136,16 @@ function DocViewerComponent({
 
   const showExistingMarkPopup = useCallback(
     (mark: TextMark, clientX: number, clientY: number) => {
-      const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - 204));
+      const x = Math.max(8, Math.min(clientX + 14, window.innerWidth - 328));
       const y = Math.max(8, Math.min(clientY + 14, window.innerHeight - 64));
-      setMarkPopup({ id: mark.id, color: mark.color, x, y, boxes: [] });
+      setMarkPopup({
+        id: mark.id,
+        color: mark.color,
+        kind: mark.kind ?? "highlight",
+        x,
+        y,
+        boxes: [],
+      });
     },
     [],
   );
@@ -4699,18 +4757,41 @@ function DocViewerComponent({
           style={{ left: `${markPopup.x}px`, top: `${markPopup.y}px` }}
           onPointerDown={(e) => e.stopPropagation()}
         >
-          {HIGHLIGHT_COLORS.map((entry) => (
+          {MARK_POPUP_COLORS.map((entry) => (
             <button
               key={entry.value}
               type="button"
               className="text-mark-swatch"
-              title={entry.name}
-              aria-label={entry.name}
-              aria-pressed={markPopup.color === entry.value}
+              title={`${entry.name} highlight`}
+              aria-label={`${entry.name} highlight`}
+              aria-pressed={markPopup.kind === "highlight" && markPopup.color === entry.value}
               style={{ backgroundColor: entry.value }}
               onClick={() => applyMarkColor(entry.value)}
             />
           ))}
+          <span className="text-mark-divider" aria-hidden="true" />
+          <button
+            type="button"
+            className="text-mark-rule"
+            aria-label="Underline"
+            title="Underline"
+            aria-pressed={markPopup.kind === "underline"}
+            onClick={() => applyMarkKind("underline")}
+          >
+            <span className="text-mark-rule-icon text-mark-rule-icon--straight" aria-hidden="true" />
+            Underline
+          </button>
+          <button
+            type="button"
+            className="text-mark-rule"
+            aria-label="Wavy underline"
+            title="Wavy underline"
+            aria-pressed={markPopup.kind === "wavy"}
+            onClick={() => applyMarkKind("wavy")}
+          >
+            <span className="text-mark-rule-icon text-mark-rule-icon--wavy" aria-hidden="true" />
+            Wavy
+          </button>
           {markPopup.id !== null && (
             <button
               type="button"

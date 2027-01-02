@@ -633,6 +633,19 @@ body {
   transform-origin: 0 0;
 }
 
+/* Underline and wavy marks: a rule along the bottom of each text line box. */
+.text-mark--line {
+  border-radius: 0;
+  background-color: transparent;
+  background-repeat: no-repeat;
+  background-position: left bottom;
+  mix-blend-mode: normal;
+}
+
+.text-mark--wavy {
+  background-repeat: repeat-x;
+}
+
 .text-layer {
   position: absolute;
   inset: 0;
@@ -927,6 +940,59 @@ body {
 
 .text-mark-swatch[aria-pressed="true"] {
   box-shadow: 0 0 0 2px #6cb6ff;
+}
+
+.text-mark-divider {
+  width: 1px;
+  height: 20px;
+  margin: 0 1px;
+  background-color: var(--pill-border);
+}
+
+/* Underline and wavy underline: red rule buttons beside the five pastels. */
+.text-mark-rule {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: #ff6b6b;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.text-mark-rule:hover {
+  background-color: rgba(224, 43, 43, 0.14);
+}
+
+.text-mark-rule[aria-pressed="true"] {
+  border-color: rgba(224, 43, 43, 0.6);
+  background-color: rgba(224, 43, 43, 0.16);
+}
+
+.text-mark-rule-icon {
+  width: 16px;
+  height: 8px;
+  background-repeat: no-repeat;
+  background-position: left center;
+}
+
+.text-mark-rule-icon--straight {
+  background-image: linear-gradient(#e02b2b, #e02b2b);
+  background-size: 100% 2px;
+}
+
+.text-mark-rule-icon--wavy {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 4' preserveAspectRatio='none'%3E%3Cpath d='M0 3 Q2 0.6 4 3 T8 3' fill='none' stroke='%23e02b2b' stroke-width='1.4' stroke-linecap='round'/%3E%3C/svg%3E");
+  background-size: 8px 4px;
+  background-repeat: repeat-x;
 }
 
 .text-mark-remove {

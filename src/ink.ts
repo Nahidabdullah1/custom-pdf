@@ -64,12 +64,12 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
   wavy: false,
 };
 
-/** Wavy pen: amplitude and wavelength in CSS px at the reference width. */
-const WAVE_AMPLITUDE_CSS = 6;
-// 22.2 CSS px at the 680 px reference width is 20 CSS px on a 612 px page, i.e.
-// five full waves per 100 CSS px at 100% zoom on the reference test document.
-// The period stays fixed in page units, so it scales with the zoom like the ink.
-const WAVE_LENGTH_CSS = 22.2;
+/** Wavy pen: amplitude in CSS px, wavelength as a fraction of the page width. */
+const WAVE_AMPLITUDE_CSS = 4;
+// 0.0181 page widths per wave is 11.1 CSS px on a 612 px page, i.e. nine full
+// waves per 100 CSS px at 100% zoom on the reference test document. The period
+// is fixed in page units, so it scales with the zoom like the ink does.
+const WAVE_LENGTH_RATIO = 0.0181;
 
 /**
  * Replace a straight drag with an even sine wave along the line from start to
@@ -84,13 +84,13 @@ export function wavyPoints(
   const dy = to[1] - from[1];
   const lengthCss = Math.hypot(dx, dy) * pageWidthCss;
   if (lengthCss < 1 || pageWidthCss <= 0) return [from, to];
-  const scale = pageWidthCss / INK_REFERENCE_WIDTH;
   // Amplitude is stored in page units (fractions of the page width);
   // wavelength stays in CSS pixels, the same unit as lengthCss below. Mixing
   // the two made the wave alias, so its period changed with drag speed.
   const amplitude = WAVE_AMPLITUDE_CSS / pageWidthCss;
-  const wavelength = Math.max(6, WAVE_LENGTH_CSS * scale);
-  const steps = Math.max(8, Math.min(600, Math.ceil(lengthCss / 2)));
+  const wavelength = Math.max(3, pageWidthCss * WAVE_LENGTH_RATIO);
+  // Ten samples per wave keeps the polyline smooth instead of aliased.
+  const steps = Math.max(16, Math.min(2400, Math.ceil(lengthCss / (wavelength / 10))));
   const nx = lengthCss > 0 ? -dy / Math.hypot(dx, dy) : 0;
   const ny = lengthCss > 0 ? dx / Math.hypot(dx, dy) : 0;
   const points: PagePoint[] = [];

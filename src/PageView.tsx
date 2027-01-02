@@ -104,14 +104,25 @@ type SelectionDrag = { mode: "char" | "word" | "sentence" };
 
 type StrokeRun = { tool: Tool; strokes: Stroke[] };
 
-/** A text-snapped highlight: pastel boxes over the selected text. */
+/** A text-snapped highlight or underline: boxes over the selected text. */
 export type TextMark = {
   id: number;
   page: number;
   /** Normalized [x, y, width, height] boxes on that page. */
   rects: [number, number, number, number][];
   color: string;
+  /** Missing means the pastel highlight the popup started with. */
+  kind?: "highlight" | "underline" | "wavy";
 };
+
+/** Red rule colour shared by both underline marks. */
+export const UNDERLINE_COLOR = "#e02b2b";
+
+/** A wavy rule as a repeating SVG background, so it scales with the page. */
+function wavyRule(color: string): string {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 4" preserveAspectRatio="none"><path d="M0 3 Q2 0.6 4 3 T8 3" fill="none" stroke="${color}" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+}
 
 type PageViewProps = {
   pageIndex: number;
@@ -2371,11 +2382,16 @@ function PageViewComponent({
         )}
         {textMarks
           ?.filter((mark) => mark.page === pageIndex)
-          .map((mark) =>
-            mark.rects.map((rect, index) => (
+          .map((mark) => {
+            const rule = mark.kind === "underline" || mark.kind === "wavy";
+            const waveW = Math.max(5, widthCss * 0.0125);
+            const thick = Math.max(1.4, widthCss * 0.0026);
+            return mark.rects.map((rect, index) => (
               <div
                 key={`${mark.id}-${index}`}
-                className="text-mark"
+                className={`text-mark${rule ? " text-mark--line" : ""}${
+                  mark.kind === "wavy" ? " text-mark--wavy" : ""
+                }`}
                 data-mark-id={mark.id}
                 aria-hidden="true"
                 style={{
@@ -2383,11 +2399,21 @@ function PageViewComponent({
                   top: `${rect[1] * 100}%`,
                   width: `${rect[2] * 100}%`,
                   height: `${rect[3] * 100}%`,
-                  backgroundColor: mark.color,
+                  backgroundColor: rule ? "transparent" : mark.color,
+                  backgroundImage: !rule
+                    ? undefined
+                    : mark.kind === "wavy"
+                      ? wavyRule(mark.color)
+                      : `linear-gradient(${mark.color}, ${mark.color})`,
+                  backgroundSize: !rule
+                    ? undefined
+                    : mark.kind === "wavy"
+                      ? `${waveW}px ${waveW * 0.5}px`
+                      : `100% ${thick}px`,
                 }}
               />
-            )),
-          )}
+            ));
+          })}
         {mountCanvas &&
           runs.map((run, index) => (
             <canvas

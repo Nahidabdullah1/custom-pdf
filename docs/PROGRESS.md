@@ -3213,3 +3213,85 @@ press/commit frames, not drag frames. The p95 over the whole drag stays at 18.5-
 - `cargo test` 6 passed, 0 failed, 4 ignored.
 - Handover: Reference 3.pdf page 20, 100%, window in front, drawing off (Read-only),
   0 ink pixels, no selection.
+
+## Step 39 - Denser wavy pen and the text mark popup with underlines (2027-01-02)
+
+Scope: the wavy pen line and the text-mark popup only.
+
+### 1. What changed
+
+`src/ink.ts`:
+- The wave period is now a fraction of the page width (`WAVE_LENGTH_RATIO = 0.0181`,
+  `:67-90`) instead of a fixed CSS length at a reference width. On the 612 px test
+  page that is 11.1 CSS px per wave: nine waves per 100 CSS px at 100% zoom, and the
+  same wavelength for slow, fast and diagonal drags because the period comes from the
+  swept path length, not from event timing.
+- Sampling went from one point per 2 CSS px to ten samples per wave (capped at 2400),
+  so the denser sine is smooth instead of a polygon.
+- Amplitude came down from 6 to 4 CSS px so the denser wave keeps the same visual
+  weight.
+- The period is in page units, so it scales with the zoom exactly like the ink.
+
+`src/PageView.tsx`:
+- `TextMark` gained `kind?: "highlight" | "underline" | "wavy"` (missing means the
+  original pastel highlight) and a shared `UNDERLINE_COLOR = "#e02b2b"` (`:107-124`).
+- Underline marks draw a rule along the bottom edge of every selected line box; wavy
+  marks draw a repeating SVG sine rule (`wavyRule`, `:120-125`). Both rule thickness
+  and wave size are derived from the page width at the current zoom, so a mark
+  enlarges with the page (`:2372-2407`).
+- `App.css`: `.text-mark--line` drops the multiply blend and pins the rule to the
+  bottom-left; `.text-mark--wavy` repeats it horizontally.
+
+`src/DocViewer.tsx`:
+- The popup now lists exactly the five requested pastels, in the requested order:
+  Pink, Orange, Yellow, Green, Cyan (`MARK_POPUP_COLORS`, `:66-71`), then a divider,
+  then two red rule buttons, Underline and Wavy (`:4702-4750`).
+- `applyMarkKind` (`:2085-2135`) turns the whole selection, or the mark being edited,
+  into a red underline or wavy underline; one click writes one mark per selected line
+  box.
+- Applying a pastel to an underline mark converts it back to a highlight; the remove
+  button is shown for every existing mark, whatever its kind.
+- The popup keeps the mark's kind so the matching button shows `aria-pressed`.
+
+### 2. What the run proved (Reference 3.pdf page 20, 100% and 200%, CDP mouse)
+
+| check | measurement | result |
+| ----- | ----------- | ------ |
+| slow wavy drag, 200 px | 8.75 waves per 100 px, wavelength 11.43 px, peak-to-peak 4.4 px | pass (8-10) |
+| fast wavy drag, same length | 8.75 per 100 px, wavelength 11.43 px | pass (same as slow) |
+| diagonal wavy drag | 8.72 per 100 px, wavelength 11.47 px, peak-to-peak 4.3 px | pass (same) |
+| 200% zoom | wavelength 22.86 px (exactly 2x the 100% value), 4.38 per 100 px | pass (scales with zoom) |
+| popup contents | Pink, Orange, Yellow, Green, Cyan highlights; Underline and Wavy underline, both red (`rgb(255, 107, 107)`) | pass |
+| underline applies to the selection | 2 selected line boxes -> 2 underline boxes, both `linear-gradient` rules, transparent body | pass |
+| clicking the mark | popup reopens with Underline pressed and a remove button | pass |
+| outside click / Esc | popup closes, the mark stays | pass |
+| wavy conversion | both boxes switch to the SVG wavy rule | pass |
+| eraser | 2 boxes -> 0 | pass |
+| undo | 0 -> 2 boxes restored | pass |
+| remove button | 2 -> 0 | pass |
+| clear page | 2 pastel boxes -> 0, page ink 2812 -> 0 | pass |
+
+Regressions measured in the same step (100%):
+- wet ink offset `0.00 / 0.16` CSS px under the pointer, dry read identical, wet-to-dry
+  jump `0.00 / 0.00`; window ink 606 -> 0 after one eraser sweep.
+- select tool: one click on the line gives a selection box `[451.5, 737.5, 201.1, 4.9]`.
+
+### 3. What did not work or was not proven
+
+- The rule marks are proven through their computed styles and box counts, not through
+  screenshot pixels; no screenshot was taken of the underline itself.
+- Clear page only exists while an annotation tool is active: the first attempt ran in
+  Read-only, found no button, and the action was repeated with the select tool active.
+- The wavy pen toggle persists between sessions. The first test run found it already
+  on and switched it off, so that run measured straight lines; the second script reads
+  the pressed state before toggling and then measured real waves.
+- The wave counter works from canvas pixels along the dragged line; a 200 px drag gives
+  about 17.5 waves, so the number is exact to half a wave, not to a hundredth.
+
+### 4. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass, 383.65 kB.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 100%, window in front, drawing off (Read-only),
+  0 ink pixels, no text marks, wavy pen off.
