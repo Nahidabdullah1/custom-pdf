@@ -46,6 +46,7 @@ import {
   compositeHighlight,
 } from "./ink";
 import { createTextAnalysis, type PageText } from "./textLayout";
+import { ColorPicker } from "./ColorPicker";
 
 export type PageInfo = {
   width: number;
@@ -501,6 +502,26 @@ function PageViewComponent({
 
   const selectionBoxRef = useRef(selectionBox);
   selectionBoxRef.current = selectionBox;
+  // Custom colour card in the selection bar, and the colour it previews.
+  const [selPickerOpen, setSelPickerOpen] = useState(false);
+  const [selPickerColor, setSelPickerColor] = useState("#111111");
+  // The bar sits above the selection, so near the top of the window the card
+  // would be clipped. Flip it under the bar when there is no room above.
+  const selPickerRef = useRef<HTMLDivElement | null>(null);
+  const [selPickerBelow, setSelPickerBelow] = useState(false);
+  useEffect(() => {
+    if (!selectionBox) setSelPickerOpen(false);
+  }, [selectionBox]);
+  useEffect(() => {
+    if (!selPickerOpen) {
+      setSelPickerBelow(false);
+      return;
+    }
+    const el = selPickerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.top < 8) setSelPickerBelow(true);
+  }, [selPickerOpen]);
 
   function attachSelectionHandlers(
     move: (event: PointerEvent) => void,
@@ -1150,8 +1171,11 @@ function PageViewComponent({
       } else if (stroke.tool === "pen") {
         const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
         if (path) {
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, Math.max(0.02, stroke.alpha ?? 1));
           ctx.fillStyle = stroke.color ?? INK_COLOR;
           ctx.fill(path);
+          ctx.restore();
         }
       } else if (scratch && scratchCtx) {
         compositeHighlight(
@@ -1170,6 +1194,7 @@ function PageViewComponent({
             scale: ratio,
           },
           stroke.shape,
+          stroke.alpha,
         );
       }
     },
@@ -1363,6 +1388,7 @@ function PageViewComponent({
               scale: ratioRef.current,
             },
             converted.kind,
+            stroke.alpha,
           );
         }
       } else if (converted) {
@@ -1382,8 +1408,11 @@ function PageViewComponent({
       } else if (stroke.tool === "pen") {
         const path = buildPenPath(stroke.points, width, stroke.penType, stroke.size);
         if (path) {
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, Math.max(0.02, stroke.alpha ?? 1));
           ctx.fillStyle = stroke.color ?? INK_COLOR;
           ctx.fill(path);
+          ctx.restore();
         }
       } else {
         const scratch = scratchCanvasRef.current;
@@ -1405,6 +1434,7 @@ function PageViewComponent({
               scale: ratioRef.current,
             },
             stroke.shape,
+            stroke.alpha,
           );
         }
       }
@@ -2115,6 +2145,7 @@ function PageViewComponent({
         points: [ends.from, ends.to],
         color: penOptions.color,
         size: penOptions.size,
+        alpha: penOptions.alpha,
       };
       scheduleWetDraw();
       return;
@@ -2124,11 +2155,17 @@ function PageViewComponent({
       tool,
       points: [point],
       ...(tool === "pen"
-        ? { penType: penOptions.type, color: penOptions.color, size: penOptions.size }
+        ? {
+            penType: penOptions.type,
+            color: penOptions.color,
+            size: penOptions.size,
+            alpha: penOptions.alpha,
+          }
         : {
             color: highlightOptions.color,
             size: highlightOptions.size,
             edge: highlightOptions.edge,
+            alpha: highlightOptions.alpha,
           }),
     };
     armHoldTimer();
@@ -2485,7 +2522,7 @@ function PageViewComponent({
             style={{
               pointerEvents: inkEnabled ? "auto" : "none",
               cursor: inkEnabled
-                ? tool === "eraser"
+                ? tool === "eraser" || tool === "highlighter"
                   ? "none"
                   : tool === "select"
                     ? "default"
@@ -2555,6 +2592,39 @@ function PageViewComponent({
                 }
               />
             ))}
+            <button
+              type="button"
+              className="ink-select-swatch ink-select-swatch--add"
+              aria-label="Custom selection colour"
+              title="Custom colour"
+              aria-pressed={selPickerOpen}
+              style={{ backgroundColor: selPickerColor }}
+              onClick={() => setSelPickerOpen((open) => !open)}
+            >
+              +
+            </button>
+            {selPickerOpen && (
+              <div
+                className={`ink-select-picker${selPickerBelow ? " ink-select-picker--below" : ""}`}
+                ref={selPickerRef}
+              >
+                <ColorPicker
+                  color={selPickerColor}
+                  alpha={1}
+                  label="Selection colour"
+                  onChange={({ color }) => setSelPickerColor(color)}
+                  onCommit={({ color }) =>
+                    onInkSelectionRecolor(
+                      pageIndex,
+                      selectionIds ?? [],
+                      selectionMarkIds ?? [],
+                      color,
+                    )
+                  }
+                  onClose={() => setSelPickerOpen(false)}
+                />
+              </div>
+            )}
             <span className="ink-select-divider" aria-hidden="true" />
             <button
               type="button"

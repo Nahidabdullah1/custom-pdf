@@ -7,10 +7,8 @@ import {
   DEFAULT_PEN_OPTIONS,
   DEFAULT_SELECT_OPTIONS,
   DEFAULT_SHAPE_OPTIONS,
-  HIGHLIGHT_COLORS,
   HIGHLIGHT_SIZE_MAX,
   HIGHLIGHT_SIZE_MIN,
-  PEN_COLORS,
   PEN_SIZE_MAX,
   PEN_SIZE_MIN,
   SHAPE_KINDS,
@@ -21,6 +19,14 @@ import {
   type ShapeKind,
   type ShapeOptions,
 } from "./ink";
+
+/** Smallest opacity a colour control can pick (never fully invisible). */
+const MIN_ALPHA = 0.05;
+
+/** `#rgb` or `#rrggbb`, the two forms the custom picker and hex box produce. */
+function isValidHexColor(value: string): boolean {
+  return /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(value.trim());
+}
 
 export type ThemeName = "dark" | "light";
 export type OpenMode = "fit-page" | "fit-width" | "zoom";
@@ -134,17 +140,23 @@ export function loadPenOptions(): PenOptions {
     const raw = window.localStorage.getItem(PEN_OPTIONS_KEY);
     if (!raw) return { ...DEFAULT_PEN_OPTIONS };
     const parsed = JSON.parse(raw) as Partial<PenOptions>;
+    // Presets and colours picked in the custom picker are both kept; anything
+    // that is not a hex colour falls back to the default ink.
     const color =
-      typeof parsed.color === "string" && PEN_COLORS.some((c) => c.value === parsed.color)
-        ? parsed.color
+      typeof parsed.color === "string" && isValidHexColor(parsed.color)
+        ? parsed.color.toLowerCase()
         : DEFAULT_PEN_OPTIONS.color;
     const size = Number(parsed.size);
+    const alpha = Number(parsed.alpha);
     return {
       type: isPenType(parsed.type) ? parsed.type : DEFAULT_PEN_OPTIONS.type,
       color,
       size: Number.isFinite(size)
         ? Math.min(PEN_SIZE_MAX, Math.max(PEN_SIZE_MIN, size))
         : DEFAULT_PEN_OPTIONS.size,
+      alpha: Number.isFinite(alpha)
+        ? Math.min(1, Math.max(MIN_ALPHA, alpha))
+        : DEFAULT_PEN_OPTIONS.alpha,
       straight: parsed.straight === true,
       wavy: parsed.wavy === true,
     };
@@ -170,15 +182,19 @@ export function loadHighlightOptions(): HighlightOptions {
     if (!raw) return { ...DEFAULT_HIGHLIGHT_OPTIONS };
     const parsed = JSON.parse(raw) as Partial<HighlightOptions>;
     const color =
-      typeof parsed.color === "string" && HIGHLIGHT_COLORS.some((c) => c.value === parsed.color)
-        ? parsed.color
+      typeof parsed.color === "string" && isValidHexColor(parsed.color)
+        ? parsed.color.toLowerCase()
         : DEFAULT_HIGHLIGHT_OPTIONS.color;
     const size = Number(parsed.size);
+    const alpha = Number(parsed.alpha);
     return {
       color,
       size: Number.isFinite(size)
         ? Math.min(HIGHLIGHT_SIZE_MAX, Math.max(HIGHLIGHT_SIZE_MIN, size))
         : DEFAULT_HIGHLIGHT_OPTIONS.size,
+      alpha: Number.isFinite(alpha)
+        ? Math.min(1, Math.max(MIN_ALPHA, alpha))
+        : DEFAULT_HIGHLIGHT_OPTIONS.alpha,
       edge: parsed.edge === "round" ? "round" : "chisel",
       straight: parsed.straight === true,
     };

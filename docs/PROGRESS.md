@@ -3680,3 +3680,118 @@ committed on release with one undo step.
 - Handover: Reference 3.pdf page 20, 100%, window in front, drawing off
   (Read-only), 0 ink pixels, 0 text marks, no selection, no popup, no pen
   popover (`s43-clean.png`).
+
+## Step 44 - Icons, a custom colour picker on every colour row, highlighter marker cursor (2027-01-03)
+
+### 1. Icons
+
+The pen row now has two nib close-ups instead of two identical pencils:
+`BallpointIcon` is a rounded ball nib with a small coloured dot, `FountainIcon`
+is a tapered nib with a slit and a breather hole, and each has a straight-line
+form (`BallpointStraightIcon`, `FountainStraightIcon`) used when that pen draws
+a ruler line. The highlighter icon is a chunky marker body: chisel or round edge
+follows the chosen edge, and the body is filled with the chosen colour, so the
+icon also shows the width class (thin body for a thin highlighter, thick for a
+wide one). The shape icon takes the current shape colour as a prop. Every
+button in the pill keeps the same 24x24 view box and 1.7 stroke width, so the
+row still reads as one family.
+
+Verified in the running app: ballpoint and fountain markup differ, the
+ballpoint nib contains a circle, the fountain nib contains its slit path, the
+straight pen variant differs from the plain one and carries the underline mark,
+the chisel and round highlighter icons differ, the pen icon contains the chosen
+hex colour (`#18a2dd`) and all ten pill buttons report view box `0 0 24 24`
+with stroke width `1.7`.
+
+### 2. Custom colour picker
+
+A `ColorPicker` card (saturation/value square, hue slider, opacity slider with
+a checkerboard, hex field, Done, six recent colours and one add slot) opens from
+a new round "+" swatch at the end of every colour row: pen, highlighter, shape,
+the text-mark popup and the selection bar. Choices are applied live while
+dragging inside the card; the selection bar and the text-mark popup commit on
+Done so a single undo step is recorded instead of one per pointer move.
+
+`PenOptions`, `HighlightOptions` and `Stroke` gained an optional `alpha`
+(default 1), `compositeHighlight` takes the highlight alpha (default 0.45 so
+old files look unchanged) and pen/shape paint under `globalAlpha`. `settings.ts`
+validates any `#rgb`/`#rrggbb` value and stores `alpha` next to `color`, and
+`cpdf.customColors` keeps the recent list.
+
+Measured: picking a vivid blue at 47% opacity stored
+`color:#18a2dd, alpha:0.47`, drew one stroke whose painted pixels peak at
+alpha 120/255 (expected 120) in that colour, and the pen icon turned blue.
+The highlighter card changed the stored colour from `#a5a188` to `#c1ab1f` and
+the marker body followed in the same frame. The text-mark card recoloured a
+made mark to `rgb(255, 224, 0)`. The selection bar recoloured a selected pen
+stroke to `rgb(16,16,16)`. After a reload both option objects and the recent
+list came back byte for byte identical.
+
+### 3. Highlighter cursor
+
+While the highlighter is the active tool the pointer becomes a chunky marker
+whose body is the selected colour and whose nib edge matches the chosen edge,
+with the nib tip exactly on the pointer. It moves from the pointer event on the
+next animation frame (same pattern as the eraser cursor), hides over its own
+toolbar, popovers and the pill, and the wet canvas cursor is `none` so no
+crosshair sits on top of it. The pen keeps the plain `crosshair`, as before.
+
+Measured: marker opacity 1 while over the page, its first rect fill equals the
+stored highlight colour, the wet layer cursor is `none`; after the colour
+change the marker fill changed in the same position without lag.
+
+### 4. Fixed while testing
+
+- The selection-bar card could open upward past the top of the window (14 px
+  clipped in the first test run). It now measures itself on open and flips
+  under the bar when there is no room above; the card is fully visible
+  (top 261, bottom 469 in a 800 px window).
+- Two glyphs in `InkPill.tsx` (the middle dot in the Read-only tooltip and the
+  confirm/cancel ticks and cross) were damaged by a text-encoding round trip
+  during this step and were restored to `·`, `✓` and `×`.
+
+### 5. Performance
+
+Same harness as the Step 44 baseline: scroll rAF gaps at 100%, draw rAF gaps
+during a 235% pen stroke, wet-versus-dry ink box in page fractions, and the
+eraser at 250% with a scroll to page 19 and back. Because the morning baseline
+had been measured on a longer-running dev server, the baseline was re-measured
+in the same session minutes apart from the Step 44 run, so the two lines below
+are an A/B under equal conditions:
+
+| metric | HEAD (base2) | Step 44 |
+| --- | --- | --- |
+| scroll gaps n / mean / p95 / max (ms) | 157 / 19.51 / 35.0 / 70.8 | 148 / 18.98 / 34.6 / 53.9 |
+| draw gaps n / mean / p95 / max (ms) | 136 / 18.83 / 18.8 / 106.6 | 134 / 18.85 / 18.8 / 106.1 |
+| wet vs dry box offset (page fractions) | 0, 0 | 0, 0 |
+| wet vs dry size delta (page fractions) | 0, 0 | 0, 0 |
+| eraser ink before draw / cut / after cut / after return | 2967 / 5729 / 3038 / 2967 | 2967 / 5729 / 3038 / 2967 |
+
+No number got worse: scroll p95 and max are lower, draw is the same within
+0.05 ms, the dry ink box during drawing equals the wet box in both runs, and
+the eraser is stable at exactly the count it started with. The original morning
+baseline (19.21 / 33.4 / 66.9 scroll, 17.39 / 17.2 / 100.1 draw) also matches
+within run-to-run noise, which is why the A/B pair is the number to trust.
+
+### 6. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass (404.52 kB, gzip 123.59 kB; +0.18 kB for the card flip).
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Visible self test run on the live app over CDP with human-timed presses:
+  `s44-pill.png` (icon row), `s44-picker.png` (card), `s44-stroke.png` (stroke
+  at 47%), `s44-marker.png` / `s44-marker2.png` (marker before and after the
+  colour change), `s44-markpicker.png` (text-mark card), `s44-selection.png`
+  (selection bar card), `s44-final.png` (clean handover).
+- Handover: Reference 3.pdf page 20, 100%, Read-only, 0 ink pixels, no marks,
+  no selection, no popover.
+
+### 7. Observation, not changed
+
+While testing the selection bar I found that dragging a marquee on the page
+does not start a pick (the marquee element stays hidden), although clicking a
+stroke selects it. The same drag fails on the previous commit with Step 44
+stashed, so this is an older gap and not caused by this step; it was left alone
+because it is outside Step 44.
+
+CHECKPOINT: Step 44 done, next is Step 45

@@ -70,6 +70,8 @@ export type PenOptions = {
   color: string;
   /** Width in the same units as PEN_SIZE (3.2 = the original pen). */
   size: number;
+  /** Opacity of the ink, 0.05..1 (1 = solid, the original pen). */
+  alpha: number;
   /** Lock the stroke to the first horizontal/vertical direction. */
   straight: boolean;
   /** Draw an even sine wave along the line (for underlines). */
@@ -92,6 +94,7 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
   type: "ballpoint",
   color: PEN_COLORS[0].value,
   size: 3.2,
+  alpha: 1,
   straight: false,
   wavy: false,
 };
@@ -164,6 +167,8 @@ export type Stroke = {
   penType?: PenType;
   color?: string;
   size?: number;
+  /** Opacity captured when drawn; missing means fully opaque. */
+  alpha?: number;
   /** Shapes only: which vector shape this stroke represents. */
   shape?: ShapeKind;
   /** Highlighter end mode captured when the stroke was drawn. */
@@ -598,6 +603,8 @@ export type HighlightOptions = {
   color: string;
   /** Width in the same units as PEN_SIZE; 18 is the original highlighter. */
   size: number;
+  /** Opacity of the multiply pass, 0.05..1 (0.45 is the original look). */
+  alpha: number;
   /** Chisel keeps flat ends, round gives rounded ends. */
   edge: HighlightEdge;
   /** Lock the stroke to the first horizontal/vertical direction. */
@@ -616,6 +623,7 @@ export const SELECT_COLORS: { name: string; value: string }[] = [
 export const DEFAULT_HIGHLIGHT_OPTIONS: HighlightOptions = {
   color: HIGHLIGHT_COLORS[0].value,
   size: HIGHLIGHT_WIDTH,
+  alpha: HIGHLIGHT_ALPHA,
   edge: "chisel",
   straight: false,
 };
@@ -867,6 +875,9 @@ export function compositeHighlight(
   // highlighter: the outline is flattened here and multiplied at the same
   // alpha, instead of being painted opaque like the shape tool's ink.
   shape?: ShapeKind,
+  // Opacity of this stroke's multiply pass. The slider sets it; a missing
+  // value keeps the original 0.45.
+  alpha: number = HIGHLIGHT_ALPHA,
 ): void {
   const scale = region?.scale ?? (pageWidthCss > 0 ? scratch.width / pageWidthCss : 1);
   const offX = region?.offsetX ?? 0;
@@ -939,7 +950,7 @@ export function compositeHighlight(
   ctx.save();
   // Identity transform so the buffer copies pixel-for-pixel (both are DPR-scaled).
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.globalAlpha = HIGHLIGHT_ALPHA;
+  ctx.globalAlpha = Math.min(1, Math.max(0.02, alpha));
   ctx.globalCompositeOperation = "multiply";
   if (clipCss) {
     const sx = Math.max(offX, Math.floor(clipCss[0] * scale) - 1);
@@ -1158,6 +1169,7 @@ export function drawShapeStroke(
   ctx.save();
   ctx.strokeStyle = stroke.color ?? INK_COLOR;
   ctx.lineWidth = Math.max(0.6, size * (pageWidthCss / INK_REFERENCE_WIDTH));
+  ctx.globalAlpha = Math.min(1, Math.max(0.02, stroke.alpha ?? 1));
   ctx.lineCap = "round";
   ctx.lineJoin = kind === "rectangle" || kind === "square" ? "miter" : "round";
   ctx.stroke(path);

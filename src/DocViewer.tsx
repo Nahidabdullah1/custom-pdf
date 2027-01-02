@@ -49,6 +49,8 @@ import {
 } from "./ink";
 import { InkPill } from "./InkPill";
 import { EraserCursor } from "./EraserCursor";
+import { MarkerCursor } from "./MarkerCursor";
+import { ColorPicker } from "./ColorPicker";
 import {
   loadHighlightOptions,
   loadPenOptions,
@@ -1766,6 +1768,11 @@ function DocViewerComponent({
   } | null>(null);
   const markPopupRef = useRef(markPopup);
   markPopupRef.current = markPopup;
+  // Custom colour card under the text-mark popup, closed with the popup.
+  const [markPicker, setMarkPicker] = useState(false);
+  useEffect(() => {
+    if (!markPopup) setMarkPicker(false);
+  }, [markPopup]);
   const markIdRef = useRef(1);
   const textMarksRef = useRef<TextMark[]>(textMarks);
   textMarksRef.current = textMarks;
@@ -4776,6 +4783,12 @@ function DocViewerComponent({
       />
 
       <EraserCursor active={activeTool === "eraser"} />
+      <MarkerCursor
+        active={activeTool === "highlighter" && inkEnabled}
+        color={highlightOptions.color}
+        edge={highlightOptions.edge}
+        size={highlightOptions.size}
+      />
 
       {markPopup && (
         <div
@@ -4797,6 +4810,25 @@ function DocViewerComponent({
               onClick={() => applyMarkColor(entry.value)}
             />
           ))}
+          <button
+            type="button"
+            className="text-mark-swatch text-mark-swatch--add"
+            title="Custom highlight colour"
+            aria-label="Custom highlight colour"
+            aria-pressed={markPicker}
+            onClick={() => setMarkPicker((open) => !open)}
+          >
+            +
+          </button>
+          {markPicker && (
+            <ColorPicker
+              color={markPopup.color}
+              alpha={0.45}
+              label="Highlight colour"
+              onCommit={({ color }) => applyMarkColor(color)}
+              onClose={() => setMarkPicker(false)}
+            />
+          )}
           <span className="text-mark-divider" aria-hidden="true" />
           <button
             type="button"

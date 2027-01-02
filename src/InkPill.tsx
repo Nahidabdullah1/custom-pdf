@@ -10,6 +10,7 @@ import type {
   AnnotationTool,
   HighlightOptions,
   PenOptions,
+  PenType,
   SelectOptions,
   ShapeKind,
   ShapeOptions,
@@ -23,6 +24,7 @@ import {
   PEN_SIZE_MIN,
   SHAPE_KINDS,
 } from "./ink";
+import { ColorPicker } from "./ColorPicker";
 
 // The floating annotation pill remembers where it was left and whether it is
 // horizontal or vertical. Stored in localStorage so it survives a restart.
@@ -159,7 +161,7 @@ function Icon({ children }: { children: ReactNode }) {
       height="17"
       fill="none"
       stroke="currentColor"
-      strokeWidth="1.8"
+      strokeWidth="1.7"
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -177,71 +179,134 @@ function CursorIcon() {
   );
 }
 
-function PenIcon({ color }: { color: string }) {
+/** Small bar under a tool icon: the straight-line mode is on. */
+function StraightMark({ color }: { color: string }) {
+  return <path d="M5.5 21.6h13" stroke={color} strokeWidth="1.7" />;
+}
+
+/**
+ * A ballpoint nib seen close up: barrel, cone and the writing ball, painted in
+ * the selected ink colour. The fountain nib below has a completely different
+ * silhouette (shoulders, slit and breather hole), so the two never read alike.
+ */
+function BallpointIcon({ color, straight }: { color: string; straight: boolean }) {
+  return (
+    <Icon>
+      <path d="M9 2.6h6v6.6l-1.9 2.6h-2.2L9 9.2z" stroke="currentColor" />
+      <path d="M9.9 11.8h4.2l-1.2 5.4h-1.8z" fill={color} stroke={color} strokeWidth="1" />
+      <circle cx="12" cy="19.02" r="1.85" fill={color} stroke="rgba(0,0,0,0.45)" strokeWidth="0.9" />
+      {straight && <StraightMark color={color} />}
+    </Icon>
+  );
+}
+
+/** A fountain-pen nib close up: shoulders, central slit and breather hole. */
+function FountainIcon({ color, straight }: { color: string; straight: boolean }) {
   return (
     <Icon>
       <path
-        d="M4 20l4.5-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L4 20z"
+        d="M12 2.8c2.4 2.6 4.4 6.2 4.9 9.6.3 2.1-1.6 4-3.5 5.9L12 19.6l-1.4-1.3c-1.9-1.9-3.8-3.8-3.5-5.9.5-3.4 2.5-7 4.9-9.6z"
         fill={color}
         fillOpacity="0.9"
+        stroke="rgba(0,0,0,0.45)"
+        strokeWidth="1"
       />
-      <path d="M13.5 7.5l3 3" />
+      <path d="M12 8.2v11.4" stroke="#ffffff" strokeWidth="1.1" />
+      <circle cx="12" cy="7.4" r="1.15" fill="#ffffff" stroke="rgba(0,0,0,0.45)" strokeWidth="0.8" />
+      {straight && <StraightMark color={color} />}
     </Icon>
   );
 }
 
-/** Ballpoint: an even-width ribbon. */
-function BallpointIcon() {
+/**
+ * A chunky marker in the selected highlighter colour. The tip shows the chosen
+ * end shape: a flat rectangular chisel or a rounded nib.
+ */
+function HighlighterIcon({
+  color,
+  edge,
+  straight,
+}: {
+  color: string;
+  edge: "chisel" | "round";
+  straight: boolean;
+}) {
   return (
     <Icon>
-      <path d="M3 12h18" strokeWidth="4" strokeLinecap="round" />
-      <path d="M6 16.5h12" strokeWidth="1" strokeOpacity="0.55" />
-    </Icon>
-  );
-}
-
-/** Fountain: a tapered ribbon that thins towards the tip. */
-function FountainIcon() {
-  return (
-    <Icon>
-      <path d="M3 10.5c7 0 12-2.5 18-5-2 6-7 12-15 13z" fill="currentColor" stroke="none" />
-    </Icon>
-  );
-}
-
-function HighlighterIcon() {
-  return (
-    <Icon>
-      <path d="M14.5 3.5l6 6-8.5 8.5H8l-2.5-2.5z" />
-      <path d="M9.5 12.5l3 3" />
-      <path d="M4 20h8" />
-    </Icon>
-  );
-}
-
-/** Five distinct shape icons: circle and ellipse never share a drawing. */
-function ShapeIcon({ kind }: { kind: ShapeKind }) {
-  return (
-    <Icon>
-      {kind === "rectangle" && <rect x="4" y="6.5" width="16" height="11" />}
-      {kind === "square" && <rect x="5.5" y="5.5" width="13" height="13" />}
-      {kind === "triangle" && <path d="M12 4.5L20 19H4z" />}
-      {kind === "pentagon" && <path d="M12 4.6L19.6 10.1L16.7 19H7.3L4.4 10.1z" />}
-      {kind === "diamond" && <path d="M12 4l8 8-8 8-8-8z" />}
-      {kind === "cloud" && (
-        <>
-          <path d="M7.4 18.2a3.4 3.4 0 0 1-.3-6.8 4.6 4.6 0 0 1 8.6-1.6 3.5 3.5 0 0 1 1.4 6.8 3 3 0 0 1-2 1.6z" />
-        </>
+      <rect
+        x="9.2"
+        y="2.6"
+        width="8.6"
+        height="9.4"
+        rx="1.6"
+        fill={color}
+        fillOpacity="0.95"
+        stroke="rgba(0,0,0,0.45)"
+        strokeWidth="1"
+      />
+      <path d="M9.2 12h8.6v2.2H9.2z" fill="rgba(35,35,35,0.72)" stroke="none" />
+      {edge === "round" ? (
+        <path
+          d="M9.9 14.2h7.2v2.1a3.6 3.6 0 0 1-7.2 0z"
+          fill={color}
+          stroke="rgba(0,0,0,0.45)"
+          strokeWidth="1"
+        />
+      ) : (
+        <path
+          d="M9.4 14.2h8.2l-1.4 5.1h-5.4z"
+          fill={color}
+          stroke="rgba(0,0,0,0.45)"
+          strokeWidth="1"
+        />
       )}
-      {kind === "circle" && <circle cx="12" cy="12" r="7" />}
-      {kind === "ellipse" && <ellipse cx="12" cy="12" rx="8.5" ry="5.5" />}
-      {kind === "line" && <path d="M4.5 19L19.5 5" />}
-      {kind === "arrow" && (
-        <>
-          <path d="M4.5 19L18.5 6" />
-          <path d="M12 5.5h7v7" />
-        </>
-      )}
+      {straight && <StraightMark color={color} />}
+    </Icon>
+  );
+}
+
+/** The pill's pen icon always shows the nib of the active pen type. */
+function PenIcon({
+  color,
+  type,
+  straight,
+}: {
+  color: string;
+  type: PenType;
+  straight: boolean;
+}) {
+  return type === "ballpoint" ? (
+    <BallpointIcon color={color} straight={straight} />
+  ) : (
+    <FountainIcon color={color} straight={straight} />
+  );
+}
+
+/** Ten distinct shape icons: circle and ellipse never share a drawing. */
+function ShapeIcon({ kind, color }: { kind: ShapeKind; color?: string }) {
+  return (
+    <Icon>
+      <g stroke={color ?? "currentColor"}>
+        {kind === "rectangle" && <rect x="4" y="6.5" width="16" height="11" />}
+        {kind === "square" && <rect x="5.5" y="5.5" width="13" height="13" />}
+        {kind === "triangle" && <path d="M12 4.5L20 19H4z" />}
+        {kind === "pentagon" && <path d="M12 4.6L19.6 10.1L16.7 19H7.3L4.4 10.1z" />}
+        {kind === "diamond" && <path d="M12 4l8 8-8 8-8-8z" />}
+        {kind === "cloud" && (
+          <>
+            <path d="M7.4 18.2a3.4 3.4 0 0 1-.3-6.8 4.6 4.6 0 0 1 8.6-1.6 3.5 3.5 0 0 1 1.4 6.8 3 3 0 0 1-2 1.6z" />
+          </>
+        )}
+        {kind === "circle" && <circle cx="12" cy="12" r="7" />}
+        {kind === "ellipse" && <ellipse cx="12" cy="12" rx="8.5" ry="5.5" />}
+        {kind === "line" && <path d="M4.5 19L19.5 5" />}
+        {kind === "arrow" && (
+          <>
+            <path d="M4.5 19L18.5 6" />
+            <path d="M12 5.5h7v7" />
+          </>
+        )}
+      </g>
     </Icon>
   );
 }
@@ -377,6 +442,10 @@ export function InkPill({
   );
   // Trash asks once inline before it clears the current page.
   const [confirmClear, setConfirmClear] = useState(false);
+  // Which colour card is expanded: the custom picker per tool.
+  const [picker, setPicker] = useState<null | "pen" | "highlighter" | "shape">(
+    null,
+  );
   const onDragChangeRef = useRef(onDragChange);
   onDragChangeRef.current = onDragChange;
 
@@ -575,7 +644,7 @@ export function InkPill({
     // The pill's backdrop-filter makes it the containing block for its fixed
     // children, so store the offset relative to the pill itself.
     setPenPos({ left: left - pr.left, top: top - pr.top });
-  }, [penOpen, vertical, resizeTick, pos, shownTop]);
+  }, [penOpen, picker, vertical, resizeTick, pos, shownTop]);
 
   // Outside click closes the popover; a press inside it must not start a pill
   // drag or reach the page.
@@ -614,7 +683,7 @@ export function InkPill({
     }
     if (top < edge) top = edge;
     setHlPos({ left: left - pr.left, top: top - pr.top });
-  }, [highlightOpen, vertical, resizeTick, pos, shownTop]);
+  }, [highlightOpen, picker, vertical, resizeTick, pos, shownTop]);
 
   useEffect(() => {
     if (!highlightOpen) return;
@@ -651,7 +720,7 @@ export function InkPill({
     }
     if (top < edge) top = edge;
     setShapePos({ left: left - pr.left, top: top - pr.top });
-  }, [shapeOpen, vertical, resizeTick, pos, shownTop]);
+  }, [shapeOpen, picker, vertical, resizeTick, pos, shownTop]);
 
   useEffect(() => {
     if (!shapeOpen) return;
@@ -831,7 +900,7 @@ export function InkPill({
             else onSelectTool("pen");
           }}
         >
-          <PenIcon color={penOptions.color} />
+          <PenIcon color={penOptions.color} type={penOptions.type} straight={penOptions.straight} />
         </button>
         <span className="ink-pill-corner" aria-hidden="true" />
       </span>
@@ -847,7 +916,11 @@ export function InkPill({
             else onSelectTool("highlighter");
           }}
         >
-          <HighlighterIcon />
+          <HighlighterIcon
+            color={highlightOptions.color}
+            edge={highlightOptions.edge}
+            straight={highlightOptions.straight}
+          />
         </button>
         <span className="ink-pill-corner" aria-hidden="true" />
       </span>
@@ -873,7 +946,7 @@ export function InkPill({
             else onSelectTool("shape");
           }}
         >
-          <ShapeIcon kind={shapeOptions.kind} />
+          <ShapeIcon kind={shapeOptions.kind} color={penOptions.color} />
         </button>
         <span className="ink-pill-corner" aria-hidden="true" />
       </span>
@@ -992,7 +1065,7 @@ export function InkPill({
               title="Ballpoint (even width)"
               onClick={() => onPenOptionsChange({ type: "ballpoint" })}
             >
-              <BallpointIcon />
+              <BallpointIcon color={penOptions.color} straight={penOptions.straight} />
             </button>
             <button
               type="button"
@@ -1002,7 +1075,7 @@ export function InkPill({
               title="Fountain (thinning)"
               onClick={() => onPenOptionsChange({ type: "fountain" })}
             >
-              <FountainIcon />
+              <FountainIcon color={penOptions.color} straight={penOptions.straight} />
             </button>
           </div>
           <div className="ink-pen-swatches" role="group" aria-label="Pen colour">
@@ -1018,7 +1091,26 @@ export function InkPill({
                 onClick={() => onPenOptionsChange({ color: entry.value })}
               />
             ))}
+            <button
+              type="button"
+              className="ink-pen-swatch ink-pen-swatch--add"
+              aria-label="Custom pen colour"
+              title="Custom colour"
+              aria-pressed={picker === "pen"}
+              onClick={() => setPicker(picker === "pen" ? null : "pen")}
+            >
+              +
+            </button>
           </div>
+          {picker === "pen" && (
+            <ColorPicker
+              color={penOptions.color}
+              alpha={penOptions.alpha ?? 1}
+              label="Pen colour"
+              onChange={({ color, alpha }) => onPenOptionsChange({ color, alpha })}
+              onClose={() => setPicker(null)}
+            />
+          )}
           <div className="ink-pen-size">
             <input
               className="ink-pen-range"
@@ -1088,7 +1180,28 @@ export function InkPill({
                 onClick={() => onHighlightOptionsChange({ color: entry.value })}
               />
             ))}
+            <button
+              type="button"
+              className="ink-pen-swatch ink-pen-swatch--add"
+              aria-label="Custom highlighter colour"
+              title="Custom colour"
+              aria-pressed={picker === "highlighter"}
+              onClick={() => setPicker(picker === "highlighter" ? null : "highlighter")}
+            >
+              +
+            </button>
           </div>
+          {picker === "highlighter" && (
+            <ColorPicker
+              color={highlightOptions.color}
+              alpha={highlightOptions.alpha ?? 0.45}
+              label="Highlighter colour"
+              onChange={({ color, alpha }) =>
+                onHighlightOptionsChange({ color, alpha })
+              }
+              onClose={() => setPicker(null)}
+            />
+          )}
           <div className="ink-pen-size">
             <input
               className="ink-hl-range"
@@ -1222,7 +1335,26 @@ export function InkPill({
                 onClick={() => onPenOptionsChange({ color: entry.value })}
               />
             ))}
+            <button
+              type="button"
+              className="ink-pen-swatch ink-pen-swatch--add"
+              aria-label="Custom shape colour"
+              title="Custom colour"
+              aria-pressed={picker === "shape"}
+              onClick={() => setPicker(picker === "shape" ? null : "shape")}
+            >
+              +
+            </button>
           </div>
+          {picker === "shape" && (
+            <ColorPicker
+              color={penOptions.color}
+              alpha={penOptions.alpha ?? 1}
+              label="Shape colour"
+              onChange={({ color, alpha }) => onPenOptionsChange({ color, alpha })}
+              onClose={() => setPicker(null)}
+            />
+          )}
           <div className="ink-pen-size">
             <input
               className="ink-pen-range"
