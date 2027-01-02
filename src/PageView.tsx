@@ -24,6 +24,7 @@ import {
   strokeBounds,
   strokeHalfWidthNorm,
   strokeInsidePolygon,
+  strokeTouchesEraser,
   transformRect,
   transformStroke,
   unionBounds,
@@ -332,9 +333,13 @@ function PageViewComponent({
     box: [number, number, number, number];
     strokes: Stroke[];
     marks: TextMark[];
+    /** A pick started with Shift adds to the existing selection. */
+    additive: boolean;
   } | null>(null);
   const selPathRef = useRef<PagePoint[]>([]);
   const selOverlayRef = useRef<HTMLDivElement | null>(null);
+  /** Live rotation readout, 0-359 degrees. */
+  const selAngleRef = useRef<HTMLDivElement | null>(null);
   const selMarqueeRef = useRef<HTMLDivElement | null>(null);
   const selLassoRef = useRef<SVGSVGElement | null>(null);
   const selLassoPathRef = useRef<SVGPolylineElement | null>(null);
@@ -448,16 +453,35 @@ function PageViewComponent({
     const boxes: ([number, number, number, number] | null)[] = [];
     for (const stroke of selectedStrokes) {
       const bounds = strokeBounds(stroke);
+      // Bounds are the centreline, so the box has to include the painted half
+      // width; a straight line would otherwise get a zero-height frame with no
+      // usable handles.
+      const pad = strokeHalfWidthNorm(stroke);
       boxes.push(
         bounds
-          ? [bounds[0], bounds[1], bounds[2] - bounds[0], bounds[3] - bounds[1]]
+          ? [
+              bounds[0] - pad,
+              bounds[1] - pad,
+              bounds[2] - bounds[0] + pad * 2,
+              bounds[3] - bounds[1] + pad * 2,
+            ]
           : null,
       );
     }
     for (const mark of selectedMarks) {
       boxes.push(unionBounds(mark.rects.map(toWidthRect)));
     }
-    return unionBounds(boxes);
+    const union = unionBounds(boxes);
+    if (!union) return null;
+    // A thin selection still needs a grabbable frame.
+    const min = 0.008;
+    const box: [number, number, number, number] = [
+      union[0],
+      union[1],
+      Math.max(union[2], min),
+      Math.max(union[3], min),
+    ];
+    return box;
   }, [selectedStrokes, selectedMarks]);
 
   const selectionBoxRef = useRef(selectionBox);
@@ -570,6 +594,7 @@ function PageViewComponent({
       box: [0, 0, 0, 0],
       strokes: [],
       marks: [],
+      additive: native.shiftKey,
     };
     showPickPreview(start, start, mode);
     const move = (event: PointerEvent) => {
@@ -590,12 +615,65 @@ function PageViewComponent({
     attachSelectionHandlers(move, up);
   }
 
+  /** A press that never dragged: select or toggle the item under the pointer. */
+  function pickAtPoint(point: PagePoint | null, additive: boolean): void {
+    const ids = new Set(selectionIds ?? []);
+    const markIds = new Set(selectionMarkIds ?? []);
+    let hit: Stroke | null = null;
+    if (point) {
+      for (const stroke of strokesByPageRef.current.get(pageIndex) ?? []) {
+        // Reach is the painted half width, so a click on a thick band works too.
+        if (strokeTouchesEraser(stroke, [point], 0)) hit = stroke;
+      }
+    }
+    let hitMark: number | null = null;
+    if (!hit && point) {
+      for (const mark of pageMarks) {
+        const inside = mark.rects.some((rect) => {
+          const r = toWidthRect(rect);
+          return (
+            point[0] >= r[0] &&
+            point[0] <= r[0] + r[2] &&
+            point[1] >= r[1] &&
+            point[1] <= r[1] + r[3]
+          );
+        });
+        if (inside) hitMark = mark.id;
+      }
+    }
+    if (hit) {
+      if (!hit.id) hit.id = newStrokeId();
+      const id = hit.id;
+      if (additive) {
+        if (ids.has(id)) ids.delete(id);
+        else ids.add(id);
+        onInkSelect(pageIndex, [...ids], [...markIds]);
+      } else {
+        onInkSelect(pageIndex, [id], []);
+      }
+      return;
+    }
+    if (hitMark !== null) {
+      if (additive) {
+        if (markIds.has(hitMark)) markIds.delete(hitMark);
+        else markIds.add(hitMark);
+        onInkSelect(pageIndex, [...ids], [...markIds]);
+      } else {
+        onInkSelect(pageIndex, [], [hitMark]);
+      }
+      return;
+    }
+    if (!additive) onInkSelectionClear();
+  }
+
   /** Pick every stroke, shape and highlight fully inside the dragged region. */
   function finishPick(mode: "marquee" | "lasso"): void {
     const path = selPathRef.current;
+    const gesture = selGestureRef.current;
+    const additive = gesture?.additive ?? false;
     selGestureRef.current = null;
     if (path.length < 2) {
-      onInkSelectionClear();
+      pickAtPoint(path[0] ?? null, additive);
       return;
     }
     let polygon: PagePoint[];
@@ -643,7 +721,13 @@ function PageViewComponent({
         markIds.push(mark.id);
       }
     }
-    onInkSelect(pageIndex, ids, markIds);
+    onInkSelect(
+      pageIndex,
+      additive ? [...new Set([...(selectionIds ?? []), ...ids])] : ids,
+      additive
+        ? [...new Set([...(selectionMarkIds ?? []), ...markIds])]
+        : markIds,
+    );
   }
 
   /** Move, resize or rotate the current selection from one pointer gesture. */
@@ -675,6 +759,7 @@ function PageViewComponent({
       box,
       strokes,
       marks,
+      additive: false,
     };
     // One undo step covers the whole gesture.
     onInkSelectionStart();
@@ -722,7 +807,12 @@ function PageViewComponent({
       } else {
         let delta =
           Math.atan2(point[1] - cy, point[0] - cx) - gesture.startAngle;
-        if (event.shiftKey) {
+        // A quarter turn is the common case, so the angle locks onto
+        // 0/90/180/270 while the pointer is within 7 degrees of it.
+        const quarter = Math.PI / 2;
+        const locked = Math.round(delta / quarter) * quarter;
+        if (Math.abs(delta - locked) < (7 * Math.PI) / 180) delta = locked;
+        else if (event.shiftKey) {
           delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12);
         }
         angle = delta;
@@ -738,6 +828,16 @@ function PageViewComponent({
           : transformRect(gesture.box, affine),
         angle,
       );
+      // Live readout while rotating; it stays upright on the screen.
+      const label = selAngleRef.current;
+      if (label) {
+        const degrees = ((Math.round((angle * 180) / Math.PI) % 360) + 360) % 360;
+        label.hidden = gesture.mode !== "rotate";
+        if (gesture.mode === "rotate") {
+          label.textContent = `${degrees}\u00b0`;
+          label.style.transform = `translate(-50%, -100%) rotate(${-degrees}deg)`;
+        }
+      }
     };
 
     const up = () => {
@@ -747,6 +847,7 @@ function PageViewComponent({
       selGestureRef.current = null;
       selAffineRef.current = null;
       applyMarkTransforms(null);
+      if (selAngleRef.current) selAngleRef.current.hidden = true;
       if (!gesture || !affine) return;
       const strokes = gesture.strokes.map((stroke) =>
         transformStroke(stroke, affine),
@@ -1739,8 +1840,12 @@ function PageViewComponent({
       // draws a new marquee or lasso (and picks a new set of items).
       const picked = pointFromEvent(e, mapping);
       const box = selectionBoxRef.current;
-      if (box && pointInBox(picked, box)) beginTransform("move", e.nativeEvent);
-      else beginPick(e.nativeEvent);
+      // Shift turns the press into an add/toggle pick, even inside the box.
+      if (!e.shiftKey && box && pointInBox(picked, box)) {
+        beginTransform("move", e.nativeEvent);
+      } else {
+        beginPick(e.nativeEvent);
+      }
       return;
     }
     mappingRef.current = mapping;
@@ -2128,7 +2233,13 @@ function PageViewComponent({
             aria-hidden="true"
             style={{
               pointerEvents: inkEnabled ? "auto" : "none",
-              cursor: inkEnabled ? (tool === "eraser" ? "none" : "crosshair") : "default",
+              cursor: inkEnabled
+                ? tool === "eraser"
+                  ? "none"
+                  : tool === "select"
+                    ? "default"
+                    : "crosshair"
+                : "default",
               // The wet stroke is always the newest one: a pen stays solid on
               // top, a highlighter previews the multiply it will get on commit.
               mixBlendMode: tool === "highlighter" ? "multiply" : "normal",
@@ -2168,6 +2279,7 @@ function PageViewComponent({
             }}
           >
             <div className="ink-select-frame" aria-hidden="true" />
+            <div ref={selAngleRef} className="ink-select-angle" hidden />
             {(["nw", "ne", "se", "sw"] as const).map((corner) => (
               <button
                 key={corner}

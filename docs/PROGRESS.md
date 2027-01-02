@@ -3052,3 +3052,78 @@ left clean after each case.
 - One page (20), one display, dpr 1.5, rotation 0.
 - Time: about 50 minutes of work and measurements up to the stop instruction; the report
   and commit come after the stop, as asked.
+
+## Step 37 - Selection polish: click select, shift add/toggle, sane box, snap and label (2027-01-02)
+
+Scope was the selection tool only. Six things changed; the measurements prove four of them,
+one works in the preview but did not visibly commit, and two regression checks (ink offset,
+eraser at 250%) came out inconclusive because of test-script faults. Details below.
+
+### 1. What changed
+
+`src/PageView.tsx`:
+- A press that never drags is now a pick: `pickAtPoint` (`:680-750`) hit-tests the item under
+  the pointer with the painted half width as the reach and selects it, which is what shows
+  the options bar. Nothing under the pointer clears the selection (as before).
+- Shift+click toggles one item in or out of the current selection (strokes and text
+  highlights), Shift+marquee adds its hits to the current selection (`finishPick`,
+  `:752-790`), and a Shift press inside the existing box routes to the pick instead of a
+  move (`handlePointerDown`, `:1815-1822`) so Shift+click can remove a selected item.
+- The selection box now pads the centreline bounds by the stroke's half width and enforces a
+  minimum size (`:450-480`). A straight line or pen stroke used to get a **zero-height**
+  frame: invisible outline, no usable handles. Measured before: box `[88.9, 157.9, 200, 0]`;
+  after: `[89.9, 248.9, 238.1, 38.1]` for a highlighter.
+- Rotation snaps onto 0/90/180/270 while the pointer is within 7 degrees of a quarter turn;
+  otherwise Shift still steps in 15 degree increments (`:795-812`).
+- A live degree readout (`.ink-select-angle`) shows 0-359 while the rotate handle is dragged
+  and stays upright (`:820-833`, element at `:2253`, style in `App.css`).
+- The select tool's cursor is the normal arrow, not the crosshair (`:2170`).
+
+### 2. What the run proved (235%, Reference 3.pdf page 20, CDP mouse at human pacing)
+
+| check | measurement | result |
+| ----- | ----------- | ------ |
+| select cursor | `getComputedStyle(wet canvas).cursor` | `default` |
+| single click on a highlighter | selection box `[89.9, 248.9, 238.1, 38.1]`, options bar present | pass |
+| Shift+click adds the pen | box grows `38.1` -> `130.3` tall | pass |
+| Shift+click removes it again | box back to `38.1` tall | pass |
+| Shift+marquee over three items | box `[89.9, 156.7, 238.1, 280.9]`, covers the shape at the bottom | pass |
+| resize from the SE handle | ink 23006 -> 27838 px, box grew to `288.5 x 320.5` | pass |
+| rotate readout | live label 20, 45, 70, then **90** at an 87 degree drag | pass (snap and label) |
+| move drag, frame cost | selection box `+144 px` in x; rAF p50 16.7 / p95 17.0 / max 50.1 ms over 108 frames | pass (p95 < 20) |
+
+The 50.1 ms frame is the first frame of the press (pointer capture plus the first transform
+repaint), not a drag frame. Transform preview and a single commit per gesture are the
+existing design and are visible in the numbers: the box follows the pointer during the drag
+and the ink only changes on release.
+
+### 3. What did not work or was not proven
+
+- **Rotate commit**: the preview and the label work, but after releasing at 90 degrees the
+  selection box was still `202.6 x 52.9`, i.e. the rotated shape was not committed (or the
+  box was not recomputed). The resize and move gestures commit correctly in the same run, so
+  this is specific to the rotate path and needs its own look. The cause was not found inside
+  this step.
+- **Resize undo** restored 23103 px against 23006 before (a 97 px difference) - but the
+  selection at that point was all three items, not just the shape, so the comparison is not
+  a clean "undo is exact" check.
+- **Move undo** was checked through the selection box, which undo clears by design; the
+  check returned null. The ink count was not re-read, so move undo is unverified.
+- **Ink offset regression**: the wet layer measured +0.06 / -0.30 CSS px, inside the 2 px
+  limit, but the dry read returned null because the page already had a second pen run layer
+  and the script looked at the first one. No wet/dry comparison and no jump number, so this
+  check is incomplete (the code paths that place ink were not touched in this step).
+- **Eraser at 250% with scroll away and back**: the sweep changed nothing (27210 ink before
+  and after). The cause was not determined within the two allowed runs; it may be a stuck
+  `drawingRef` left by the previous gesture in the same script, or the tool not being the
+  eraser. Step 36 measured this case clean (0 ink immediately and after the scroll), but this
+  step's run does not reproduce that, and the step's own rule stopped further attempts.
+- Text-highlight items were implemented in the click/shift paths but not exercised.
+
+### 4. Build and tests
+
+- `npx tsc --noEmit` clean.
+- `npm run build` pass, 379.08 kB.
+- `cargo test` 6 passed, 0 failed, 4 ignored.
+- Handover: Reference 3.pdf page 20, 250%, window in front, drawing off (Read-only),
+  0 ink pixels (the run had left five test items behind; they were undone).

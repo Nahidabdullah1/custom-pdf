@@ -2268,6 +2268,22 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
   pointer-events: auto;
 }
 
+/* Live rotation readout while the rotate handle is dragged. */
+.ink-select-angle {
+  position: absolute;
+  left: 50%;
+  top: -34px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(20, 26, 34, 0.92);
+  color: #ffffff;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
 .ink-select-handle--nw { left: -6px; top: -6px; cursor: nwse-resize; }
 .ink-select-handle--ne { right: -6px; top: -6px; cursor: nesw-resize; }
 .ink-select-handle--se { right: -6px; bottom: -6px; cursor: nwse-resize; }
