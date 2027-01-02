@@ -629,6 +629,8 @@ body {
   pointer-events: none;
   mix-blend-mode: multiply;
   z-index: 1;
+  /* A transform preview is applied around the page origin, not the box centre. */
+  transform-origin: 0 0;
 }
 
 .text-layer {
@@ -2180,4 +2182,141 @@ html[data-theme="light"] .toolbar-button--strong:hover:not(:disabled) {
 /* Shapes are opaque vectors that stack in drawing order like pen runs. */
 .ink-layer--shape {
   mix-blend-mode: normal;
+}
+
+/* ---- Select tool ------------------------------------------------------- */
+/* Marquee rectangle and lasso loop: previews only, never hit targets. */
+.ink-marquee {
+  position: absolute;
+  display: none;
+  border: 1px dashed rgba(90, 160, 255, 0.95);
+  background: rgba(90, 160, 255, 0.12);
+  pointer-events: none;
+  z-index: 60;
+}
+
+.ink-lasso {
+  position: absolute;
+  inset: 0;
+  display: none;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 60;
+}
+
+.ink-lasso polyline {
+  fill: rgba(90, 160, 255, 0.12);
+  stroke: rgba(90, 160, 255, 0.95);
+  stroke-width: 0.25;
+  stroke-dasharray: 1.2 0.9;
+  vector-effect: non-scaling-stroke;
+}
+
+/* The box itself never takes the pointer: the page canvas underneath decides
+   whether a drag moves the selection or starts a new pick. */
+.ink-select {
+  position: absolute;
+  pointer-events: none;
+  transform-origin: 50% 50%;
+}
+
+.ink-select-frame {
+  position: absolute;
+  inset: 0;
+  border: 1px solid rgba(90, 160, 255, 0.95);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35);
+}
+
+.ink-select-handle {
+  position: absolute;
+  box-sizing: border-box;
+  width: 11px;
+  height: 11px;
+  padding: 0;
+  border: 1px solid rgba(40, 110, 210, 0.95);
+  border-radius: 2px;
+  background: #ffffff;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ink-select--live .ink-select-handle {
+  pointer-events: auto;
+}
+
+.ink-select-handle--nw { left: -6px; top: -6px; cursor: nwse-resize; }
+.ink-select-handle--ne { right: -6px; top: -6px; cursor: nesw-resize; }
+.ink-select-handle--se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.ink-select-handle--sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+
+.ink-select-handle--rotate {
+  left: 50%;
+  top: -26px;
+  width: 12px;
+  height: 12px;
+  margin-left: -6px;
+  border-radius: 50%;
+  cursor: grab;
+}
+
+.ink-select--live .ink-select-handle--rotate::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 11px;
+  width: 1px;
+  height: 15px;
+  background: rgba(90, 160, 255, 0.95);
+}
+
+/* Floating action bar: colours, duplicate, delete. */
+.ink-select-bar {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 34px);
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border: 1px solid var(--pill-border);
+  border-radius: 10px;
+  background: var(--pill-bg);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  pointer-events: none;
+  z-index: 3;
+}
+
+.ink-select--live .ink-select-bar {
+  pointer-events: auto;
+}
+
+.ink-select-swatch {
+  box-sizing: border-box;
+  width: 17px;
+  height: 17px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.22);
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.ink-select-swatch:hover {
+  transform: scale(1.12);
+}
+
+.ink-select-action {
+  padding: 3px 7px;
+  border: 1px solid var(--pill-border);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--pill-fg);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.ink-select-action:hover {
+  background-color: var(--pill-hover);
 }

@@ -34,6 +34,7 @@ import {
 import {
   HIGHLIGHT_COLORS,
   mappingFor,
+  newStrokeId,
   splitStrokeByEraser,
   createInkBus,
   strokeBounds,
@@ -43,6 +44,7 @@ import {
   type HighlightOptions,
   type PagePoint,
   type PenOptions,
+  type SelectOptions,
   type ShapeOptions,
   type Stroke,
 } from "./ink";
@@ -52,11 +54,13 @@ import {
   loadEraserOptions,
   loadHighlightOptions,
   loadPenOptions,
+  loadSelectOptions,
   loadShapeOptions,
   readLastPage,
   saveEraserOptions,
   saveHighlightOptions,
   savePenOptions,
+  saveSelectOptions,
   saveShapeOptions,
   writeLastPage,
 } from "./settings";
@@ -597,6 +601,19 @@ function DocViewerComponent({
   const [highlightOpen, setHighlightOpen] = useState(false);
   const highlightOpenRef = useRef(false);
   highlightOpenRef.current = highlightOpen;
+  const [selectOptions, setSelectOptions] =
+    useState<SelectOptions>(loadSelectOptions);
+  const [selectOpen, setSelectOpen] = useState(false);
+  const selectOpenRef = useRef(false);
+  selectOpenRef.current = selectOpen;
+  // Items picked with the select tool: stroke ids plus text-mark ids on one page.
+  const [inkSelection, setInkSelection] = useState<{
+    page: number;
+    ids: string[];
+    markIds: number[];
+  } | null>(null);
+  const inkSelectionRef = useRef(inkSelection);
+  inkSelectionRef.current = inkSelection;
   const [eraserOptions, setEraserOptions] =
     useState<EraserOptions>(loadEraserOptions);
   const [eraserOpen, setEraserOpen] = useState(false);
@@ -1816,6 +1833,9 @@ function DocViewerComponent({
     if (!snap) return;
     redoStackRef.current.push(snapshotNow());
     applySnapshot(snap);
+    // Snapshots restore whole arrays, so item handles would point at objects
+    // that are no longer on the page.
+    setInkSelection(null);
   }, [applySnapshot, snapshotNow]);
 
   const handleRedo = useCallback(() => {
@@ -1824,6 +1844,7 @@ function DocViewerComponent({
     if (!snap) return;
     undoStackRef.current.push(snapshotNow());
     applySnapshot(snap);
+    setInkSelection(null);
   }, [applySnapshot, snapshotNow]);
 
   // ---- Eraser -------------------------------------------------------------
@@ -1934,13 +1955,42 @@ function DocViewerComponent({
         }
       }
 
-      // Text-snapped highlights count as highlighter ink.
+      // Text-snapped highlights count as highlighter ink. A mark stores its
+      // boxes per axis (each 0..1 of its own axis) while the eraser path is
+      // normalized by page width, so y and h are scaled by the page ratio
+      // before any distance test; otherwise a mark below the top of the page
+      // is never hit and text highlights cannot be erased.
       if (eraseHighlight && textMarksRef.current.length > 0) {
+        const pageInfo = doc?.info.pages[pageIndex];
+        const quarterTurn = rotation % 180 !== 0;
+        const aspect =
+          pageInfo && pageInfo.width > 0 && pageInfo.height > 0
+            ? quarterTurn
+              ? pageInfo.width / pageInfo.height
+              : pageInfo.height / pageInfo.width
+            : 1;
+        const toWidth = (
+          rect: [number, number, number, number],
+        ): [number, number, number, number] => [
+          rect[0],
+          rect[1] * aspect,
+          rect[2],
+          rect[3] * aspect,
+        ];
+        const fromWidth = (
+          rect: [number, number, number, number],
+        ): [number, number, number, number] => [
+          rect[0],
+          rect[1] / aspect,
+          rect[2],
+          rect[3] / aspect,
+        ];
         if (options.mode === "whole") {
           const hitIds = new Set<number>();
           for (const mark of textMarksRef.current) {
             if (mark.page !== pageIndex) continue;
-            const touches = mark.rects.some((rect) => {
+            const touches = mark.rects.some((axisRect) => {
+              const rect = toWidth(axisRect);
               if (!near([rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]])) {
                 return false;
               }
@@ -1966,8 +2016,8 @@ function DocViewerComponent({
               continue;
             }
             const rects: TextMark["rects"] = [];
-            for (const rect of mark.rects) {
-              let pieces: TextMark["rects"] = [rect];
+            for (const axisRect of mark.rects) {
+              let pieces: TextMark["rects"] = [toWidth(axisRect)];
               for (const [sx, sy] of samples) {
                 const kept: TextMark["rects"] = [];
                 for (const piece of pieces) {
@@ -1975,13 +2025,14 @@ function DocViewerComponent({
                   if (cut === null) kept.push(piece);
                   else {
                     touched = true;
+                    for (const shard of cut) grow(shard);
                     kept.push(...cut);
                   }
                 }
                 pieces = kept;
                 if (pieces.length === 0) break;
               }
-              rects.push(...pieces);
+              rects.push(...pieces.map(fromWidth));
             }
             if (rects.length > 0) next.push({ ...mark, rects });
           }
@@ -2016,7 +2067,7 @@ function DocViewerComponent({
         bumpInk();
       }
     },
-    [pushUndo, bumpInk],
+    [pushUndo, bumpInk, doc, rotation],
   );
 
   const openSelectionPopup = useCallback(() => {
@@ -2401,6 +2452,10 @@ function DocViewerComponent({
     saveShapeOptions(shapeOptions);
   }, [shapeOptions]);
 
+  useEffect(() => {
+    saveSelectOptions(selectOptions);
+  }, [selectOptions]);
+
   // Any full ink change (draw, undo, clear) repaints every page through the
   // normal prop path; the erase bus only carries the clipped regions.
   useEffect(() => {
@@ -2423,7 +2478,11 @@ function DocViewerComponent({
       if (next !== "pen") setPenOpen(false);
       if (next !== "highlighter") setHighlightOpen(false);
       if (next !== "eraser") setEraserOpen(false);
-    if (next !== "shape") setShapeOpen(false);
+      if (next !== "shape") setShapeOpen(false);
+      if (next !== "select") {
+        setSelectOpen(false);
+        setInkSelection(null);
+      }
       inkEnabledRef.current = next !== "read";
       setActiveTool(next);
       setPillCollapsed(next === "read");
@@ -3815,6 +3874,11 @@ function DocViewerComponent({
       setShapeOpen(false);
       return;
     }
+    if (e.key === "Escape" && selectOpenRef.current) {
+      e.preventDefault();
+      setSelectOpen(false);
+      return;
+    }
     if (e.key === "Escape" && eraserOpenRef.current) {
         e.preventDefault();
         setEraserOpen(false);
@@ -3971,11 +4035,159 @@ function DocViewerComponent({
     (pageIndex: number, stroke: Stroke) => {
       // One undo step per finished stroke.
       pushUndo(snapshotNow());
+      // Every committed stroke carries an identity, so the select tool can pick
+      // it and a transform can keep pointing at the same item.
+      const committed: Stroke = { ...stroke, id: stroke.id ?? newStrokeId() };
       const list = strokesByPageRef.current.get(pageIndex);
-      if (list) list.push(stroke);
-      else strokesByPageRef.current.set(pageIndex, [stroke]);
+      if (list) list.push(committed);
+      else strokesByPageRef.current.set(pageIndex, [committed]);
       // Re-render the page so the finished stroke gets its own layer in drawing
       // order (a tool change starts a new run, a repeat joins the last one).
+      setInkVersion((version) => version + 1);
+      // A freshly created shape arrives selected, with its handles ready.
+      if (committed.tool === "shape") {
+        setInkSelection({ page: pageIndex, ids: [committed.id as string], markIds: [] });
+      }
+    },
+    [pushUndo, snapshotNow],
+  );
+
+  // ---- Ink selection ------------------------------------------------------
+  const handleSelectIds = useCallback(
+    (page: number, ids: string[], markIds: number[]) => {
+      setInkSelection(
+        ids.length > 0 || markIds.length > 0 ? { page, ids, markIds } : null,
+      );
+    },
+    [],
+  );
+
+  const handleSelectionClear = useCallback(() => setInkSelection(null), []);
+
+  /** One undo step for a whole transform, recolour, duplicate or delete. */
+  const handleSelectionStart = useCallback(() => {
+    if (drawingRef.current) return;
+    pushUndo(snapshotNow());
+  }, [pushUndo, snapshotNow]);
+
+  // A transform finished: swap the originals for their transformed copies.
+  const handleSelectionCommit = useCallback(
+    (page: number, strokes: Stroke[], marks: TextMark[]) => {
+      const list = strokesByPageRef.current.get(page);
+      if (list && strokes.length > 0) {
+        const byId = new Map<string, Stroke>();
+        for (const stroke of strokes) if (stroke.id) byId.set(stroke.id, stroke);
+        strokesByPageRef.current.set(
+          page,
+          list.map((stroke) =>
+            stroke.id && byId.has(stroke.id)
+              ? (byId.get(stroke.id) as Stroke)
+              : stroke,
+          ),
+        );
+      }
+      if (marks.length > 0) {
+        const byId = new Map<number, TextMark>();
+        for (const mark of marks) byId.set(mark.id, mark);
+        const next = textMarksRef.current.map((mark) => byId.get(mark.id) ?? mark);
+        textMarksRef.current = next;
+        setTextMarks(next);
+      }
+      setInkVersion((version) => version + 1);
+    },
+    [],
+  );
+
+  const handleSelectionDelete = useCallback(
+    (page: number, ids: string[], markIds: number[]) => {
+      if (ids.length === 0 && markIds.length === 0) return;
+      pushUndo(snapshotNow());
+      const gone = new Set(ids);
+      const list = strokesByPageRef.current.get(page);
+      if (list && ids.length > 0) {
+        const next = list.filter((stroke) => !stroke.id || !gone.has(stroke.id));
+        if (next.length > 0) strokesByPageRef.current.set(page, next);
+        else strokesByPageRef.current.delete(page);
+      }
+      if (markIds.length > 0) {
+        const goneMarks = new Set(markIds);
+        const next = textMarksRef.current.filter((mark) => !goneMarks.has(mark.id));
+        textMarksRef.current = next;
+        setTextMarks(next);
+      }
+      setInkSelection(null);
+      setInkVersion((version) => version + 1);
+    },
+    [pushUndo, snapshotNow],
+  );
+
+  const handleSelectionDuplicate = useCallback(
+    (page: number, ids: string[], markIds: number[]) => {
+      if (ids.length === 0 && markIds.length === 0) return;
+      pushUndo(snapshotNow());
+      const offset = 0.03;
+      const shift = (value: number): number => value + offset;
+      const gone = new Set(ids);
+      const list = strokesByPageRef.current.get(page) ?? [];
+      const clones: Stroke[] = [];
+      for (const stroke of list) {
+        if (!stroke.id || !gone.has(stroke.id)) continue;
+        clones.push({
+          ...stroke,
+          id: newStrokeId(),
+          points: stroke.points.map(([x, y]) => [shift(x), shift(y)] as PagePoint),
+        });
+      }
+      if (clones.length > 0) {
+        strokesByPageRef.current.set(page, [...list, ...clones]);
+      }
+      const newMarks: TextMark[] = [];
+      if (markIds.length > 0) {
+        const goneMarks = new Set(markIds);
+        for (const mark of textMarksRef.current) {
+          if (!goneMarks.has(mark.id)) continue;
+          newMarks.push({
+            ...mark,
+            id: markIdRef.current++,
+            rects: mark.rects.map(([x, y, w, h]) => [shift(x), shift(y), w, h]),
+          });
+        }
+        const next = [...textMarksRef.current, ...newMarks];
+        textMarksRef.current = next;
+        setTextMarks(next);
+      }
+      setInkSelection({
+        page,
+        ids: clones.map((stroke) => stroke.id as string),
+        markIds: newMarks.map((mark) => mark.id),
+      });
+      setInkVersion((version) => version + 1);
+    },
+    [pushUndo, snapshotNow],
+  );
+
+  const handleSelectionRecolor = useCallback(
+    (page: number, ids: string[], markIds: number[], color: string) => {
+      if (ids.length === 0 && markIds.length === 0) return;
+      pushUndo(snapshotNow());
+      const picked = new Set(ids);
+      const list = strokesByPageRef.current.get(page);
+      if (list && ids.length > 0) {
+        strokesByPageRef.current.set(
+          page,
+          list.map((stroke) =>
+            stroke.id && picked.has(stroke.id) ? { ...stroke, color } : stroke,
+          ),
+        );
+      }
+      if (markIds.length > 0) {
+        const pickedMarks = new Set(markIds);
+        const next = textMarksRef.current.map((mark) =>
+          pickedMarks.has(mark.id) ? { ...mark, color } : mark,
+        );
+        textMarksRef.current = next;
+        setTextMarks(next);
+      }
       setInkVersion((version) => version + 1);
     },
     [pushUndo, snapshotNow],
@@ -4554,6 +4766,12 @@ function DocViewerComponent({
         shapeOptions={shapeOptions}
         shapeOpen={shapeOpen}
         onShapeOpenChange={setShapeOpen}
+        selectOptions={selectOptions}
+        onSelectOptionsChange={(patch) =>
+          setSelectOptions((current) => ({ ...current, ...patch }))
+        }
+        selectOpen={selectOpen}
+        onSelectOpenChange={setSelectOpen}
         onShapeOptionsChange={(patch) =>
           setShapeOptions((current) => ({ ...current, ...patch }))
         }
@@ -4686,6 +4904,24 @@ function DocViewerComponent({
                     highlightOptions={highlightOptions}
                     eraserOptions={eraserOptions}
                     shapeOptions={shapeOptions}
+                    selectOptions={selectOptions}
+                    selectionIds={
+                      inkSelection && inkSelection.page === index
+                        ? inkSelection.ids
+                        : null
+                    }
+                    selectionMarkIds={
+                      inkSelection && inkSelection.page === index
+                        ? inkSelection.markIds
+                        : null
+                    }
+                    onInkSelect={handleSelectIds}
+                    onInkSelectionClear={handleSelectionClear}
+                    onInkSelectionStart={handleSelectionStart}
+                    onInkSelectionCommit={handleSelectionCommit}
+                    onInkSelectionDelete={handleSelectionDelete}
+                    onInkSelectionDuplicate={handleSelectionDuplicate}
+                    onInkSelectionRecolor={handleSelectionRecolor}
                     inkBusRef={inkBusRef}
                     onEraseStart={beginErase}
                     onEraseSegment={eraseSegment}

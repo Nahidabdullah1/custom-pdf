@@ -38,6 +38,10 @@ export type PenOptions = {
   color: string;
   /** Width in the same units as PEN_SIZE (3.2 = the original pen). */
   size: number;
+  /** Lock the stroke to the first horizontal/vertical direction. */
+  straight: boolean;
+  /** Draw an even sine wave along the line (for underlines). */
+  wavy: boolean;
 };
 
 export const PEN_COLORS: { name: string; value: string }[] = [
@@ -56,10 +60,54 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
   type: "ballpoint",
   color: PEN_COLORS[0].value,
   size: 3.2,
+  straight: false,
+  wavy: false,
 };
 
+/** Wavy pen: amplitude and wavelength in CSS px at the reference width. */
+const WAVE_AMPLITUDE_CSS = 4;
+const WAVE_LENGTH_CSS = 26;
+
+/**
+ * Replace a straight drag with an even sine wave along the line from start to
+ * end, offset perpendicular to it. Used for hand-drawn underlines.
+ */
+export function wavyPoints(
+  from: PagePoint,
+  to: PagePoint,
+  pageWidthCss: number,
+): PagePoint[] {
+  const dx = to[0] - from[0];
+  const dy = to[1] - from[1];
+  const lengthCss = Math.hypot(dx, dy) * pageWidthCss;
+  if (lengthCss < 1 || pageWidthCss <= 0) return [from, to];
+  const scale = pageWidthCss / INK_REFERENCE_WIDTH;
+  const amplitude = WAVE_AMPLITUDE_CSS / pageWidthCss;
+  const wavelength = Math.max(6, WAVE_LENGTH_CSS * scale) / pageWidthCss;
+  const steps = Math.max(8, Math.min(600, Math.ceil(lengthCss / 2)));
+  const nx = lengthCss > 0 ? -dy / Math.hypot(dx, dy) : 0;
+  const ny = lengthCss > 0 ? dx / Math.hypot(dx, dy) : 0;
+  const points: PagePoint[] = [];
+  for (let i = 0; i <= steps; i++) {
+    const t = i / steps;
+    const wave = Math.sin((t * lengthCss) / wavelength * Math.PI * 2) * amplitude;
+    points.push([from[0] + dx * t + nx * wave, from[1] + dy * t + ny * wave]);
+  }
+  return points;
+}
+
 /** Tool selected in the floating annotation pill. */
-export type AnnotationTool = "read" | Tool | "eraser";
+export type AnnotationTool = "read" | Tool | "eraser" | "select";
+
+/** How the select tool collects items: a rectangle or a freehand lasso. */
+export type SelectMode = "marquee" | "lasso";
+
+export type SelectOptions = {
+  mode: SelectMode;
+};
+
+export const DEFAULT_SELECT_OPTIONS: SelectOptions = { mode: "marquee" };
+
 
 /** Eraser behaviour: remove whole strokes or only the touched part. */
 export type EraserMode = "whole" | "partial";
@@ -89,6 +137,8 @@ export const DEFAULT_ERASER_OPTIONS: EraserOptions = {
 export type PagePoint = [number, number];
 
 export type Stroke = {
+  /** Stable identity, assigned when the stroke is committed or first selected. */
+  id?: string;
   tool: Tool;
   points: PagePoint[];
   /** Pen only; missing means the original fountain pen in the ink colour. */
@@ -447,6 +497,15 @@ export type HighlightOptions = {
   straight: boolean;
 };
 
+
+/** Colour presets in the selection bar: pen and highlighter colours. */
+export const SELECT_COLORS: { name: string; value: string }[] = [
+  ...PEN_COLORS,
+  ...HIGHLIGHT_COLORS.filter(
+    (entry) => !PEN_COLORS.some((pen) => pen.value === entry.value),
+  ),
+];
+
 export const DEFAULT_HIGHLIGHT_OPTIONS: HighlightOptions = {
   color: HIGHLIGHT_COLORS[0].value,
   size: HIGHLIGHT_WIDTH,
@@ -634,14 +693,28 @@ function buildChiselPath(
   if (rounded) {
     traceEdge(path, left, false, true);
     traceEdge(path, right, true, false);
-  } else {
-    // OneNote-style chisel: a plain polygon. Constant width, sharp corners,
-    // and both ends are straight cuts perpendicular to the stroke direction.
-    path.moveTo(left[0][0], left[0][1]);
-    for (let i = 1; i < left.length; i++) path.lineTo(left[i][0], left[i][1]);
-    for (let i = right.length - 1; i >= 0; i--) path.lineTo(right[i][0], right[i][1]);
+    path.closePath();
+    return path;
   }
-  path.closePath();
+  // OneNote-style chisel: one quadrilateral per sample span. Every span except
+  // the two ends is extended by half a stroke width along its own direction, so
+  // consecutive spans overlap and a sudden stop or a sharp turn cannot leave a
+  // transparent hole. Only the outer two edges stay flush (flat perpendicular
+  // cuts) and every corner stays sharp.
+  for (let i = 1; i < n; i++) {
+    const dx = xs[i] - xs[i - 1];
+    const dy = ys[i] - ys[i - 1];
+    const length = Math.hypot(dx, dy) || 1;
+    const ux = dx / length;
+    const uy = dy / length;
+    const back = i === 1 ? 0 : half;
+    const forward = i === n - 1 ? 0 : half;
+    path.moveTo(left[i - 1][0] - ux * back, left[i - 1][1] - uy * back);
+    path.lineTo(left[i][0] + ux * forward, left[i][1] + uy * forward);
+    path.lineTo(right[i][0] + ux * forward, right[i][1] + uy * forward);
+    path.lineTo(right[i - 1][0] - ux * back, right[i - 1][1] - uy * back);
+    path.closePath();
+  }
   return path;
 }
 
@@ -1025,4 +1098,132 @@ export function createInkBus(): InkChangeBus {
       for (const fn of set) fn(rect);
     },
   };
+}
+
+/** Row-major 2D affine: x' = a x + c y + e, y' = b x + d y + f. */
+export type Affine = [number, number, number, number, number, number];
+
+let strokeIdCounter = 0;
+
+/** Unique identity for a stroke, used by the selection engine. */
+export function newStrokeId(): string {
+  strokeIdCounter += 1;
+  return `k${strokeIdCounter.toString(36)}w${Date.now().toString(36)}`;
+}
+
+/** Identity transform. */
+export const IDENTITY_AFFINE: Affine = [1, 0, 0, 1, 0, 0];
+
+export function applyAffine(m: Affine, point: PagePoint): PagePoint {
+  return [m[0] * point[0] + m[2] * point[1] + m[4], m[1] * point[0] + m[3] * point[1] + m[5]];
+}
+
+/** Scale and rotate around a pivot, in page-width units. */
+export function affineAround(
+  pivot: PagePoint,
+  scaleX: number,
+  scaleY: number,
+  radians: number,
+): Affine {
+  const cos = Math.cos(radians);
+  const sin = Math.sin(radians);
+  const a = cos * scaleX;
+  const b = sin * scaleX;
+  const c = -sin * scaleY;
+  const d = cos * scaleY;
+  return [
+    a,
+    b,
+    c,
+    d,
+    pivot[0] - a * pivot[0] - c * pivot[1],
+    pivot[1] - b * pivot[0] - d * pivot[1],
+  ];
+}
+
+/** A copy of the stroke with every point mapped through the transform. */
+export function transformStroke(stroke: Stroke, m: Affine): Stroke {
+  return {
+    ...stroke,
+    points: stroke.points.map((point) => applyAffine(m, point)),
+  };
+}
+
+/** Axis-aligned bounds of a transformed [x, y, width, height] box. */
+export function transformRect(
+  rect: [number, number, number, number],
+  m: Affine,
+): [number, number, number, number] {
+  const corners: PagePoint[] = [
+    [rect[0], rect[1]],
+    [rect[0] + rect[2], rect[1]],
+    [rect[0], rect[1] + rect[3]],
+    [rect[0] + rect[2], rect[1] + rect[3]],
+  ].map((point) => applyAffine(m, point as PagePoint));
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of corners) {
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+  }
+  return [minX, minY, maxX - minX, maxY - minY];
+}
+
+/** True when every corner of the rect lies inside the polygon. */
+export function rectInsidePolygon(
+  rect: [number, number, number, number],
+  polygon: PagePoint[],
+): boolean {
+  if (polygon.length < 3) return false;
+  const corners: PagePoint[] = [
+    [rect[0], rect[1]],
+    [rect[0] + rect[2], rect[1]],
+    [rect[0], rect[1] + rect[3]],
+    [rect[0] + rect[2], rect[1] + rect[3]],
+  ];
+  return corners.every((corner) => pointInPolygon(corner, polygon));
+}
+
+/** Ray casting point-in-polygon test. */
+export function pointInPolygon(point: PagePoint, polygon: PagePoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const [xi, yi] = polygon[i];
+    const [xj, yj] = polygon[j];
+    const crosses = yi > point[1] !== yj > point[1];
+    if (crosses && point[0] < ((xj - xi) * (point[1] - yi)) / (yj - yi) + xi) {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+/** True when the whole stroke sits inside the polygon. */
+export function strokeInsidePolygon(stroke: Stroke, polygon: PagePoint[]): boolean {
+  const points = stroke.shape ? shapeHitPoints(stroke) : stroke.points;
+  if (points.length === 0) return false;
+  return points.every((point) => pointInPolygon(point, polygon));
+}
+
+/** Full bounding box of a mixed selection, or null when it is empty. */
+export function unionBounds(
+  boxes: ([number, number, number, number] | null)[],
+): [number, number, number, number] | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const box of boxes) {
+    if (!box) continue;
+    if (box[0] < minX) minX = box[0];
+    if (box[1] < minY) minY = box[1];
+    if (box[0] + box[2] > maxX) maxX = box[0] + box[2];
+    if (box[1] + box[3] > maxY) maxY = box[1] + box[3];
+  }
+  if (minX === Infinity) return null;
+  return [minX, minY, maxX - minX, maxY - minY];
 }

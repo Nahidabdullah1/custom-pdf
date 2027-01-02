@@ -11,6 +11,7 @@ import type {
   EraserOptions,
   HighlightOptions,
   PenOptions,
+  SelectOptions,
   ShapeKind,
   ShapeOptions,
 } from "./ink";
@@ -139,6 +140,11 @@ type InkPillProps = {
   onShapeOptionsChange: (patch: Partial<ShapeOptions>) => void;
   shapeOpen: boolean;
   onShapeOpenChange: (open: boolean) => void;
+  /** Select tool mode (marquee or lasso). */
+  selectOptions: SelectOptions;
+  onSelectOptionsChange: (patch: Partial<SelectOptions>) => void;
+  selectOpen: boolean;
+  onSelectOpenChange: (open: boolean) => void;
   /** Eraser mode, size and filters used by the next erase gesture. */
   eraserOptions: EraserOptions;
   onEraserOptionsChange: (patch: Partial<EraserOptions>) => void;
@@ -240,6 +246,22 @@ function ShapeIcon({ kind }: { kind: ShapeKind }) {
   );
 }
 
+/** Select: a dashed marquee, or the lasso loop, matching the current mode. */
+function SelectIcon({ mode }: { mode: "marquee" | "lasso" }) {
+  return (
+    <Icon>
+      {mode === "marquee" ? (
+        <rect x="3.5" y="4.5" width="17" height="15" strokeDasharray="3 2.4" />
+      ) : (
+        <path
+          d="M12 4.5c4.5 0 8 2.6 8 6s-3 5.2-6.2 5.9c-2.6.6-4.1-.8-5.5-.2-1.6.7-3.3.2-3.9-1.3-.5-1.4.5-2.6 2-3.2M12 4.5c-4.5 0-8 2-8 5.4"
+          strokeDasharray="3 2.4"
+        />
+      )}
+    </Icon>
+  );
+}
+
 function UndoIcon() {
   return (
     <Icon>
@@ -306,6 +328,10 @@ export function InkPill({
   onShapeOptionsChange,
   shapeOpen,
   onShapeOpenChange,
+  selectOptions,
+  onSelectOptionsChange,
+  selectOpen,
+  onSelectOpenChange,
   eraserOptions,
   onEraserOptionsChange,
   eraserOpen,
@@ -351,6 +377,11 @@ export function InkPill({
   const shapePopoverRef = useRef<HTMLDivElement | null>(null);
   const shapeButtonRef = useRef<HTMLSpanElement | null>(null);
   const [shapePos, setShapePos] = useState<{ left: number; top: number } | null>(
+    null,
+  );
+  const selectPopoverRef = useRef<HTMLDivElement | null>(null);
+  const selectButtonRef = useRef<HTMLSpanElement | null>(null);
+  const [selectPos, setSelectPos] = useState<{ left: number; top: number } | null>(
     null,
   );
   // Trash asks once inline before it clears the current page.
@@ -671,6 +702,43 @@ export function InkPill({
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [shapeOpen, onShapeOpenChange]);
 
+  // Select options popover: same measured placement as the other cards.
+  useLayoutEffect(() => {
+    if (!selectOpen) return;
+    const pill = pillRef.current;
+    const pop = selectPopoverRef.current;
+    if (!pill || !pop) return;
+    const pr = pill.getBoundingClientRect();
+    const pw = pop.offsetWidth || 196;
+    const ph = pop.offsetHeight || 110;
+    const gap = 8;
+    const edge = 8;
+    let left = vertical ? pr.right + gap : pr.left;
+    let top = vertical ? pr.top : pr.bottom + gap;
+    if (left + pw > window.innerWidth - edge) {
+      left = vertical ? pr.left - pw - gap : window.innerWidth - pw - edge;
+    }
+    if (left < edge) left = edge;
+    if (top + ph > window.innerHeight - edge) {
+      top = pr.top - ph - gap;
+    }
+    if (top < edge) top = edge;
+    setSelectPos({ left: left - pr.left, top: top - pr.top });
+  }, [selectOpen, vertical, resizeTick, pos, shownTop]);
+
+  useEffect(() => {
+    if (!selectOpen) return;
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (selectPopoverRef.current?.contains(target)) return;
+      if (selectButtonRef.current?.contains(target)) return;
+      onSelectOpenChange(false);
+    };
+    window.addEventListener("pointerdown", onDown, true);
+    return () => window.removeEventListener("pointerdown", onDown, true);
+  }, [selectOpen, onSelectOpenChange]);
+
   useEffect(() => {
     if (!eraserOpen) return;
     const onDown = (e: PointerEvent) => {
@@ -864,6 +932,22 @@ export function InkPill({
         </button>
         <span className="ink-pill-corner" aria-hidden="true" />
       </span>
+      <span className="ink-pill-pen" ref={selectButtonRef}>
+        <button
+          type="button"
+          className="ink-pill-btn"
+          aria-label="Select"
+          aria-pressed={tool === "select"}
+          data-tooltip={tool === "select" ? "Select options" : "Select"}
+          onClick={() => {
+            if (tool === "select") onSelectOpenChange(!selectOpen);
+            else onSelectTool("select");
+          }}
+        >
+          <SelectIcon mode={selectOptions.mode} />
+        </button>
+        <span className="ink-pill-corner" aria-hidden="true" />
+      </span>
       <span className="ink-pill-sep" aria-hidden="true" />
       {renderButton(
         "undo",
@@ -1011,6 +1095,26 @@ export function InkPill({
               }}
             />
           </div>
+          <div className="ink-pen-row" role="group" aria-label="Pen line">
+            <button
+              type="button"
+              className="ink-hl-straight"
+              aria-label="Straight pen line"
+              aria-pressed={penOptions.straight}
+              onClick={() => onPenOptionsChange({ straight: !penOptions.straight })}
+            >
+              Straight line
+            </button>
+            <button
+              type="button"
+              className="ink-hl-straight"
+              aria-label="Wavy pen line"
+              aria-pressed={penOptions.wavy}
+              onClick={() => onPenOptionsChange({ wavy: !penOptions.wavy })}
+            >
+              Wavy line
+            </button>
+          </div>
         </div>
       )}
       {highlightOpen && (
@@ -1093,6 +1197,41 @@ export function InkPill({
               }
             >
               Straight line
+            </button>
+          </div>
+        </div>
+      )}
+      {selectOpen && (
+        <div
+          ref={selectPopoverRef}
+          className={`ink-pen-popover${vertical ? " ink-pen-popover--vertical" : ""}`}
+          role="dialog"
+          aria-label="Select options"
+          style={{
+            left: `${selectPos?.left ?? 0}px`,
+            top: `${selectPos?.top ?? 0}px`,
+            visibility: selectPos ? "visible" : "hidden",
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="ink-pen-row" role="group" aria-label="Selection mode">
+            <button
+              type="button"
+              className="ink-hl-edge"
+              aria-label="Marquee select"
+              aria-pressed={selectOptions.mode === "marquee"}
+              onClick={() => onSelectOptionsChange({ mode: "marquee" })}
+            >
+              Marquee
+            </button>
+            <button
+              type="button"
+              className="ink-hl-edge"
+              aria-label="Lasso select"
+              aria-pressed={selectOptions.mode === "lasso"}
+              onClick={() => onSelectOptionsChange({ mode: "lasso" })}
+            >
+              Lasso
             </button>
           </div>
         </div>

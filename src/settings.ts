@@ -6,6 +6,7 @@ import {
   DEFAULT_ERASER_OPTIONS,
   DEFAULT_HIGHLIGHT_OPTIONS,
   DEFAULT_PEN_OPTIONS,
+  DEFAULT_SELECT_OPTIONS,
   DEFAULT_SHAPE_OPTIONS,
   ERASER_SIZE_MAX,
   ERASER_SIZE_MIN,
@@ -20,6 +21,7 @@ import {
   type HighlightOptions,
   type PenOptions,
   type PenType,
+  type SelectOptions,
   type ShapeKind,
   type ShapeOptions,
 } from "./ink";
@@ -147,6 +149,8 @@ export function loadPenOptions(): PenOptions {
       size: Number.isFinite(size)
         ? Math.min(PEN_SIZE_MAX, Math.max(PEN_SIZE_MIN, size))
         : DEFAULT_PEN_OPTIONS.size,
+      straight: parsed.straight === true,
+      wavy: parsed.wavy === true,
     };
   } catch {
     return { ...DEFAULT_PEN_OPTIONS };
@@ -249,6 +253,28 @@ export function loadShapeOptions(): ShapeOptions {
 export function saveShapeOptions(options: ShapeOptions): void {
   try {
     window.localStorage.setItem(SHAPE_OPTIONS_KEY, JSON.stringify(options));
+  } catch {
+    // Storage unavailable: the choice still applies to this session.
+  }
+}
+
+// Select tool mode (marquee or lasso) is shared by every tab.
+const SELECT_OPTIONS_KEY = "cpdf.selectOptions";
+
+export function loadSelectOptions(): SelectOptions {
+  try {
+    const raw = window.localStorage.getItem(SELECT_OPTIONS_KEY);
+    if (!raw) return { ...DEFAULT_SELECT_OPTIONS };
+    const parsed = JSON.parse(raw) as Partial<SelectOptions>;
+    return { mode: parsed.mode === "lasso" ? "lasso" : "marquee" };
+  } catch {
+    return { ...DEFAULT_SELECT_OPTIONS };
+  }
+}
+
+export function saveSelectOptions(options: SelectOptions): void {
+  try {
+    window.localStorage.setItem(SELECT_OPTIONS_KEY, JSON.stringify(options));
   } catch {
     // Storage unavailable: the choice still applies to this session.
   }

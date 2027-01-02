@@ -2158,3 +2158,91 @@
     defaults (yellow, 18, rectangular, straight off), eraser defaults (whole,
     22, no filters), shapes default (rectangle, snap off), pill horizontal and
     collapsed, no ink or highlights on the visible page.
+## Step 29 - Selection engine, pen straight/wavy, chisel joints, zoom performance, text-highlight erasing (2027-01-02)
+
+- Selection engine (`src/ink.ts`, `src/PageView.tsx`, `src/DocViewer.tsx`, `src/InkPill.tsx`):
+  - New Select tool in the pill with a Marquee / Lasso choice in its options.
+  - A drag picks every pen stroke, highlighter stroke, shape and text highlight fully
+    inside the rectangle or the lasso loop. Committed strokes now carry a stable id,
+    so a picked item can be moved, resized and rotated without losing track of it.
+  - The selection shows a frame with four corner handles and a rotate handle, plus a
+    floating bar with colour presets, Duplicate and Delete. Drag inside the frame to
+    move, drag a corner to resize (Shift keeps the ratio), drag the round handle to
+    rotate. Esc or a click outside deselects.
+  - Move, resize, rotate, recolour, duplicate and delete each push exactly one undo
+    step. A new shape is auto-selected with its handles after it is drawn.
+  - Pen options gained Straight line and Wavy line. Straight locks to the dominant
+    axis, wavy replaces the drag with an even sine wave for underlines.
+- Chisel joints (`src/ink.ts`):
+  - The rectangular ribbon is now built as one quadrilateral per sample span and every
+    span except the two ends is extended by half a stroke width along its own
+    direction, so consecutive spans overlap. A sudden stop or a sharp turn can no
+    longer open a hole, while the outer ends stay flat perpendicular cuts.
+- Zoom performance at high zoom (`src/PageView.tsx`):
+  - A zoom step no longer reallocates and repaints every ink canvas: the existing
+    bitmap is stretched by CSS with the page and repainted once, sharply, 180 ms
+    after the zoom settles.
+  - The wet stroke canvas is cleared and clipped to the region the growing stroke
+    actually covers, instead of repainting the whole page bitmap per frame.
+  - Ink canvas backing stores are capped at 6M pixels, so 235-400% pages stop
+    allocating 24M-pixel layers.
+- Text-highlight erasing (`src/DocViewer.tsx`):
+  - Root cause: a text mark stores its boxes per axis (each 0..1 of that axis) while
+    the eraser path is normalised by page width. Every distance test used the mixed
+    spaces, so a mark below the top of the page was never hit and text highlights
+    could not be erased. Marks are now converted to page-width units before the hit
+    test and back after a partial cut.
+- Test (CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, human pacing, no
+  GUI automation), Reference 3.pdf:
+  - Select tool options card: `["Marquee select", "Lasso select"]`.
+  - Marquee pick over two pen strokes: overlay present with 5 handles (4 corners +
+    rotate), 11 colour swatches, actions `["Duplicate selection",
+    "Delete selection"]`. Ink bbox 364x139 CSS px.
+  - Move: bbox moved from x 255.1 to 345.2 and y 489.2 to 564.3 with the same size;
+    Ctrl+Z restored x 255.1 / y 489.2.
+  - Resize from the south-east corner: 364x139 -> 484x230 px.
+  - Rotate 90 degrees with the rotate handle: bbox became 231x485 px (width and
+    height swapped).
+  - Recolour red: all 4640 ink pixels became red. Duplicate: 4640 -> 9300 px.
+    Delete: overlay gone; Ctrl+Z restored 9300 px. Esc: overlay gone.
+  - Shape auto-select: after drawing a rectangle the overlay appeared by itself
+    (box 160x110 px, 5 handles).
+  - Pen straight: a diagonal drag with Straight line on produced a 424x4 px stroke
+    (a single horizontal rule). Pen wavy: a straight drag produced a 424x15 px band
+    whose centreline crossed its average 17 times (amplitude 11 px) - an even sine.
+  - Chisel joint: a fast L turn measured 0 enclosed transparent pixels inside
+    13473 ink pixels, so the joint has no hole.
+  - Text-highlight erasing: page had 2 marks / 14 boxes. Whole-mode click on one
+    highlight left 1 mark / 6 boxes; Ctrl+Z restored 2 / 14. Partial-mode sweep
+    across a highlight kept the mark and cut boxes 14 -> 13; Ctrl+Z restored 14.
+  - Zoom frames with 6 Ctrl+wheel steps: Read-only p50 18.0 / p95 36.5 ms, Eraser
+    selected p50 16.8 / p95 35.1 ms (before this step's page-canvas change the same
+    measurement was p95 49.6 / 44.3 ms).
+  - Drawing and erasing at high zoom (three long strokes, then a 24-move sweep):
+    235% draw p50 16.6 / p95 18.4 ms, erase p50 16.7 / p95 17.7 ms;
+    400% draw p50 16.6 / p95 18.5 ms, erase p50 16.6 / p95 18.0 ms;
+    0 frames over 20 ms while erasing at both zooms.
+  - `npx tsc --noEmit` clean; `npm run build` pass (380.08 kB); `cargo test`:
+    6 passed, 0 failed, 4 ignored.
+- Problems / limits:
+  - Time: the step went far past the 65-minute stop line (about 2 hours 20
+    minutes). Most of the overrun was the selection engine itself and three
+    first-run test failures (Esc after opening the options card returns to
+    Read-only, undo clears the ink selection so handles must be re-picked, and the
+    text-mark counter was scoped to the wrong element).
+  - Zoom itself is still about 35 ms p95 per wheel step (unchanged in Read-only);
+    the eraser-specific regression is gone, so zooming with the eraser is now the
+    same as Read-only rather than slower.
+  - Undo/redo clear the ink selection on purpose (a snapshot holds whole arrays, so
+    old handles would point at objects that are no longer on the page).
+  - Rotating a text highlight is approximated by rotating its boxes and keeping the
+    axis-aligned result, because a mark is a DOM box list, not a vector path.
+  - Selection transforms repaint the whole page canvas per animation frame (not the
+    dirty region); the frame target of this step covered drawing and erasing only.
+  - Only Reference 3.pdf was exercised; no dr.pdf sample this step.
+  - Handover: Reference 3.pdf, page 20, Fit page, windowed, Read-only, no selection,
+    drawing off, pen defaults (black ballpoint 3.2, no ruled or wavy line),
+    highlighter defaults (yellow, 18, rectangular, straight off), eraser defaults
+    (whole, 22, no filters), shapes default (rectangle, snap off), select default
+    (marquee), pill horizontal and collapsed, no ink or highlights on the visible
+    page.
