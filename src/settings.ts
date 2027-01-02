@@ -3,14 +3,18 @@
 // restart.
 
 import {
+  DEFAULT_ERASER_OPTIONS,
   DEFAULT_HIGHLIGHT_OPTIONS,
   DEFAULT_PEN_OPTIONS,
+  ERASER_SIZE_MAX,
+  ERASER_SIZE_MIN,
   HIGHLIGHT_COLORS,
   HIGHLIGHT_SIZE_MAX,
   HIGHLIGHT_SIZE_MIN,
   PEN_COLORS,
   PEN_SIZE_MAX,
   PEN_SIZE_MIN,
+  type EraserOptions,
   type HighlightOptions,
   type PenOptions,
   type PenType,
@@ -180,6 +184,36 @@ export function loadHighlightOptions(): HighlightOptions {
 export function saveHighlightOptions(options: HighlightOptions): void {
   try {
     window.localStorage.setItem(HIGHLIGHT_OPTIONS_KEY, JSON.stringify(options));
+  } catch {
+    // Storage unavailable: the choice still applies to this session.
+  }
+}
+
+// Eraser mode, size and filters are shared by every tab and survive a restart.
+const ERASER_OPTIONS_KEY = "cpdf.eraserOptions";
+
+export function loadEraserOptions(): EraserOptions {
+  try {
+    const raw = window.localStorage.getItem(ERASER_OPTIONS_KEY);
+    if (!raw) return { ...DEFAULT_ERASER_OPTIONS };
+    const parsed = JSON.parse(raw) as Partial<EraserOptions>;
+    const size = Number(parsed.size);
+    return {
+      mode: parsed.mode === "partial" ? "partial" : "whole",
+      size: Number.isFinite(size)
+        ? Math.min(ERASER_SIZE_MAX, Math.max(ERASER_SIZE_MIN, size))
+        : DEFAULT_ERASER_OPTIONS.size,
+      penOnly: parsed.penOnly === true,
+      highlightOnly: parsed.highlightOnly === true,
+    };
+  } catch {
+    return { ...DEFAULT_ERASER_OPTIONS };
+  }
+}
+
+export function saveEraserOptions(options: EraserOptions): void {
+  try {
+    window.localStorage.setItem(ERASER_OPTIONS_KEY, JSON.stringify(options));
   } catch {
     // Storage unavailable: the choice still applies to this session.
   }

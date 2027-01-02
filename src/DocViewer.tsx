@@ -34,17 +34,22 @@ import {
 import {
   HIGHLIGHT_COLORS,
   mappingFor,
+  splitStrokeByEraser,
+  strokeTouchesEraser,
   type AnnotationTool,
+  type EraserOptions,
   type HighlightOptions,
+  type PagePoint,
   type PenOptions,
   type Stroke,
-  type Tool,
 } from "./ink";
 import { InkPill } from "./InkPill";
 import {
+  loadEraserOptions,
   loadHighlightOptions,
   loadPenOptions,
   readLastPage,
+  saveEraserOptions,
   saveHighlightOptions,
   savePenOptions,
   writeLastPage,
@@ -189,10 +194,57 @@ type RegionTask = {
   priority: 0 | 1;
 };
 
-type HistoryEntry = {
-  pageIndex: number;
-  stroke: Stroke;
+type InkSnapshot = {
+  strokes: Map<number, Stroke[]>;
+  marks: TextMark[];
 };
+
+/** Sample a swept eraser path densely enough that fast moves leave no gaps. */
+function sampleErasePath(points: PagePoint[], radiusNorm: number): PagePoint[] {
+  if (points.length <= 1) return points;
+  const step = Math.max(radiusNorm / 2, 1e-6);
+  const out: PagePoint[] = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const [x0, y0] = points[i - 1];
+    const [x1, y1] = points[i];
+    const count = Math.max(1, Math.ceil(Math.hypot(x1 - x0, y1 - y0) / step));
+    for (let s = 1; s <= count; s++) {
+      out.push([x0 + ((x1 - x0) * s) / count, y0 + ((y1 - y0) * s) / count]);
+    }
+  }
+  return out;
+}
+
+function pointRectDistance(
+  px: number,
+  py: number,
+  rect: [number, number, number, number],
+): number {
+  const dx = Math.max(rect[0] - px, 0, px - (rect[0] + rect[2]));
+  const dy = Math.max(rect[1] - py, 0, py - (rect[1] + rect[3]));
+  return Math.hypot(dx, dy);
+}
+
+/** Cut a square bite out of a normalized text-highlight box. */
+function subtractBox(
+  rect: [number, number, number, number],
+  cx: number,
+  cy: number,
+  radius: number,
+): [number, number, number, number][] | null {
+  const [x, y, w, h] = rect;
+  const left = Math.max(x, cx - radius);
+  const right = Math.min(x + w, cx + radius);
+  const top = Math.max(y, cy - radius);
+  const bottom = Math.min(y + h, cy + radius);
+  if (right <= left || bottom <= top) return null;
+  const pieces: [number, number, number, number][] = [];
+  if (y < top) pieces.push([x, y, w, top - y]);
+  if (bottom < y + h) pieces.push([x, bottom, w, y + h - bottom]);
+  if (x < left) pieces.push([x, top, left - x, bottom - top]);
+  if (right < x + w) pieces.push([right, top, x + w - right, bottom - top]);
+  return pieces;
+}
 
 type PdfDocState = {
   key: number;
@@ -535,7 +587,11 @@ function DocViewerComponent({
   const [highlightOpen, setHighlightOpen] = useState(false);
   const highlightOpenRef = useRef(false);
   highlightOpenRef.current = highlightOpen;
-  const tool: Tool = activeTool === "highlighter" ? "highlighter" : "pen";
+  const [eraserOptions, setEraserOptions] =
+    useState<EraserOptions>(loadEraserOptions);
+  const [eraserOpen, setEraserOpen] = useState(false);
+  const eraserOpenRef = useRef(false);
+  eraserOpenRef.current = eraserOpen;
   const inkEnabled = activeTool !== "read";
   const [visiblePages, setVisiblePages] = useState<number[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
@@ -654,7 +710,12 @@ function DocViewerComponent({
 
   // Ink strokes live on the page as normalized vectors, indexed by 0-based page.
   const strokesByPageRef = useRef<Map<number, Stroke[]>>(new Map());
-  const historyRef = useRef<HistoryEntry[]>([]);
+  // Undo/redo keep whole-document snapshots, so drawing, erasing, clearing and
+  // text highlights all undo with one step per action.
+  const undoStackRef = useRef<InkSnapshot[]>([]);
+  const redoStackRef = useRef<InkSnapshot[]>([]);
+  // Snapshot captured when an eraser gesture starts; pushed only on first hit.
+  const pendingEraseSnapshotRef = useRef<InkSnapshot | null>(null);
   const drawingRef = useRef(false);
   const inkEnabledRef = useRef(false);
 
@@ -1659,6 +1720,173 @@ function DocViewerComponent({
   const markPopupRef = useRef(markPopup);
   markPopupRef.current = markPopup;
   const markIdRef = useRef(1);
+  const textMarksRef = useRef<TextMark[]>(textMarks);
+  textMarksRef.current = textMarks;
+  const eraserOptionsRef = useRef(eraserOptions);
+  eraserOptionsRef.current = eraserOptions;
+
+  // ---- Undo / redo snapshots ---------------------------------------------
+  // Every action pushes the state it started from, so one undo reverts exactly
+  // one draw, erase, clear, highlight add/remove or colour change.
+  const snapshotNow = useCallback(
+    (): InkSnapshot => ({
+      strokes: new Map(
+        [...strokesByPageRef.current].map(([page, list]) => [page, list.slice()]),
+      ),
+      marks: textMarksRef.current.slice(),
+    }),
+    [],
+  );
+
+  const applySnapshot = useCallback((snap: InkSnapshot) => {
+    strokesByPageRef.current.clear();
+    for (const [page, list] of snap.strokes) {
+      strokesByPageRef.current.set(page, list.slice());
+    }
+    const marks = snap.marks.slice();
+    textMarksRef.current = marks;
+    setTextMarks(marks);
+    setMarkPopup(null);
+    setInkVersion((version) => version + 1);
+  }, []);
+
+  const pushUndo = useCallback((snap: InkSnapshot) => {
+    const stack = undoStackRef.current;
+    stack.push(snap);
+    if (stack.length > 100) stack.shift();
+    redoStackRef.current = [];
+  }, []);
+
+  const handleUndo = useCallback(() => {
+    if (drawingRef.current) return;
+    const snap = undoStackRef.current.pop();
+    if (!snap) return;
+    redoStackRef.current.push(snapshotNow());
+    applySnapshot(snap);
+  }, [applySnapshot, snapshotNow]);
+
+  const handleRedo = useCallback(() => {
+    if (drawingRef.current) return;
+    const snap = redoStackRef.current.pop();
+    if (!snap) return;
+    undoStackRef.current.push(snapshotNow());
+    applySnapshot(snap);
+  }, [applySnapshot, snapshotNow]);
+
+  // ---- Eraser -------------------------------------------------------------
+  const beginErase = useCallback(() => {
+    pendingEraseSnapshotRef.current = snapshotNow();
+  }, [snapshotNow]);
+
+  const eraseSegment = useCallback(
+    (pageIndex: number, points: PagePoint[], radiusNorm: number) => {
+      const options = eraserOptionsRef.current;
+      const onlyPen = options.penOnly && !options.highlightOnly;
+      const onlyHighlight = options.highlightOnly && !options.penOnly;
+      const erasePen = !onlyHighlight;
+      const eraseHighlight = !onlyPen;
+      let changed = false;
+      // Dense samples make one gesture a continuous sweep instead of dots at
+      // the mouse events.
+      const samples = sampleErasePath(points, radiusNorm);
+
+      const list = strokesByPageRef.current.get(pageIndex);
+      if (list && (erasePen || eraseHighlight)) {
+        const next: Stroke[] = [];
+        for (const stroke of list) {
+          if (!(stroke.tool === "pen" ? erasePen : eraseHighlight)) {
+            next.push(stroke);
+            continue;
+          }
+          if (options.mode === "whole") {
+            if (strokeTouchesEraser(stroke, samples, radiusNorm)) {
+              changed = true;
+              continue;
+            }
+            next.push(stroke);
+          } else {
+            const pieces = splitStrokeByEraser(stroke, samples, radiusNorm);
+            if (pieces === null) {
+              next.push(stroke);
+            } else {
+              changed = true;
+              next.push(...pieces);
+            }
+          }
+        }
+        if (changed) {
+          if (next.length > 0) strokesByPageRef.current.set(pageIndex, next);
+          else strokesByPageRef.current.delete(pageIndex);
+        }
+      }
+
+      // Text-snapped highlights count as highlighter ink.
+      if (eraseHighlight && textMarksRef.current.length > 0) {
+        if (options.mode === "whole") {
+          const hitIds = new Set<number>();
+          for (const mark of textMarksRef.current) {
+            if (mark.page !== pageIndex) continue;
+            if (
+              mark.rects.some((rect) =>
+                samples.some(
+                  ([sx, sy]) => pointRectDistance(sx, sy, rect) <= radiusNorm,
+                ),
+              )
+            ) {
+              hitIds.add(mark.id);
+            }
+          }
+          if (hitIds.size > 0) {
+            const next = textMarksRef.current.filter((mark) => !hitIds.has(mark.id));
+            textMarksRef.current = next;
+            setTextMarks(next);
+            changed = true;
+          }
+        } else {
+          let touched = false;
+          const next: TextMark[] = [];
+          for (const mark of textMarksRef.current) {
+            if (mark.page !== pageIndex) {
+              next.push(mark);
+              continue;
+            }
+            const rects: TextMark["rects"] = [];
+            for (const rect of mark.rects) {
+              let pieces: TextMark["rects"] = [rect];
+              for (const [sx, sy] of samples) {
+                const kept: TextMark["rects"] = [];
+                for (const piece of pieces) {
+                  const cut = subtractBox(piece, sx, sy, radiusNorm);
+                  if (cut === null) kept.push(piece);
+                  else {
+                    touched = true;
+                    kept.push(...cut);
+                  }
+                }
+                pieces = kept;
+                if (pieces.length === 0) break;
+              }
+              rects.push(...pieces);
+            }
+            if (rects.length > 0) next.push({ ...mark, rects });
+          }
+          if (touched) {
+            textMarksRef.current = next;
+            setTextMarks(next);
+            changed = true;
+          }
+        }
+      }
+
+      if (changed) {
+        const snap = pendingEraseSnapshotRef.current;
+        pendingEraseSnapshotRef.current = null;
+        if (snap) pushUndo(snap);
+        setInkVersion((version) => version + 1);
+      }
+    },
+    [pushUndo],
+  );
 
   const openSelectionPopup = useCallback(() => {
     if (inkEnabledRef.current || !selectionRef.current) return;
@@ -1712,33 +1940,47 @@ function DocViewerComponent({
       const popup = markPopupRef.current;
       if (!popup) return;
       if (popup.id !== null) {
-        setTextMarks((list) =>
-          list.map((mark) => (mark.id === popup.id ? { ...mark, color } : mark)),
+        const current = textMarksRef.current.find((mark) => mark.id === popup.id);
+        if (current?.color === color) {
+          setMarkPopup(null);
+          return;
+        }
+        pushUndo(snapshotNow());
+        const next = textMarksRef.current.map((mark) =>
+          mark.id === popup.id ? { ...mark, color } : mark,
         );
+        textMarksRef.current = next;
+        setTextMarks(next);
       } else {
         const id = markIdRef.current++;
-        setTextMarks((list) => [
-          ...list,
+        pushUndo(snapshotNow());
+        const next: TextMark[] = [
+          ...textMarksRef.current,
           ...popup.boxes.map((box) => ({
             id,
             page: box.page,
             rects: box.rects,
             color,
           })),
-        ]);
+        ];
+        textMarksRef.current = next;
+        setTextMarks(next);
         clearSelection();
       }
       setMarkPopup(null);
     },
-    [clearSelection],
+    [clearSelection, pushUndo, snapshotNow],
   );
 
   const removeMark = useCallback(() => {
     const popup = markPopupRef.current;
     if (!popup || popup.id === null) return;
-    setTextMarks((list) => list.filter((mark) => mark.id !== popup.id));
+    pushUndo(snapshotNow());
+    const next = textMarksRef.current.filter((mark) => mark.id !== popup.id);
+    textMarksRef.current = next;
+    setTextMarks(next);
     setMarkPopup(null);
-  }, []);
+  }, [pushUndo, snapshotNow]);
 
   const showExistingMarkPopup = useCallback(
     (mark: TextMark, clientX: number, clientY: number) => {
@@ -2020,6 +2262,9 @@ function DocViewerComponent({
   useEffect(() => {
     saveHighlightOptions(highlightOptions);
   }, [highlightOptions]);
+  useEffect(() => {
+    saveEraserOptions(eraserOptions);
+  }, [eraserOptions]);
 
   // The window needs the active tab's tool to time the F11 hover reveal
   // (drawing tools wait longer than Read-only).
@@ -2036,6 +2281,7 @@ function DocViewerComponent({
       if (next !== "read") clearSelection();
       if (next !== "pen") setPenOpen(false);
       if (next !== "highlighter") setHighlightOpen(false);
+      if (next !== "eraser") setEraserOpen(false);
       inkEnabledRef.current = next !== "read";
       setActiveTool(next);
       setPillCollapsed(next === "read");
@@ -3353,6 +3599,45 @@ function DocViewerComponent({
         setHighlightOpen(false);
         return;
       }
+      if (e.key === "Escape" && eraserOpenRef.current) {
+        e.preventDefault();
+        setEraserOpen(false);
+        return;
+      }
+      // Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, one action per press.
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (e.key === "z" || e.key === "Z")
+      ) {
+        const target = e.target as HTMLElement | null;
+        const inField =
+          !!target &&
+          (target.isContentEditable ||
+            /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+        if (!inField) {
+          e.preventDefault();
+          if (e.shiftKey) handleRedo();
+          else handleUndo();
+          return;
+        }
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (e.key === "y" || e.key === "Y")
+      ) {
+        const target = e.target as HTMLElement | null;
+        const inField =
+          !!target &&
+          (target.isContentEditable ||
+            /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
+        if (!inField) {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+      }
       if (
         (e.ctrlKey || e.metaKey) &&
         !e.altKey &&
@@ -3462,36 +3747,40 @@ function DocViewerComponent({
     doc,
     findOpen,
     handleOpenFind,
+    handleRedo,
+    handleUndo,
   ]);
 
-  const handleStrokeCommitted = useCallback((pageIndex: number, stroke: Stroke) => {
-    const list = strokesByPageRef.current.get(pageIndex);
-    if (list) list.push(stroke);
-    else strokesByPageRef.current.set(pageIndex, [stroke]);
-    historyRef.current.push({ pageIndex, stroke });
-    // Re-render the page so the finished stroke gets its own layer in drawing
-    // order (a tool change starts a new run, a repeat joins the last one).
-    setInkVersion((version) => version + 1);
-  }, []);
+  const handleStrokeCommitted = useCallback(
+    (pageIndex: number, stroke: Stroke) => {
+      // One undo step per finished stroke.
+      pushUndo(snapshotNow());
+      const list = strokesByPageRef.current.get(pageIndex);
+      if (list) list.push(stroke);
+      else strokesByPageRef.current.set(pageIndex, [stroke]);
+      // Re-render the page so the finished stroke gets its own layer in drawing
+      // order (a tool change starts a new run, a repeat joins the last one).
+      setInkVersion((version) => version + 1);
+    },
+    [pushUndo, snapshotNow],
+  );
 
+  // Trash clears every annotation on the page on screen, text highlights too.
   function handleClear() {
     if (drawingRef.current) return;
-    strokesByPageRef.current.clear();
-    historyRef.current = [];
-    setInkVersion((v) => v + 1);
-  }
-
-  function handleUndo() {
-    if (drawingRef.current) return;
-    const last = historyRef.current.pop();
-    if (!last) return;
-    const list = strokesByPageRef.current.get(last.pageIndex);
-    if (list) {
-      const at = list.lastIndexOf(last.stroke);
-      if (at >= 0) list.splice(at, 1);
-      if (list.length === 0) strokesByPageRef.current.delete(last.pageIndex);
+    const page = currentPage - 1;
+    const hasStrokes = strokesByPageRef.current.has(page);
+    const hasMarks = textMarksRef.current.some((mark) => mark.page === page);
+    if (!hasStrokes && !hasMarks) return;
+    pushUndo(snapshotNow());
+    strokesByPageRef.current.delete(page);
+    if (hasMarks) {
+      const next = textMarksRef.current.filter((mark) => mark.page !== page);
+      textMarksRef.current = next;
+      setTextMarks(next);
     }
-    setInkVersion((v) => v + 1);
+    setMarkPopup(null);
+    setInkVersion((version) => version + 1);
   }
 
   const visibleSet = new Set(visiblePages);
@@ -4040,10 +4329,17 @@ function DocViewerComponent({
         onHighlightOptionsChange={(patch) =>
           setHighlightOptions((current) => ({ ...current, ...patch }))
         }
+        eraserOptions={eraserOptions}
+        eraserOpen={eraserOpen}
+        onEraserOpenChange={setEraserOpen}
+        onEraserOptionsChange={(patch) =>
+          setEraserOptions((current) => ({ ...current, ...patch }))
+        }
         onDragChange={onPillDragChange}
         onSelectTool={applyTool}
         onExpand={() => setPillCollapsed(false)}
         onUndo={handleUndo}
+        onRedo={handleRedo}
         onClear={handleClear}
       />
 
@@ -4161,9 +4457,12 @@ function DocViewerComponent({
                     onSelectionExtend={extendSelectionTo}
                     onSelectionClear={clearSelection}
                     onOpenLink={handleOpenLink}
-                    tool={tool}
+                    tool={activeTool}
                     penOptions={penOptions}
                     highlightOptions={highlightOptions}
+                    eraserOptions={eraserOptions}
+                    onEraseStart={beginErase}
+                    onEraseSegment={eraseSegment}
                     textMarks={textMarks}
                     onTextMarkClick={showExistingMarkPopup}
                     inkEnabled={inkEnabled}

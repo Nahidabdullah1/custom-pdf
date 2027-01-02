@@ -11,10 +11,14 @@ import {
 import {
   INK_COLOR,
   buildPenPath,
+  type AnnotationTool,
+  type EraserOptions,
   type HighlightOptions,
   type PenOptions,
   clearCanvas,
   compositeHighlight,
+  eraserDiameterCss,
+  eraserRadiusNorm,
   mappingFor,
   pointFromEvent,
   type PageMapping,
@@ -112,11 +116,21 @@ type PageViewProps = {
   onOpenLink?: (link: PageLinkBox) => void;
   /** Plain text of the current selection, used for drag-and-drop out of the app. */
   selectionText?: string;
-  tool: Tool;
+  tool: AnnotationTool;
   /** Pen type, colour and size used by new strokes. */
   penOptions: PenOptions;
   /** Highlighter colour and size used by new strokes. */
   highlightOptions: HighlightOptions;
+  /** Eraser mode, size and filters. */
+  eraserOptions: EraserOptions;
+  /** A new eraser gesture begins: the viewer records one undo step for it. */
+  onEraseStart: (pageIndex: number) => void;
+  /** The eraser swept over these page points (first point is the previous one). */
+  onEraseSegment: (
+    pageIndex: number,
+    points: PagePoint[],
+    radiusNorm: number,
+  ) => void;
   /** Text-snapped highlights for this page, drawn under the text. */
   textMarks?: TextMark[];
   onTextMarkClick?: (mark: TextMark, clientX: number, clientY: number) => void;
@@ -167,6 +181,9 @@ function PageViewComponent({
   tool,
   penOptions,
   highlightOptions,
+  eraserOptions,
+  onEraseStart,
+  onEraseSegment,
   textMarks,
   onTextMarkClick,
   inkEnabled,
@@ -199,6 +216,20 @@ function PageViewComponent({
   const activePointerIdRef = useRef<number | null>(null);
   const mappingRef = useRef<PageMapping | null>(null);
   const rafRef = useRef<number | null>(null);
+
+  // Eraser gesture: the swept page points, and the ring that shows its size.
+  const erasingRef = useRef(false);
+  const eraserPointsRef = useRef<PagePoint[]>([]);
+  const ringRef = useRef<HTMLDivElement | null>(null);
+  const eraserDiameter = eraserDiameterCss(eraserOptions.size, widthCss);
+
+  const moveEraserRing = (clientX: number, clientY: number) => {
+    const ring = ringRef.current;
+    if (!ring) return;
+    ring.style.left = `${clientX}px`;
+    ring.style.top = `${clientY}px`;
+    ring.style.opacity = "1";
+  };
 
   const pageHeightCss = (widthCss * info.height) / Math.max(1, info.width);
   const quarterTurn = rotation % 180 !== 0;
@@ -826,19 +857,32 @@ function PageViewComponent({
     e.preventDefault();
     mappingRef.current = mapping;
     activePointerIdRef.current = e.pointerId;
-    currentStrokeRef.current = {
-      tool,
-      points: [pointFromEvent(e, mapping)],
-      ...(tool === "pen"
-        ? { penType: penOptions.type, color: penOptions.color, size: penOptions.size }
-        : { color: highlightOptions.color, size: highlightOptions.size }),
-    };
+    const point = pointFromEvent(e, mapping);
     drawingRef.current = true;
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
       // Pointer capture is best-effort; drawing still works inside the canvas.
     }
+
+    if (tool === "eraser") {
+      erasingRef.current = true;
+      eraserPointsRef.current = [point];
+      // One undo step per eraser gesture, recorded before the first change.
+      onEraseStart(pageIndex);
+      onEraseSegment(pageIndex, [point], eraserRadiusNorm(eraserOptions.size));
+      moveEraserRing(e.clientX, e.clientY);
+      return;
+    }
+    if (tool === "read") return;
+
+    currentStrokeRef.current = {
+      tool,
+      points: [point],
+      ...(tool === "pen"
+        ? { penType: penOptions.type, color: penOptions.color, size: penOptions.size }
+        : { color: highlightOptions.color, size: highlightOptions.size }),
+    };
     scheduleWetDraw();
   }
 
@@ -846,8 +890,28 @@ function PageViewComponent({
     if (!drawingRef.current || activePointerIdRef.current !== e.pointerId) return;
     if (!inkEnabled) return;
     const mapping = mappingRef.current;
+    if (!mapping) return;
+
+    if (erasingRef.current) {
+      const points = eraserPointsRef.current;
+      const before = points.length;
+      appendCoalescedPoints(points, e.nativeEvent, mapping);
+      const fresh = points.slice(before);
+      if (fresh.length > 0) {
+        // Include the previous sample so a fast move sweeps a continuous path.
+        const start = points[before - 1] ?? fresh[0];
+        onEraseSegment(
+          pageIndex,
+          [start, ...fresh],
+          eraserRadiusNorm(eraserOptions.size),
+        );
+      }
+      moveEraserRing(e.clientX, e.clientY);
+      return;
+    }
+
     const stroke = currentStrokeRef.current;
-    if (!mapping || !stroke) return;
+    if (!stroke) return;
 
     appendCoalescedPoints(stroke.points, e.nativeEvent, mapping);
     scheduleWetDraw();
@@ -861,8 +925,9 @@ function PageViewComponent({
     if (!drawingRef.current || activePointerIdRef.current !== pointerId) return;
 
     const mapping = mappingRef.current;
+    const erasing = erasingRef.current;
     const stroke = currentStrokeRef.current;
-    if (addFinalPoints && native && mapping && stroke) {
+    if (!erasing && addFinalPoints && native && mapping && stroke) {
       appendCoalescedPoints(stroke.points, native, mapping);
     }
 
@@ -877,6 +942,12 @@ function PageViewComponent({
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
+    }
+
+    if (erasing) {
+      erasingRef.current = false;
+      eraserPointsRef.current = [];
+      return;
     }
 
     currentStrokeRef.current = null;
@@ -1016,14 +1087,25 @@ function PageViewComponent({
             aria-hidden="true"
             style={{
               pointerEvents: inkEnabled ? "auto" : "none",
-              cursor: inkEnabled ? "crosshair" : "default",
+              cursor: inkEnabled ? (tool === "eraser" ? "none" : "crosshair") : "default",
               // The wet stroke is always the newest one: a pen stays solid on
               // top, a highlighter previews the multiply it will get on commit.
               mixBlendMode: tool === "pen" ? "normal" : "multiply",
               zIndex: 10 + runs.length + 1,
             }}
             onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
+            onPointerMove={(e) => {
+              if (tool === "eraser" && inkEnabled) {
+                moveEraserRing(e.clientX, e.clientY);
+              }
+              handlePointerMove(e);
+            }}
+            onPointerEnter={(e) => {
+              if (tool === "eraser" && inkEnabled) moveEraserRing(e.clientX, e.clientY);
+            }}
+            onPointerLeave={() => {
+              if (ringRef.current) ringRef.current.style.opacity = "0";
+            }}
             onPointerUp={(e) => finishStroke(e.pointerId, e.nativeEvent, true)}
             onPointerCancel={(e) => finishStroke(e.pointerId, e.nativeEvent, false)}
             onLostPointerCapture={(e) => finishStroke(e.pointerId, null, false)}
@@ -1185,6 +1267,14 @@ function PageViewComponent({
           </div>
         )}
       </div>
+      {tool === "eraser" && mountCanvas && (
+        <div
+          ref={ringRef}
+          className="eraser-ring"
+          aria-hidden="true"
+          style={{ width: `${eraserDiameter}px`, height: `${eraserDiameter}px` }}
+        />
+      )}
       {linkTip && (
         <div
           className="link-tooltip"

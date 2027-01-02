@@ -1759,3 +1759,89 @@
   - Handover: Reference 3.pdf, page 20/1166, Fit page, windowed, Read-only, no
     selection, drawing off, pen defaults (black ballpoint 3.2), highlighter
     defaults (yellow, size 18), no text marks, pill mini at its default spot.
+## Step 24 - Eraser, undo/redo, clear page, round dots, smoother highlighter (2027-01-02)
+
+- Eraser tool (`src/ink.ts`, `src/PageView.tsx`, `src/InkPill.tsx`,
+  `src/DocViewer.tsx`, `src/settings.ts`):
+  - New pill button with the same corner triangle; single click selects it,
+    double-click opens its own options card.
+  - Options: `Whole stroke` / `Partial` (no auto mode), `Pen only` /
+    `Highlighter only` filters (both off or both on erase both categories),
+    and a size slider 6-64 with a live circle preview. Stored under
+    `cpdf.eraserOptions`.
+  - A fixed circular ring follows the pointer over the page at the current
+    eraser diameter (85 px at 235% zoom for size 40) and hides on leave.
+  - Whole mode removes any stroke the swept path touches (segment-to-segment
+    distance) and the whole text-highlight group under the pointer. Partial
+    mode splits a stroke at the disc intersections and cuts rectangular bites
+    out of text-highlight boxes.
+  - One undo step per eraser gesture: the snapshot is taken on pointer down
+    and pushed only when the gesture actually changes something.
+- Undo / redo (`src/DocViewer.tsx`, `src/InkPill.tsx`):
+  - Whole-document snapshots (strokes per page + text highlights, capped at
+    100 steps) make every action one undo: draw, erase, clear page, highlight
+    add/remove/recolour.
+  - Ctrl+Z undoes; Ctrl+Y and Ctrl+Shift+Z redo; the pill has undo and redo
+    buttons (tooltips "Undo (Ctrl+Z)" / "Redo (Ctrl+Y)"). Shortcuts are
+    ignored while a text field has focus.
+- Clear page:
+  - The trash tooltip is "Clear page" and it now asks inline first: the
+    button becomes a check (confirm) and a cross (cancel, also auto-cancels
+    after 5 s). Confirming removes all strokes and text highlights on the
+    page shown in the page box, and one undo brings everything back.
+- Round dots:
+  - A single click with the pen or highlighter now fills a circle (previous
+    highlighter dab was a square). Measured pen dot 5x5 px with area ratio
+    0.76 and centre alpha 255; highlighter dot 32x32 px, ratio 0.77, all four
+    corner pixels 0, centre alpha 115 under multiply.
+- Highlighter smoothness (`src/ink.ts`):
+  - The chisel ribbon now uses a 1 px resample plus three passes of a
+    (1,2,1)/4 kernel, quadratic-curve edges and no miter extension; round
+    discs at interior samples fill sharp bends while the stroke ends stay
+    flat. Multiply, flat chisel ends and drawing-order layers are unchanged.
+- Test (CDP `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, human
+  pacing, no GUI automation):
+  - Reference 3.pdf:
+    - Page 20: 3 corner triangles, Eraser/Redo buttons and a "Clear page"
+      button present. Eraser card: modes `Whole stroke`/`Partial`, filters
+      `Pen only`/`Highlighter only`, slider min 6 max 64, fully on screen.
+    - Page 20: highlighter dot 32x32 px round, corners 0. A slow highlighter
+      line drawn with +/-3 px jitter measured 32-35 px thick (avg 33.83) with
+      0 transparent holes at 100%; the same test at 235% zoom measured
+      79-82 px (avg 80.55) with 0 holes, blend multiply and layer z 10.
+    - Page 21: whole-mode eraser click removed a pen stroke (1111 -> 0 px);
+      undo restored 1111 px; Ctrl+Y removed it again and Ctrl+Shift+Z kept
+      the redo stack empty (no change).
+    - Page 21: partial-mode eraser with size 40 left a 34 px empty gap with
+      ink on both sides; undo closed the gap (0 px zero-run).
+    - Page 21: pen-only partial erase cut the pen while the highlighter run
+      stayed (3865 px); layers still pen z 10 normal then highlight z 11
+      multiply, so drawing order survives erasing.
+    - Page 21: trash showed the inline confirm; confirming dropped both
+      layers; Ctrl+Z restored both.
+    - Page 23/24: a text highlight of 2 boxes was removed by one whole-mode
+      eraser click (2 -> 0) and undo restored 2. Marks from other pages were
+      untouched.
+    - Pill undo/redo buttons: undo removed the last layer, redo restored it.
+  - dr.pdf (C:\Users\USER\Downloads\soil lab\dr.pdf): eraser button, 3
+    triangles and redo present; eraser card opened with 2 modes, 2 filters
+    and max 64; a highlighter dot (667 px) was removed by whole-mode erase
+    (0 px, layer gone) and Ctrl+Z restored exactly 667 px.
+  - `npx tsc --noEmit` clean; `npm run build` pass (32 modules, 465 ms);
+    `cargo test`: 6 passed, 0 failed, 4 ignored.
+- Problems / limits:
+  - Time: the 45-minute target was missed by a wide margin (about 85
+    minutes). The overrun came from fixing the test harness twice (it was
+    clicking a text mark on another page, and at 235% the drawing points
+    were outside the viewport), not from new features.
+  - Text-snapped highlights still live only in memory for the tab; they are
+    not written to disk.
+  - Partial erasing of a text highlight cuts rectangular bites out of its
+    boxes; whole mode removes the entire highlight group, including its boxes
+    on other pages of the same selection.
+  - Clear page uses the page currently reported in the page box; the undo
+    history itself is not saved to disk.
+  - Handover: Reference 3.pdf, page 20, Fit page, windowed, Read-only, no
+    selection, drawing off, pen defaults (black ballpoint 3.2), highlighter
+    defaults (yellow, 18), eraser defaults (whole, 22, no filters), clear
+    confirmation closed, no ink or highlights, pill mini at its default spot.

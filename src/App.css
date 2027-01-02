@@ -1046,6 +1046,82 @@ body {
   mix-blend-mode: multiply;
 }
 
+/* Eraser options: text mode buttons and filter toggles in the same card. */
+.ink-eraser-mode,
+.ink-eraser-filter {
+  box-sizing: border-box;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 1px solid var(--pill-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--pill-fg);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ink-eraser-filter {
+  font-size: 10.5px;
+}
+
+.ink-eraser-mode:hover,
+.ink-eraser-filter:hover {
+  background-color: var(--pill-hover);
+}
+
+.ink-eraser-mode[aria-pressed="true"],
+.ink-eraser-filter[aria-pressed="true"] {
+  background-color: var(--pill-active-bg);
+  color: var(--pill-active-fg);
+  box-shadow: inset 0 0 0 1px var(--pill-active-ring);
+}
+
+.ink-eraser-range {
+  flex: 1 1 auto;
+  min-width: 0;
+  accent-color: #6cb6ff;
+  cursor: pointer;
+}
+
+.ink-eraser-preview {
+  flex: 0 0 auto;
+  border-radius: 50%;
+  border: 1.5px solid currentColor;
+  opacity: 0.8;
+}
+
+/* Inline clear-page confirmation inside the pill. */
+.ink-pill-confirm {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.ink-pill-confirm-yes {
+  color: #ff8f8f;
+}
+
+/* Live eraser-size ring that follows the pointer over the page. */
+.eraser-ring {
+  position: fixed;
+  z-index: 90;
+  left: 0;
+  top: 0;
+  box-sizing: border-box;
+  border: 1.5px solid rgba(255, 255, 255, 0.95);
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 1px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.35);
+  transform: translate(-50%, -50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 80ms linear;
+}
+
 .ink-pen-dot {
   flex: 0 0 auto;
   border-radius: 50%;

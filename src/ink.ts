@@ -32,7 +32,31 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
 };
 
 /** Tool selected in the floating annotation pill. */
-export type AnnotationTool = "read" | Tool;
+export type AnnotationTool = "read" | Tool | "eraser";
+
+/** Eraser behaviour: remove whole strokes or only the touched part. */
+export type EraserMode = "whole" | "partial";
+
+/** Eraser look and reach chosen in the eraser popover. */
+export type EraserOptions = {
+  mode: EraserMode;
+  /** Eraser diameter in the same units as PEN_SIZE. */
+  size: number;
+  /** Only pen strokes are erasable while this is on. */
+  penOnly: boolean;
+  /** Only highlighter strokes and text highlights are erasable. */
+  highlightOnly: boolean;
+};
+
+export const ERASER_SIZE_MIN = 6;
+export const ERASER_SIZE_MAX = 64;
+
+export const DEFAULT_ERASER_OPTIONS: EraserOptions = {
+  mode: "whole",
+  size: 22,
+  penOnly: false,
+  highlightOnly: false,
+};
 
 /** Point in page coordinates, normalized by the displayed page width. */
 export type PagePoint = [number, number];
@@ -52,6 +76,225 @@ export const INK_COLOR = "#111111";
 // scaled with the page, so an existing stroke keeps its place and its relative
 // thickness instead of getting thinner as the page grows.
 const INK_REFERENCE_WIDTH = 680;
+
+/** Eraser radius in normalized page units (both axes share the page width). */
+export function eraserRadiusNorm(size: number): number {
+  return size / 2 / INK_REFERENCE_WIDTH;
+}
+
+/** On-screen diameter of the eraser ring at the current page width. */
+export function eraserDiameterCss(size: number, pageWidthCss: number): number {
+  return size * (pageWidthCss / INK_REFERENCE_WIDTH);
+}
+
+/** Half the drawn width of a stroke in normalized page units. */
+function strokeHalfWidthNorm(stroke: Stroke): number {
+  const fallback = stroke.tool === "pen" ? PEN_SIZE : HIGHLIGHT_WIDTH;
+  return (stroke.size ?? fallback) / 2 / INK_REFERENCE_WIDTH;
+}
+
+function pointSegmentDistance(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lengthSq = dx * dx + dy * dy;
+  let t = lengthSq > 0 ? ((px - ax) * dx + (py - ay) * dy) / lengthSq : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + dx * t), py - (ay + dy * t));
+}
+
+function cross(
+  ox: number,
+  oy: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): number {
+  return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
+}
+
+function segmentsIntersect(
+  a: PagePoint,
+  b: PagePoint,
+  c: PagePoint,
+  d: PagePoint,
+): boolean {
+  const d1 = cross(a[0], a[1], b[0], b[1], c[0], c[1]);
+  const d2 = cross(a[0], a[1], b[0], b[1], d[0], d[1]);
+  const d3 = cross(c[0], c[1], d[0], d[1], a[0], a[1]);
+  const d4 = cross(c[0], c[1], d[0], d[1], b[0], b[1]);
+  return (
+    ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+    ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+  );
+}
+
+/** Shortest distance between two line segments in normalized page space. */
+function segmentDistance(a: PagePoint, b: PagePoint, c: PagePoint, d: PagePoint): number {
+  if (segmentsIntersect(a, b, c, d)) return 0;
+  return Math.min(
+    pointSegmentDistance(a[0], a[1], c[0], c[1], d[0], d[1]),
+    pointSegmentDistance(b[0], b[1], c[0], c[1], d[0], d[1]),
+    pointSegmentDistance(c[0], c[1], a[0], a[1], b[0], b[1]),
+    pointSegmentDistance(d[0], d[1], a[0], a[1], b[0], b[1]),
+  );
+}
+
+/** The [0,1] part of a segment that lies inside a disc, or null. */
+function segmentDiscInterval(
+  p0: PagePoint,
+  p1: PagePoint,
+  center: PagePoint,
+  radius: number,
+): [number, number] | null {
+  const dx = p1[0] - p0[0];
+  const dy = p1[1] - p0[1];
+  const fx = p0[0] - center[0];
+  const fy = p0[1] - center[1];
+  const a = dx * dx + dy * dy;
+  const b = 2 * (fx * dx + fy * dy);
+  const c = fx * fx + fy * fy - radius * radius;
+  if (a < 1e-18) return c <= 0 ? [0, 1] : null;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const root = Math.sqrt(disc);
+  const lo = Math.max(0, (-b - root) / (2 * a));
+  const hi = Math.min(1, (-b + root) / (2 * a));
+  if (hi <= lo) return null;
+  return [lo, hi];
+}
+
+/** True when any part of the stroke lies under the eraser path. */
+export function strokeTouchesEraser(
+  stroke: Stroke,
+  eraser: PagePoint[],
+  radiusNorm: number,
+): boolean {
+  const points = stroke.points;
+  if (points.length === 0 || eraser.length === 0) return false;
+  const reach = radiusNorm + strokeHalfWidthNorm(stroke);
+  const eraserSegments =
+    eraser.length === 1
+      ? [[eraser[0], eraser[0]] as const]
+      : eraser.slice(1).map((point, index) => [eraser[index], point] as const);
+  if (points.length === 1) {
+    const [px, py] = points[0];
+    return eraserSegments.some(
+      ([a, b]) => pointSegmentDistance(px, py, a[0], a[1], b[0], b[1]) <= reach,
+    );
+  }
+  for (let i = 1; i < points.length; i++) {
+    for (const [a, b] of eraserSegments) {
+      if (segmentDistance(points[i - 1], points[i], a, b) <= reach) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Remove the parts of a stroke that fall under the eraser path. Returns the
+ * remaining pieces, or null when the eraser missed the stroke entirely.
+ */
+export function splitStrokeByEraser(
+  stroke: Stroke,
+  eraser: PagePoint[],
+  radiusNorm: number,
+): Stroke[] | null {
+  const points = stroke.points;
+  if (points.length === 0 || eraser.length === 0) return null;
+  const reach = radiusNorm + strokeHalfWidthNorm(stroke);
+  const eraserSegments =
+    eraser.length === 1
+      ? [[eraser[0], eraser[0]] as const]
+      : eraser.slice(1).map((point, index) => [eraser[index], point] as const);
+
+  if (points.length === 1) {
+    const [px, py] = points[0];
+    const hit = eraserSegments.some(
+      ([a, b]) => pointSegmentDistance(px, py, a[0], a[1], b[0], b[1]) <= reach,
+    );
+    return hit ? [] : null;
+  }
+
+  const at = (p0: PagePoint, p1: PagePoint, t: number): PagePoint => [
+    p0[0] + (p1[0] - p0[0]) * t,
+    p0[1] + (p1[1] - p0[1]) * t,
+  ];
+
+  const pieces: PagePoint[][] = [];
+  let current: PagePoint[] = [points[0]];
+  let touched = false;
+  const flush = () => {
+    if (current.length < 2) {
+      current = [];
+      return;
+    }
+    const clean: PagePoint[] = [current[0]];
+    for (let i = 1; i < current.length; i++) {
+      const last = clean[clean.length - 1];
+      if (last[0] !== current[i][0] || last[1] !== current[i][1]) {
+        clean.push(current[i]);
+      }
+    }
+    if (clean.length >= 2) pieces.push(clean);
+    current = [];
+  };
+
+  for (let i = 1; i < points.length; i++) {
+    const p0 = points[i - 1];
+    const p1 = points[i];
+    if (current.length === 0) current.push(p0);
+    const cuts: [number, number][] = [];
+    for (const [a, b] of eraserSegments) {
+      const interval = segmentDiscInterval(p0, p1, a, reach);
+      if (interval) cuts.push(interval);
+      // A fast eraser move connects two points; its swept area lies between
+      // them, which the interval above already covers.
+      if (a !== b) {
+        const second = segmentDiscInterval(p0, p1, b, reach);
+        if (second) cuts.push(second);
+      }
+    }
+    if (cuts.length === 0) {
+      current.push(p1);
+      continue;
+    }
+    touched = true;
+    cuts.sort((left, right) => left[0] - right[0]);
+    const merged: [number, number][] = [];
+    for (const interval of cuts) {
+      const last = merged[merged.length - 1];
+      if (last && interval[0] <= last[1] + 1e-9) {
+        last[1] = Math.max(last[1], interval[1]);
+      } else {
+        merged.push([interval[0], interval[1]]);
+      }
+    }
+    let previous = 0;
+    for (const [start, end] of merged) {
+      if (start > previous + 1e-9) {
+        current.push(at(p0, p1, start));
+        flush();
+      } else {
+        current = [];
+      }
+      previous = end;
+    }
+    if (previous < 1 - 1e-9) {
+      current.push(at(p0, p1, previous));
+      current.push(p1);
+    }
+  }
+  flush();
+  return touched ? pieces.map((piece) => ({ ...stroke, points: piece })) : null;
+}
 
 // Black ballpoint: ~2.5px effective width. With no real pressure (mouse),
 // perfect-freehand simulates light pressure from velocity so the line
@@ -125,6 +368,22 @@ export function buildPenPath(
   penSize: number = PEN_SIZE,
 ): Path2D | null {
   if (points.length === 0 || pageWidthCss <= 0) return null;
+  if (points.length === 1) {
+    // Single click: a round dot exactly one nib wide.
+    const radius = Math.max(
+      0.5,
+      (penSize * (pageWidthCss / INK_REFERENCE_WIDTH)) / 2,
+    );
+    const path = new Path2D();
+    path.arc(
+      points[0][0] * pageWidthCss,
+      points[0][1] * pageWidthCss,
+      radius,
+      0,
+      Math.PI * 2,
+    );
+    return path;
+  }
   const scaled = points.map(([nx, ny]) => [nx * pageWidthCss, ny * pageWidthCss]);
   // Ballpoint keeps one thickness for the whole stroke; fountain keeps the
   // original pressure/velocity thinning.
@@ -141,20 +400,15 @@ export function buildPenPath(
 }
 
 /**
- * Flat chisel ribbon: constant-width polygon around the polyline, with
- * perpendicular flat ends (no round caps/joins) and miter joins clamped so
- * sharp direction changes cannot spike.
+ * Steady, smoothed centreline for a freehand stroke: dedupe, resample at about
+ * one CSS pixel, then run a (1,2,1)/4 averaging kernel three times. The pen
+ * gets this from perfect-freehand's streamline; the highlighter feeds the same
+ * quality into its chisel ribbon so slow strokes lose their jagged corners.
  */
-function buildChiselPath(
+function smoothCenterline(
   points: PagePoint[],
   pageWidthCss: number,
-  widthCss: number,
-): Path2D | null {
-  if (points.length === 0 || pageWidthCss <= 0) return null;
-
-  // Resample and smooth: slow freehand strokes arrive as a few jagged samples,
-  // so interpolate at a steady spacing and average the corners before building
-  // the ribbon. Fast turns then have no gap between segments.
+): { xs: number[]; ys: number[] } {
   const rawX: number[] = [];
   const rawY: number[] = [];
   for (const [nx, ny] of points) {
@@ -168,22 +422,21 @@ function buildChiselPath(
     rawX.push(x);
     rawY.push(y);
   }
-  if (rawX.length === 0) return null;
+  if (rawX.length === 0) return { xs: [], ys: [] };
 
   const xs: number[] = [rawX[0]];
   const ys: number[] = [rawY[0]];
   for (let i = 1; i < rawX.length; i++) {
     const dx = rawX[i] - rawX[i - 1];
     const dy = rawY[i] - rawY[i - 1];
-    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy) / 2));
+    const steps = Math.max(1, Math.ceil(Math.hypot(dx, dy)));
     for (let step = 1; step <= steps; step++) {
       xs.push(rawX[i - 1] + (dx * step) / steps);
       ys.push(rawY[i - 1] + (dy * step) / steps);
     }
   }
 
-  // Three-point moving average, endpoints kept, twice: rounds slow corners.
-  for (let pass = 0; pass < 2 && xs.length > 2; pass++) {
+  for (let pass = 0; pass < 3 && xs.length > 2; pass++) {
     const sx = xs.slice();
     const sy = ys.slice();
     for (let i = 1; i < xs.length - 1; i++) {
@@ -195,79 +448,78 @@ function buildChiselPath(
       ys[i] = sy[i];
     }
   }
+  return { xs, ys };
+}
 
+/** Trace one side of the ribbon with quadratic curves through the samples. */
+function traceEdge(
+  path: Path2D,
+  points: [number, number][],
+  reverse: boolean,
+  start: boolean,
+): void {
+  const list = reverse ? [...points].reverse() : points;
+  const last = list[list.length - 1];
+  if (start) path.moveTo(list[0][0], list[0][1]);
+  else path.lineTo(list[0][0], list[0][1]);
+  for (let i = 1; i < list.length - 1; i++) {
+    path.quadraticCurveTo(
+      list[i][0],
+      list[i][1],
+      (list[i][0] + list[i + 1][0]) / 2,
+      (list[i][1] + list[i + 1][1]) / 2,
+    );
+  }
+  path.lineTo(last[0], last[1]);
+}
+
+/**
+ * Flat chisel ribbon: constant-width band around the smoothed centreline with
+ * perpendicular flat ends. Joins carry no miter extension (so sharp turns can
+ * never spike); round discs at the interior samples fill the outside of bends.
+ */
+function buildChiselPath(
+  points: PagePoint[],
+  pageWidthCss: number,
+  widthCss: number,
+): Path2D | null {
+  if (points.length === 0 || pageWidthCss <= 0) return null;
+  const { xs, ys } = smoothCenterline(points, pageWidthCss);
   const n = xs.length;
   if (n === 0) return null;
 
   const half = widthCss / 2;
   const path = new Path2D();
   if (n === 1) {
-    // Single click: a flat 18x18 dab.
-    path.rect(xs[0] - half, ys[0] - half, widthCss, widthCss);
+    // Single click: a round dot exactly one highlighter wide.
+    path.arc(xs[0], ys[0], half, 0, Math.PI * 2);
     return path;
   }
 
-  const leftX = new Array<number>(n);
-  const leftY = new Array<number>(n);
-  const rightX = new Array<number>(n);
-  const rightY = new Array<number>(n);
-
+  const left: [number, number][] = [];
+  const right: [number, number][] = [];
   for (let i = 0; i < n; i++) {
     let dx: number;
     let dy: number;
-    let miter = 1;
-
     if (i === 0) {
       dx = xs[1] - xs[0];
       dy = ys[1] - ys[0];
-      const len = Math.hypot(dx, dy) || 1;
-      dx /= len;
-      dy /= len;
     } else if (i === n - 1) {
       dx = xs[n - 1] - xs[n - 2];
       dy = ys[n - 1] - ys[n - 2];
-      const len = Math.hypot(dx, dy) || 1;
-      dx /= len;
-      dy /= len;
     } else {
-      let ax = xs[i] - xs[i - 1];
-      let ay = ys[i] - ys[i - 1];
-      const al = Math.hypot(ax, ay) || 1;
-      ax /= al;
-      ay /= al;
-      let bx = xs[i + 1] - xs[i];
-      let by = ys[i + 1] - ys[i];
-      const bl = Math.hypot(bx, by) || 1;
-      bx /= bl;
-      by /= bl;
-      const sx = ax + bx;
-      const sy = ay + by;
-      const sl = Math.hypot(sx, sy);
-      if (sl < 1e-3) {
-        // Reversal on the same line: keep the incoming direction.
-        dx = ax;
-        dy = ay;
-      } else {
-        dx = sx / sl;
-        dy = sy / sl;
-        const cosHalf = dx * ax + dy * ay; // 1 on a straight run, smaller on bends
-        miter = 1 / Math.max(cosHalf, 0.35);
-      }
+      dx = xs[i + 1] - xs[i - 1];
+      dy = ys[i + 1] - ys[i - 1];
     }
-
-    const nx = -dy;
-    const ny = dx;
-    const ox = nx * half * miter;
-    const oy = ny * half * miter;
-    leftX[i] = xs[i] + ox;
-    leftY[i] = ys[i] + oy;
-    rightX[i] = xs[i] - ox;
-    rightY[i] = ys[i] - oy;
+    const length = Math.hypot(dx, dy) || 1;
+    const nx = -dy / length;
+    const ny = dx / length;
+    left.push([xs[i] + nx * half, ys[i] + ny * half]);
+    right.push([xs[i] - nx * half, ys[i] - ny * half]);
   }
 
-  path.moveTo(leftX[0], leftY[0]);
-  for (let i = 1; i < n; i++) path.lineTo(leftX[i], leftY[i]);
-  for (let i = n - 1; i >= 0; i--) path.lineTo(rightX[i], rightY[i]);
+  traceEdge(path, left, false, true);
+  traceEdge(path, right, true, false);
   path.closePath();
   return path;
 }
@@ -296,18 +548,19 @@ export function compositeHighlight(
   if (!path) return;
   scratchCtx.fillStyle = color;
   scratchCtx.fill(path); // full alpha: overlapping parts of one stroke stay even
-  // Round joins/caps: fill a disc at every sampled point so fast direction
-  // changes cannot leave a notch between ribbon segments.
-  const radius = widthCss / 2;
-  scratchCtx.beginPath();
-  for (let i = 0; i < points.length; i++) {
-    const [nx, ny] = points[i];
-    const x = nx * pageWidthCss;
-    const y = ny * pageWidthCss;
-    scratchCtx.moveTo(x + radius, y);
-    scratchCtx.arc(x, y, radius, 0, Math.PI * 2);
+  // Round joins: a disc at every interior sample fills the outside of sharp
+  // direction changes so no notch can open. The two ends stay flat.
+  const centerline = smoothCenterline(points, pageWidthCss);
+  const n = centerline.xs.length;
+  if (n > 2) {
+    const radius = widthCss / 2;
+    scratchCtx.beginPath();
+    for (let i = 1; i < n - 1; i++) {
+      scratchCtx.moveTo(centerline.xs[i] + radius, centerline.ys[i]);
+      scratchCtx.arc(centerline.xs[i], centerline.ys[i], radius, 0, Math.PI * 2);
+    }
+    scratchCtx.fill();
   }
-  scratchCtx.fill();
 
   ctx.save();
   // Identity transform so the buffer copies pixel-for-pixel (both are DPR-scaled).
