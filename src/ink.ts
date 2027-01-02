@@ -65,8 +65,10 @@ export const DEFAULT_PEN_OPTIONS: PenOptions = {
 };
 
 /** Wavy pen: amplitude and wavelength in CSS px at the reference width. */
-const WAVE_AMPLITUDE_CSS = 4;
-const WAVE_LENGTH_CSS = 26;
+const WAVE_AMPLITUDE_CSS = 6;
+// 37 CSS px at the 680 px reference width is about three full waves per
+// 100 CSS px, and it is fixed in page units, so it scales with the zoom.
+const WAVE_LENGTH_CSS = 37;
 
 /**
  * Replace a straight drag with an even sine wave along the line from start to
@@ -113,28 +115,8 @@ export const DEFAULT_SELECT_OPTIONS: SelectOptions = { mode: "marquee" };
 
 
 /** Eraser behaviour: remove whole strokes or only the touched part. */
-export type EraserMode = "whole" | "partial";
-
-/** Eraser look and reach chosen in the eraser popover. */
-export type EraserOptions = {
-  mode: EraserMode;
-  /** Eraser diameter in the same units as PEN_SIZE. */
-  size: number;
-  /** Only pen strokes are erasable while this is on. */
-  penOnly: boolean;
-  /** Only highlighter strokes and text highlights are erasable. */
-  highlightOnly: boolean;
-};
-
-export const ERASER_SIZE_MIN = 6;
-export const ERASER_SIZE_MAX = 64;
-
-export const DEFAULT_ERASER_OPTIONS: EraserOptions = {
-  mode: "whole",
-  size: 22,
-  penOnly: false,
-  highlightOnly: false,
-};
+/** Contact size of the eraser, in CSS pixels on the current page width. */
+export const ERASER_CONTACT_CSS = 11;
 
 /** Point in page coordinates, normalized by the displayed page width. */
 export type PagePoint = [number, number];
@@ -162,14 +144,14 @@ export const INK_COLOR = "#111111";
 const INK_REFERENCE_WIDTH = 680;
 
 /** Eraser radius in normalized page units (both axes share the page width). */
-export function eraserRadiusNorm(size: number): number {
-  return size / 2 / INK_REFERENCE_WIDTH;
+/** Eraser contact radius in page units at the current page width. */
+export function eraserRadiusNorm(pageWidthCss: number): number {
+  if (pageWidthCss <= 0) return ERASER_CONTACT_CSS / 2 / INK_REFERENCE_WIDTH;
+  return ERASER_CONTACT_CSS / 2 / pageWidthCss;
 }
 
-/** On-screen diameter of the eraser ring at the current page width. */
-export function eraserDiameterCss(size: number, pageWidthCss: number): number {
-  return size * (pageWidthCss / INK_REFERENCE_WIDTH);
-}
+/** On-screen size of the eraser cursor. */
+export const ERASER_CURSOR_CSS = 22;
 
 /** Half the drawn width of a stroke in normalized page units. */
 function strokeHalfWidthNorm(stroke: Stroke): number {
@@ -361,6 +343,7 @@ export function strokeTouchesEraser(
  * Remove the parts of a stroke that fall under the eraser path. Returns the
  * remaining pieces, or null when the eraser missed the stroke entirely.
  */
+/** Kept for the whole-item eraser: does the swept path touch this stroke? */
 export function splitStrokeByEraser(
   stroke: Stroke,
   eraser: PagePoint[],
@@ -671,26 +654,54 @@ function buildChiselPath(
     return path;
   }
 
+  // Offset both edges from the same smoothed centreline. A gentle bend gets a
+  // miter (offset scaled by 1/cos(half angle)) so the width stays exactly
+  // constant and the outer corner is filled instead of pinching into a notch.
+  // A sharp bend gets a bevel instead: the corner is closed with the two plain
+  // offsets, which keeps the corner square and can never shoot out a spike the
+  // way a clamped miter does at a reversal.
+  const MITER_COS_LIMIT = 0.6;
   const left: [number, number][] = [];
   const right: [number, number][] = [];
   for (let i = 0; i < n; i++) {
-    let dx: number;
-    let dy: number;
-    if (i === 0) {
-      dx = xs[1] - xs[0];
-      dy = ys[1] - ys[0];
-    } else if (i === n - 1) {
-      dx = xs[n - 1] - xs[n - 2];
-      dy = ys[n - 1] - ys[n - 2];
+    const incomingX = i === 0 ? xs[1] - xs[0] : xs[i] - xs[i - 1];
+    const incomingY = i === 0 ? ys[1] - ys[0] : ys[i] - ys[i - 1];
+    const outgoingX = i === n - 1 ? xs[n - 1] - xs[n - 2] : xs[i + 1] - xs[i];
+    const outgoingY = i === n - 1 ? ys[n - 1] - ys[n - 2] : ys[i + 1] - ys[i];
+    const inLength = Math.hypot(incomingX, incomingY) || 1;
+    const outLength = Math.hypot(outgoingX, outgoingY) || 1;
+    const n0x = -incomingY / inLength;
+    const n0y = incomingX / inLength;
+    const n1x = -outgoingY / outLength;
+    const n1y = outgoingX / outLength;
+    const inX = xs[i] + n0x * half;
+    const inY = ys[i] + n0y * half;
+    const outX = xs[i] + n1x * half;
+    const outY = ys[i] + n1y * half;
+    let nx = n0x + n1x;
+    let ny = n0y + n1y;
+    const nLength = Math.hypot(nx, ny);
+    if (nLength < 1e-9) {
+      nx = n0x;
+      ny = n0y;
     } else {
-      dx = xs[i + 1] - xs[i - 1];
-      dy = ys[i + 1] - ys[i - 1];
+      nx /= nLength;
+      ny /= nLength;
     }
-    const length = Math.hypot(dx, dy) || 1;
-    const nx = -dy / length;
-    const ny = dx / length;
-    left.push([xs[i] + nx * half, ys[i] + ny * half]);
-    right.push([xs[i] - nx * half, ys[i] - ny * half]);
+    const cos = nx * n0x + ny * n0y;
+    if (i === 0 || i === n - 1 || cos < MITER_COS_LIMIT) {
+      // Flat end, or a bevel at a sharp turn: two square corner points.
+      left.push([inX, inY]);
+      right.push([xs[i] - n0x * half, ys[i] - n0y * half]);
+      if (cos < MITER_COS_LIMIT && i !== n - 1) {
+        left.push([outX, outY]);
+        right.push([xs[i] - n1x * half, ys[i] - n1y * half]);
+      }
+    } else {
+      const reach = half / cos;
+      left.push([xs[i] + nx * reach, ys[i] + ny * reach]);
+      right.push([xs[i] - nx * reach, ys[i] - ny * reach]);
+    }
   }
 
   if (rounded) {
@@ -699,25 +710,15 @@ function buildChiselPath(
     path.closePath();
     return path;
   }
-  // OneNote-style chisel: one quadrilateral per sample span. Every span except
-  // the two ends is extended by half a stroke width along its own direction, so
-  // consecutive spans overlap and a sudden stop or a sharp turn cannot leave a
-  // transparent hole. Only the outer two edges stay flush (flat perpendicular
-  // cuts) and every corner stays sharp.
-  for (let i = 1; i < n; i++) {
-    const dx = xs[i] - xs[i - 1];
-    const dy = ys[i] - ys[i - 1];
-    const length = Math.hypot(dx, dy) || 1;
-    const ux = dx / length;
-    const uy = dy / length;
-    const back = i === 1 ? 0 : half;
-    const forward = i === n - 1 ? 0 : half;
-    path.moveTo(left[i - 1][0] - ux * back, left[i - 1][1] - uy * back);
-    path.lineTo(left[i][0] + ux * forward, left[i][1] + uy * forward);
-    path.lineTo(right[i][0] + ux * forward, right[i][1] + uy * forward);
-    path.lineTo(right[i - 1][0] - ux * back, right[i - 1][1] - uy * back);
-    path.closePath();
-  }
+  // OneNote-style chisel: a single closed ribbon. Forward along one offset
+  // edge, back along the other, so both long edges are smooth parallel curves
+  // of the same centreline, both ends are flat cuts perpendicular to the
+  // stroke, and the fill covers every joint exactly once (one path, one fill,
+  // so a self-overlap cannot darken and no seam can tear the edges).
+  path.moveTo(left[0][0], left[0][1]);
+  for (let i = 1; i < left.length; i++) path.lineTo(left[i][0], left[i][1]);
+  for (let i = right.length - 1; i >= 0; i--) path.lineTo(right[i][0], right[i][1]);
+  path.closePath();
   return path;
 }
 
@@ -738,14 +739,19 @@ export function compositeHighlight(
   // CSS-px region that actually has to be repainted. Clearing, copying and
   // reading back only this box keeps a partial erase cheap on a large page.
   clipCss?: readonly [number, number, number, number],
+  // The layer rasterises only part of the page, so page pixels are shifted by
+  // this offset into the shared buffer. Scale is device pixels per CSS pixel.
+  region?: { offsetX: number; offsetY: number; scale: number },
 ): void {
-  const scale = pageWidthCss > 0 ? scratch.width / pageWidthCss : 1;
+  const scale = region?.scale ?? (pageWidthCss > 0 ? scratch.width / pageWidthCss : 1);
+  const offX = region?.offsetX ?? 0;
+  const offY = region?.offsetY ?? 0;
   scratchCtx.save();
   scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
   if (clipCss) {
     scratchCtx.clearRect(
-      clipCss[0] * scale,
-      clipCss[1] * scale,
+      clipCss[0] * scale - offX,
+      clipCss[1] * scale - offY,
       clipCss[2] * scale,
       clipCss[3] * scale,
     );
@@ -790,11 +796,13 @@ export function compositeHighlight(
   ctx.globalAlpha = HIGHLIGHT_ALPHA;
   ctx.globalCompositeOperation = "multiply";
   if (clipCss) {
-    const sx = Math.max(0, Math.floor(clipCss[0] * scale) - 1);
-    const sy = Math.max(0, Math.floor(clipCss[1] * scale) - 1);
-    const sw = Math.min(scratch.width - sx, Math.ceil(clipCss[2] * scale) + 2);
-    const sh = Math.min(scratch.height - sy, Math.ceil(clipCss[3] * scale) + 2);
-    if (sw > 0 && sh > 0) ctx.drawImage(scratch, sx, sy, sw, sh, sx, sy, sw, sh);
+    const sx = Math.max(offX, Math.floor(clipCss[0] * scale) - 1);
+    const sy = Math.max(offY, Math.floor(clipCss[1] * scale) - 1);
+    const sw = Math.min(scratch.width + offX - sx, Math.ceil(clipCss[2] * scale) + 2);
+    const sh = Math.min(scratch.height + offY - sy, Math.ceil(clipCss[3] * scale) + 2);
+    if (sw > 0 && sh > 0) {
+      ctx.drawImage(scratch, sx - offX, sy - offY, sw, sh, sx - offX, sy - offY, sw, sh);
+    }
   } else {
     ctx.drawImage(scratch, 0, 0);
   }

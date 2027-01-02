@@ -1168,6 +1168,29 @@ body {
   pointer-events: none;
 }
 
+/* Tilted eraser that follows the pointer: fixed, so no page transform or
+   overflow container can shift or clip it. The transform is applied on the next
+   animation frame straight from the pointer event. */
+.eraser-cursor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  margin: -3px 0 0 -3px;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  z-index: 400;
+  opacity: 0;
+  will-change: transform;
+  transition: opacity 90ms linear;
+}
+
+.eraser-cursor svg {
+  display: block;
+  overflow: visible;
+  filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.45));
+}
+
 .copy-toast {
   position: fixed;
   left: 50%;

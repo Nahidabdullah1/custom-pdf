@@ -35,12 +35,10 @@ import {
   HIGHLIGHT_COLORS,
   mappingFor,
   newStrokeId,
-  splitStrokeByEraser,
   createInkBus,
   strokeBounds,
   strokeTouchesEraser,
   type AnnotationTool,
-  type EraserOptions,
   type HighlightOptions,
   type PagePoint,
   type PenOptions,
@@ -51,13 +49,11 @@ import {
 import { InkPill } from "./InkPill";
 import { EraserCursor } from "./EraserCursor";
 import {
-  loadEraserOptions,
   loadHighlightOptions,
   loadPenOptions,
   loadSelectOptions,
   loadShapeOptions,
   readLastPage,
-  saveEraserOptions,
   saveHighlightOptions,
   savePenOptions,
   saveSelectOptions,
@@ -237,27 +233,6 @@ function pointRectDistance(
   const dx = Math.max(rect[0] - px, 0, px - (rect[0] + rect[2]));
   const dy = Math.max(rect[1] - py, 0, py - (rect[1] + rect[3]));
   return Math.hypot(dx, dy);
-}
-
-/** Cut a square bite out of a normalized text-highlight box. */
-function subtractBox(
-  rect: [number, number, number, number],
-  cx: number,
-  cy: number,
-  radius: number,
-): [number, number, number, number][] | null {
-  const [x, y, w, h] = rect;
-  const left = Math.max(x, cx - radius);
-  const right = Math.min(x + w, cx + radius);
-  const top = Math.max(y, cy - radius);
-  const bottom = Math.min(y + h, cy + radius);
-  if (right <= left || bottom <= top) return null;
-  const pieces: [number, number, number, number][] = [];
-  if (y < top) pieces.push([x, y, w, top - y]);
-  if (bottom < y + h) pieces.push([x, bottom, w, y + h - bottom]);
-  if (x < left) pieces.push([x, top, left - x, bottom - top]);
-  if (right < x + w) pieces.push([right, top, x + w - right, bottom - top]);
-  return pieces;
 }
 
 type PdfDocState = {
@@ -614,11 +589,6 @@ function DocViewerComponent({
   } | null>(null);
   const inkSelectionRef = useRef(inkSelection);
   inkSelectionRef.current = inkSelection;
-  const [eraserOptions, setEraserOptions] =
-    useState<EraserOptions>(loadEraserOptions);
-  const [eraserOpen, setEraserOpen] = useState(false);
-  const eraserOpenRef = useRef(false);
-  eraserOpenRef.current = eraserOpen;
   const [shapeOptions, setShapeOptions] = useState<ShapeOptions>(loadShapeOptions);
   const [shapeOpen, setShapeOpen] = useState(false);
   const shapeOpenRef = useRef(false);
@@ -1792,8 +1762,6 @@ function DocViewerComponent({
   const markIdRef = useRef(1);
   const textMarksRef = useRef<TextMark[]>(textMarks);
   textMarksRef.current = textMarks;
-  const eraserOptionsRef = useRef(eraserOptions);
-  eraserOptionsRef.current = eraserOptions;
 
   // ---- Undo / redo snapshots ---------------------------------------------
   // Every action pushes the state it started from, so one undo reverts exactly
@@ -1871,11 +1839,6 @@ function DocViewerComponent({
 
   const eraseSegment = useCallback(
     (pageIndex: number, points: PagePoint[], radiusNorm: number) => {
-      const options = eraserOptionsRef.current;
-      const onlyPen = options.penOnly && !options.highlightOnly;
-      const onlyHighlight = options.highlightOnly && !options.penOnly;
-      const erasePen = !onlyHighlight;
-      const eraseHighlight = !onlyPen;
       let changed = false;
       // Dense samples make one gesture a continuous sweep instead of dots at
       // the mouse events.
@@ -1918,36 +1881,21 @@ function DocViewerComponent({
       // The swept path itself always needs repainting.
       grow([minX - radiusNorm, minY - radiusNorm, maxX + radiusNorm, maxY + radiusNorm]);
 
-      if (list && (erasePen || eraseHighlight)) {
+      // One rule for every item: the moment the contact path touches it, the
+      // whole item goes. Nothing is split, so nothing can leave a fragment.
+      if (list) {
         const next: Stroke[] = [];
         for (const stroke of list) {
-          if (!(stroke.tool === "highlighter" ? eraseHighlight : erasePen)) {
-            next.push(stroke);
-            continue;
-          }
           if (!near(strokeBounds(stroke))) {
             next.push(stroke);
             continue;
           }
-          // Shapes are vector objects: touching one in either mode removes the
-          // whole shape, because half a rectangle has no meaning.
-          if (options.mode === "whole" || stroke.tool === "shape") {
-            if (strokeTouchesEraser(stroke, samples, radiusNorm)) {
-              changed = true;
-              grow(strokeBounds(stroke));
-              continue;
-            }
-            next.push(stroke);
-          } else {
-            const pieces = splitStrokeByEraser(stroke, samples, radiusNorm);
-            if (pieces === null) {
-              next.push(stroke);
-            } else {
-              changed = true;
-              for (const piece of pieces) grow(strokeBounds(piece));
-              next.push(...pieces);
-            }
+          if (strokeTouchesEraser(stroke, samples, radiusNorm)) {
+            changed = true;
+            grow(strokeBounds(stroke));
+            continue;
           }
+          next.push(stroke);
         }
         if (changed) {
           if (next.length > 0) strokesByPageRef.current.set(pageIndex, next);
@@ -1960,7 +1908,7 @@ function DocViewerComponent({
       // normalized by page width, so y and h are scaled by the page ratio
       // before any distance test; otherwise a mark below the top of the page
       // is never hit and text highlights cannot be erased.
-      if (eraseHighlight && textMarksRef.current.length > 0) {
+      if (textMarksRef.current.length > 0) {
         const pageInfo = doc?.info.pages[pageIndex];
         const quarterTurn = rotation % 180 !== 0;
         const aspect =
@@ -1977,15 +1925,7 @@ function DocViewerComponent({
           rect[2],
           rect[3] * aspect,
         ];
-        const fromWidth = (
-          rect: [number, number, number, number],
-        ): [number, number, number, number] => [
-          rect[0],
-          rect[1] / aspect,
-          rect[2],
-          rect[3] / aspect,
-        ];
-        if (options.mode === "whole") {
+        {
           const hitIds = new Set<number>();
           for (const mark of textMarksRef.current) {
             if (mark.page !== pageIndex) continue;
@@ -2003,40 +1943,6 @@ function DocViewerComponent({
           }
           if (hitIds.size > 0) {
             const next = textMarksRef.current.filter((mark) => !hitIds.has(mark.id));
-            textMarksRef.current = next;
-            setTextMarks(next);
-            changed = true;
-          }
-        } else {
-          let touched = false;
-          const next: TextMark[] = [];
-          for (const mark of textMarksRef.current) {
-            if (mark.page !== pageIndex) {
-              next.push(mark);
-              continue;
-            }
-            const rects: TextMark["rects"] = [];
-            for (const axisRect of mark.rects) {
-              let pieces: TextMark["rects"] = [toWidth(axisRect)];
-              for (const [sx, sy] of samples) {
-                const kept: TextMark["rects"] = [];
-                for (const piece of pieces) {
-                  const cut = subtractBox(piece, sx, sy, radiusNorm);
-                  if (cut === null) kept.push(piece);
-                  else {
-                    touched = true;
-                    for (const shard of cut) grow(shard);
-                    kept.push(...cut);
-                  }
-                }
-                pieces = kept;
-                if (pieces.length === 0) break;
-              }
-              rects.push(...pieces.map(fromWidth));
-            }
-            if (rects.length > 0) next.push({ ...mark, rects });
-          }
-          if (touched) {
             textMarksRef.current = next;
             setTextMarks(next);
             changed = true;
@@ -2444,9 +2350,6 @@ function DocViewerComponent({
   useEffect(() => {
     saveHighlightOptions(highlightOptions);
   }, [highlightOptions]);
-  useEffect(() => {
-    saveEraserOptions(eraserOptions);
-  }, [eraserOptions]);
 
   useEffect(() => {
     saveShapeOptions(shapeOptions);
@@ -2477,7 +2380,6 @@ function DocViewerComponent({
       if (next !== "read") clearSelection();
       if (next !== "pen") setPenOpen(false);
       if (next !== "highlighter") setHighlightOpen(false);
-      if (next !== "eraser") setEraserOpen(false);
       if (next !== "shape") setShapeOpen(false);
       if (next !== "select") {
         setSelectOpen(false);
@@ -3879,11 +3781,6 @@ function DocViewerComponent({
       setSelectOpen(false);
       return;
     }
-    if (e.key === "Escape" && eraserOpenRef.current) {
-        e.preventDefault();
-        setEraserOpen(false);
-        return;
-      }
       // Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo, one action per press.
       if (
         (e.ctrlKey || e.metaKey) &&
@@ -4757,12 +4654,6 @@ function DocViewerComponent({
         onHighlightOptionsChange={(patch) =>
           setHighlightOptions((current) => ({ ...current, ...patch }))
         }
-        eraserOptions={eraserOptions}
-        eraserOpen={eraserOpen}
-        onEraserOpenChange={setEraserOpen}
-        onEraserOptionsChange={(patch) =>
-          setEraserOptions((current) => ({ ...current, ...patch }))
-        }
         shapeOptions={shapeOptions}
         shapeOpen={shapeOpen}
         onShapeOpenChange={setShapeOpen}
@@ -4783,7 +4674,7 @@ function DocViewerComponent({
         onClear={handleClear}
       />
 
-      <EraserCursor active={activeTool === "eraser"} size={eraserOptions.size} />
+      <EraserCursor active={activeTool === "eraser"} />
 
       {markPopup && (
         <div
@@ -4902,7 +4793,6 @@ function DocViewerComponent({
                     tool={activeTool}
                     penOptions={penOptions}
                     highlightOptions={highlightOptions}
-                    eraserOptions={eraserOptions}
                     shapeOptions={shapeOptions}
                     selectOptions={selectOptions}
                     selectionIds={

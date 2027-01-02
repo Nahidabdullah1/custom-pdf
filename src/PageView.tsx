@@ -30,7 +30,6 @@ import {
   type Affine,
   type InkChangeBus,
   type AnnotationTool,
-  type EraserOptions,
   type HighlightOptions,
   type PageMapping,
   type PagePoint,
@@ -76,9 +75,18 @@ export type PageLinkBox = {
 // at high zoom (a 600% page is ~39M pixels per layer). Strokes are stored as
 // vectors, so the backing store can be capped: the default limit keeps 100%
 // and 300% untouched and only shrinks the raster scale at extreme zoom.
-// 16M keeps a 400% page at full device resolution (a 583 px page at 400% is
-// 7.7M device pixels); the budget only trims supersampling above 1:1.
 const INK_MAX_CANVAS_PIXELS = 16_000_000;
+
+// Ink only has to be sharp where it can be seen, so each layer rasterises the
+// visible part of its page at the full device ratio plus a margin. Scrolling
+// inside the margin reuses the bitmap; past it the layer repositions and
+// repaints in the same frame. At 100% the whole page is visible, so this is
+// exactly the old full-page layer.
+const INK_REGION_MARGIN = 260;
+const INK_REGION_MIN_EDGE = 60;
+
+/** Rendered part of a page, in CSS pixels of the unrotated page. */
+type InkRegion = { x: number; y: number; w: number; h: number };
 
 /** A sharp, partially rendered rectangle of the page (high-zoom region). */
 export type PageRegion = {
@@ -140,8 +148,6 @@ type PageViewProps = {
   penOptions: PenOptions;
   /** Highlighter colour and size used by new strokes. */
   highlightOptions: HighlightOptions;
-  /** Eraser mode, size and filters. */
-  eraserOptions: EraserOptions;
   /** Shape kind and snap used by the shape tool. */
   shapeOptions: ShapeOptions;
   /** Select tool mode. */
@@ -242,7 +248,6 @@ function PageViewComponent({
   tool,
   penOptions,
   highlightOptions,
-  eraserOptions,
   shapeOptions,
   selectOptions,
   selectionIds,
@@ -275,6 +280,11 @@ function PageViewComponent({
   const runCanvasesRef = useRef<Map<number, HTMLCanvasElement>>(new Map());
   const runsRef = useRef<StrokeRun[]>([]);
   const ratioRef = useRef(1);
+  // Part of the page the ink layers currently rasterise (see InkRegion).
+  const regionRef = useRef<InkRegion | null>(null);
+  const rotationRef = useRef(rotation);
+  rotationRef.current = rotation;
+  const regionRafRef = useRef<number | null>(null);
   const wetCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const wetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
 
@@ -741,6 +751,62 @@ function PageViewComponent({
     attachSelectionHandlers(move, up);
   }
 
+  // Which slice of the page needs its own pixels: the visible box plus a margin,
+  // so a scroll inside the margin keeps the bitmap and needs no repaint.
+  const computeRegion = useCallback(
+    (width: number, height: number): InkRegion => {
+      const full: InkRegion = { x: 0, y: 0, w: width, h: height };
+      const surface = surfaceRef.current;
+      if (!surface || width <= 0 || height <= 0) return full;
+      // A rotated page has an axis-aligned screen box that no longer maps to page
+      // space; keep the whole page there (the ratio cap still bounds it).
+      if (Math.round(rotationRef.current) % 360 !== 0) return full;
+      const viewer = surface.closest(".viewer") as HTMLElement | null;
+      if (!viewer) return full;
+      const sr = surface.getBoundingClientRect();
+      const vr = viewer.getBoundingClientRect();
+      const cssScale = sr.width / width;
+      const k = cssScale > 0.01 ? cssScale : 1;
+      const tightX0 = Math.max(0, (vr.left - sr.left) / k);
+      const tightY0 = Math.max(0, (vr.top - sr.top) / k);
+      const tightX1 = Math.min(width, (vr.right - sr.left) / k);
+      const tightY1 = Math.min(height, (vr.bottom - sr.top) / k);
+      if (tightX1 <= tightX0 || tightY1 <= tightY0) return full;
+      const current = regionRef.current;
+      if (
+        current &&
+        tightX0 >= current.x + INK_REGION_MIN_EDGE &&
+        tightY0 >= current.y + INK_REGION_MIN_EDGE &&
+        tightX1 <= current.x + current.w - INK_REGION_MIN_EDGE &&
+        tightY1 <= current.y + current.h - INK_REGION_MIN_EDGE
+      ) {
+        return current;
+      }
+      return {
+        x: Math.max(0, tightX0 - INK_REGION_MARGIN),
+        y: Math.max(0, tightY0 - INK_REGION_MARGIN),
+        w: Math.min(width, tightX1 + INK_REGION_MARGIN) -
+          Math.max(0, tightX0 - INK_REGION_MARGIN),
+        h: Math.min(height, tightY1 + INK_REGION_MARGIN) -
+          Math.max(0, tightY0 - INK_REGION_MARGIN),
+      };
+    },
+    [],
+  );
+
+  // Place a layer over its region. Percentages keep the bitmap glued to the same
+  // part of the page while a zoom step stretches the page (no jump) and are
+  // replaced by the exact pixel geometry on the settled repaint.
+  const placeLayer = useCallback(
+    (canvas: HTMLCanvasElement, region: InkRegion, width: number, height: number) => {
+      canvas.style.left = `${(region.x / width) * 100}%`;
+      canvas.style.top = `${(region.y / height) * 100}%`;
+      canvas.style.width = `${(region.w / width) * 100}%`;
+      canvas.style.height = `${(region.h / height) * 100}%`;
+    },
+    [],
+  );
+
   // Redraw every finished-stroke layer, stacked in drawing order.
   const redrawDry = useCallback((clipNorm?: [number, number, number, number]) => {
     const surface = surfaceRef.current;
@@ -750,12 +816,20 @@ function PageViewComponent({
     if (width <= 0 || height <= 0) return;
 
     const dpr = window.devicePixelRatio || 1;
-    const capScale = Math.sqrt(INK_MAX_CANVAS_PIXELS / Math.max(1, width * height));
-    // Never below one device pixel per CSS pixel: a lower ratio is exactly the
-    // "stretched bitmap" look, so the cap may only trim supersampling above 1x.
+    const region = computeRegion(width, height);
+    regionRef.current = region;
+    // The visible region is small, so it is normally rastered at the exact device
+    // ratio; the cap is only a safety net for an absurdly large viewport and can
+    // never drop below one device pixel per CSS pixel.
+    const capScale = Math.sqrt(
+      INK_MAX_CANVAS_PIXELS / Math.max(1, region.w * region.h),
+    );
     const ratio = Math.min(dpr, Math.max(1, capScale));
-    const pixelWidth = Math.max(1, Math.round(width * ratio));
-    const pixelHeight = Math.max(1, Math.round(height * ratio));
+    const pixelWidth = Math.max(1, Math.round(region.w * ratio));
+    const pixelHeight = Math.max(1, Math.round(region.h * ratio));
+    // Page CSS coordinates -> region pixel coordinates.
+    const offsetX = -region.x * ratio;
+    const offsetY = -region.y * ratio;
     sizeRef.current = { width, height };
     ratioRef.current = ratio;
 
@@ -768,7 +842,7 @@ function PageViewComponent({
       scratch.height = pixelHeight;
     }
     const scratchCtx = scratch.getContext("2d");
-    if (scratchCtx) scratchCtx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    if (scratchCtx) scratchCtx.setTransform(ratio, 0, 0, ratio, offsetX, offsetY);
     scratchCtxRef.current = scratchCtx;
 
     const list = runsRef.current;
@@ -777,16 +851,19 @@ function PageViewComponent({
       const ctx = canvas.getContext("2d");
       if (ctx) clearCanvas(ctx);
     }
+    const wet = wetCanvasRef.current;
+    if (wet) placeLayer(wet, region, width, height);
     for (let i = 0; i < list.length; i++) {
       const canvas = runCanvasesRef.current.get(i);
       if (!canvas) continue;
+      placeLayer(canvas, region, width, height);
       if (canvas.width !== pixelWidth || canvas.height !== pixelHeight) {
         canvas.width = pixelWidth;
         canvas.height = pixelHeight;
       }
       const ctx = canvas.getContext("2d");
       if (!ctx) continue;
-      ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+      ctx.setTransform(ratio, 0, 0, ratio, offsetX, offsetY);
       // A clipped redraw touches only the erased region, which keeps an eraser
       // drag cheap even at high zoom with many strokes on the page.
       const clip = clipNorm
@@ -804,18 +881,23 @@ function PageViewComponent({
         ctx.clip();
       }
       clearCanvas(ctx);
+      const regionX1 = region.x + region.w;
+      const regionY1 = region.y + region.h;
       for (const stroke of list[i].strokes) {
-        if (clip) {
-          const box = strokeBounds(stroke);
-          if (
-            !box ||
-            box[0] * width > clip[0] + clip[2] ||
-            box[2] * width < clip[0] ||
-            box[1] * width > clip[1] + clip[3] ||
-            box[3] * width < clip[1]
-          ) {
-            continue;
-          }
+        const box = strokeBounds(stroke);
+        if (
+          box &&
+          (box[0] * width > regionX1 ||
+            box[2] * width < region.x ||
+            box[1] * width > regionY1 ||
+            box[3] * width < region.y ||
+            (clip !== null &&
+              (box[0] * width > clip[0] + clip[2] ||
+                box[2] * width < clip[0] ||
+                box[1] * width > clip[1] + clip[3] ||
+                box[3] * width < clip[1])))
+        ) {
+          continue;
         }
         if (stroke.tool === "shape") {
           drawShapeStroke(ctx, stroke, width);
@@ -836,6 +918,11 @@ function PageViewComponent({
             stroke.size,
             stroke.edge,
             clip ?? undefined,
+            {
+              offsetX: Math.round(region.x * ratio),
+              offsetY: Math.round(region.y * ratio),
+              scale: ratio,
+            },
           );
         }
       }
@@ -923,6 +1010,11 @@ function PageViewComponent({
             stroke.size,
             stroke.edge,
             box,
+            {
+              offsetX: Math.round((regionRef.current?.x ?? 0) * ratioRef.current),
+              offsetY: Math.round((regionRef.current?.y ?? 0) * ratioRef.current),
+              scale: ratioRef.current,
+            },
           );
         }
       }
@@ -952,15 +1044,28 @@ function PageViewComponent({
     const syncWet = () => {
       const { width, height } = sizeRef.current;
       const ratio = ratioRef.current;
+      const region = regionRef.current;
       if (width <= 0 || height <= 0) return;
-      const pixelWidth = Math.max(1, Math.round(width * ratio));
-      const pixelHeight = Math.max(1, Math.round(height * ratio));
+      if (region) placeLayer(wet, region, width, height);
+      const startX = region?.x ?? 0;
+      const startY = region?.y ?? 0;
+      const pixelWidth = Math.max(1, Math.round((region?.w ?? width) * ratio));
+      const pixelHeight = Math.max(1, Math.round((region?.h ?? height) * ratio));
       if (wet.width !== pixelWidth || wet.height !== pixelHeight) {
         wet.width = pixelWidth;
         wet.height = pixelHeight;
       }
       wetCtxRef.current = wet.getContext("2d");
-      if (wetCtxRef.current) wetCtxRef.current.setTransform(ratio, 0, 0, ratio, 0, 0);
+      if (wetCtxRef.current) {
+        wetCtxRef.current.setTransform(
+          ratio,
+          0,
+          0,
+          ratio,
+          -startX * ratio,
+          -startY * ratio,
+        );
+      }
       if (drawingRef.current && currentStrokeRef.current) {
         scheduleWetDraw();
       } else if (wetCtxRef.current) {
@@ -998,7 +1103,33 @@ function PageViewComponent({
     sync();
     const observer = new ResizeObserver(sync);
     observer.observe(surface);
+    const viewer = surface.closest(".viewer") as HTMLElement | null;
+    const onScroll = () => {
+      if (regionRafRef.current !== null) return;
+      regionRafRef.current = window.requestAnimationFrame(() => {
+        regionRafRef.current = null;
+        const el = surfaceRef.current;
+        const current = regionRef.current;
+        if (!el || !current || sizeRef.current.width <= 0) return;
+        const next = computeRegion(sizeRef.current.width, sizeRef.current.height);
+        if (
+          next.x !== current.x ||
+          next.y !== current.y ||
+          next.w !== current.w ||
+          next.h !== current.h
+        ) {
+          redrawDry();
+          if (!(drawingRef.current && currentStrokeRef.current)) clearWet();
+        }
+      });
+    };
+    viewer?.addEventListener("scroll", onScroll, { passive: true });
     return () => {
+      viewer?.removeEventListener("scroll", onScroll);
+      if (regionRafRef.current !== null) {
+        window.cancelAnimationFrame(regionRafRef.current);
+        regionRafRef.current = null;
+      }
       observer.disconnect();
       if (resizeTimer !== null) {
         window.clearTimeout(resizeTimer);
@@ -1020,7 +1151,7 @@ function PageViewComponent({
       runCanvasesRef.current.clear();
       sizeRef.current = { width: 0, height: 0 };
     };
-  }, [mountCanvas, redrawDry, scheduleWetDraw, drawingRef, clearWet]);
+  }, [mountCanvas, redrawDry, placeLayer, scheduleWetDraw, drawingRef, clearWet]);
 
   // Clear/Undo changes the stroke list; redraw this page if its canvas is mounted.
   useLayoutEffect(() => {
@@ -1034,11 +1165,35 @@ function PageViewComponent({
   // Erase repaints: the bus fires outside React, so a drag costs one clipped
   // canvas repaint per frame and no component render at all.
   useEffect(() => {
-    return inkBusRef.current.subscribe(pageIndex, (rect) => {
+    // An erase drag can fire several dirty boxes per frame; repaint once per
+    // frame over their union so the cost stays one clipped repaint per frame.
+    let frame = 0;
+    let pending: [number, number, number, number] | null = null;
+    const flush = () => {
+      frame = 0;
+      const rect = pending;
+      pending = null;
       if (sizeRef.current.width <= 0) return;
       runsRef.current = recomputeRuns();
       redrawDry(rect ?? undefined);
+    };
+    const unsubscribe = inkBusRef.current.subscribe(pageIndex, (rect) => {
+      if (rect) {
+        pending = pending
+          ? [
+              Math.min(pending[0], rect[0]),
+              Math.min(pending[1], rect[1]),
+              Math.max(pending[0] + pending[2], rect[0] + rect[2]) - Math.min(pending[0], rect[0]),
+              Math.max(pending[1] + pending[3], rect[1] + rect[3]) - Math.min(pending[1], rect[1]),
+            ]
+          : rect;
+      }
+      if (frame === 0) frame = window.requestAnimationFrame(flush);
     });
+    return () => {
+      unsubscribe();
+      if (frame !== 0) window.cancelAnimationFrame(frame);
+    };
   }, [inkBusRef, pageIndex, redrawDry, recomputeRuns]);
 
   // ---- Text selection and links -------------------------------------------
@@ -1539,7 +1694,7 @@ function PageViewComponent({
       eraserPointsRef.current = [point];
       // One undo step per eraser gesture, recorded before the first change.
       onEraseStart(pageIndex);
-      onEraseSegment(pageIndex, [point], eraserRadiusNorm(eraserOptions.size));
+      onEraseSegment(pageIndex, [point], eraserRadiusNorm(mapping.width));
       return;
     }
     if (tool === "read") return;
@@ -1607,7 +1762,7 @@ function PageViewComponent({
         onEraseSegment(
           pageIndex,
           [start, ...fresh],
-          eraserRadiusNorm(eraserOptions.size),
+          eraserRadiusNorm(mapping.width),
         );
       }
       return;

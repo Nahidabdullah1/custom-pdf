@@ -8,7 +8,6 @@ import {
 } from "react";
 import type {
   AnnotationTool,
-  EraserOptions,
   HighlightOptions,
   PenOptions,
   SelectOptions,
@@ -16,8 +15,6 @@ import type {
   ShapeOptions,
 } from "./ink";
 import {
-  ERASER_SIZE_MAX,
-  ERASER_SIZE_MIN,
   HIGHLIGHT_COLORS,
   HIGHLIGHT_SIZE_MAX,
   HIGHLIGHT_SIZE_MIN,
@@ -145,12 +142,6 @@ type InkPillProps = {
   onSelectOptionsChange: (patch: Partial<SelectOptions>) => void;
   selectOpen: boolean;
   onSelectOpenChange: (open: boolean) => void;
-  /** Eraser mode, size and filters used by the next erase gesture. */
-  eraserOptions: EraserOptions;
-  onEraserOptionsChange: (patch: Partial<EraserOptions>) => void;
-  /** Eraser options popover, owned by the viewer like the others. */
-  eraserOpen: boolean;
-  onEraserOpenChange: (open: boolean) => void;
   onDragChange?: (dragging: boolean, pointer?: { x: number; y: number }) => void;
   onSelectTool: (tool: AnnotationTool) => void;
   onExpand: () => void;
@@ -332,10 +323,6 @@ export function InkPill({
   onSelectOptionsChange,
   selectOpen,
   onSelectOpenChange,
-  eraserOptions,
-  onEraserOptionsChange,
-  eraserOpen,
-  onEraserOpenChange,
   onDragChange,
   onSelectTool,
   onExpand,
@@ -369,11 +356,6 @@ export function InkPill({
   const hlPopoverRef = useRef<HTMLDivElement | null>(null);
   const hlButtonRef = useRef<HTMLSpanElement | null>(null);
   const [hlPos, setHlPos] = useState<{ left: number; top: number } | null>(null);
-  const eraserPopoverRef = useRef<HTMLDivElement | null>(null);
-  const eraserButtonRef = useRef<HTMLSpanElement | null>(null);
-  const [eraserPos, setEraserPos] = useState<{ left: number; top: number } | null>(
-    null,
-  );
   const shapePopoverRef = useRef<HTMLDivElement | null>(null);
   const shapeButtonRef = useRef<HTMLSpanElement | null>(null);
   const [shapePos, setShapePos] = useState<{ left: number; top: number } | null>(
@@ -409,9 +391,6 @@ export function InkPill({
   // Live highlighter-size preview: a short bar 8..30 CSS px tall.
   const hlPreview =
     8 + ((highlightOptions.size - HIGHLIGHT_SIZE_MIN) / (HIGHLIGHT_SIZE_MAX - HIGHLIGHT_SIZE_MIN)) * 22;
-  // Live eraser-size preview: a circle 8..26 CSS px wide.
-  const eraserPreview =
-    8 + ((eraserOptions.size - ERASER_SIZE_MIN) / (ERASER_SIZE_MAX - ERASER_SIZE_MIN)) * 18;
 
   // The pill follows the top bar. While it is flush against the bar, hiding
   // the toolbar (normal window) or the whole chrome (fullscreen) lifts it by
@@ -641,30 +620,6 @@ export function InkPill({
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [highlightOpen, onHighlightOpenChange]);
 
-  // Eraser options popover: the same measured placement as the other two.
-  useLayoutEffect(() => {
-    if (!eraserOpen) return;
-    const pill = pillRef.current;
-    const pop = eraserPopoverRef.current;
-    if (!pill || !pop) return;
-    const pr = pill.getBoundingClientRect();
-    const pw = pop.offsetWidth || 196;
-    const ph = pop.offsetHeight || 190;
-    const gap = 8;
-    const edge = 8;
-    let left = vertical ? pr.right + gap : pr.left;
-    let top = vertical ? pr.top : pr.bottom + gap;
-    if (left + pw > window.innerWidth - edge) {
-      left = vertical ? pr.left - pw - gap : window.innerWidth - pw - edge;
-    }
-    if (left < edge) left = edge;
-    if (top + ph > window.innerHeight - edge) {
-      top = pr.top - ph - gap;
-    }
-    if (top < edge) top = edge;
-    setEraserPos({ left: left - pr.left, top: top - pr.top });
-  }, [eraserOpen, vertical, resizeTick, pos, shownTop]);
-
   // Shape options popover: the same measured placement as the other cards.
   useLayoutEffect(() => {
     if (!shapeOpen) return;
@@ -738,19 +693,6 @@ export function InkPill({
     window.addEventListener("pointerdown", onDown, true);
     return () => window.removeEventListener("pointerdown", onDown, true);
   }, [selectOpen, onSelectOpenChange]);
-
-  useEffect(() => {
-    if (!eraserOpen) return;
-    const onDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (eraserPopoverRef.current?.contains(target)) return;
-      if (eraserButtonRef.current?.contains(target)) return;
-      onEraserOpenChange(false);
-    };
-    window.addEventListener("pointerdown", onDown, true);
-    return () => window.removeEventListener("pointerdown", onDown, true);
-  }, [eraserOpen, onEraserOpenChange]);
 
   // The clear confirmation cancels itself so a stray first click cannot leave
   // the trash armed forever.
@@ -900,22 +842,16 @@ export function InkPill({
         </button>
         <span className="ink-pill-corner" aria-hidden="true" />
       </span>
-      <span className="ink-pill-pen" ref={eraserButtonRef}>
-        <button
-          type="button"
-          className="ink-pill-btn"
-          aria-label="Eraser"
-          aria-pressed={tool === "eraser"}
-          data-tooltip={tool === "eraser" ? "Eraser options" : "Eraser"}
-          onClick={() => {
-            if (tool === "eraser") onEraserOpenChange(!eraserOpen);
-            else onSelectTool("eraser");
-          }}
-        >
-          <EraserIcon />
-        </button>
-        <span className="ink-pill-corner" aria-hidden="true" />
-      </span>
+      <button
+        type="button"
+        className="ink-pill-btn"
+        aria-label="Eraser"
+        aria-pressed={tool === "eraser"}
+        data-tooltip="Eraser (deletes the whole item)"
+        onClick={() => onSelectTool("eraser")}
+      >
+        <EraserIcon />
+      </button>
       <span className="ink-pill-pen" ref={shapeButtonRef}>
         <button
           type="button"
@@ -1309,78 +1245,6 @@ export function InkPill({
             >
               Snap
             </button>
-          </div>
-        </div>
-      )}
-      {eraserOpen && (
-        <div
-          ref={eraserPopoverRef}
-          className={`ink-pen-popover${vertical ? " ink-pen-popover--vertical" : ""}`}
-          role="dialog"
-          aria-label="Eraser options"
-          style={{
-            left: `${eraserPos?.left ?? 0}px`,
-            top: `${eraserPos?.top ?? 0}px`,
-            visibility: eraserPos ? "visible" : "hidden",
-          }}
-          onPointerDown={(e) => e.stopPropagation()}
-        >
-          <div className="ink-pen-row" role="group" aria-label="Eraser mode">
-            <button
-              type="button"
-              className="ink-eraser-mode"
-              aria-pressed={eraserOptions.mode === "whole"}
-              onClick={() => onEraserOptionsChange({ mode: "whole" })}
-            >
-              Whole stroke
-            </button>
-            <button
-              type="button"
-              className="ink-eraser-mode"
-              aria-pressed={eraserOptions.mode === "partial"}
-              onClick={() => onEraserOptionsChange({ mode: "partial" })}
-            >
-              Partial
-            </button>
-          </div>
-          <div className="ink-pen-row" role="group" aria-label="Erase targets">
-            <button
-              type="button"
-              className="ink-eraser-filter"
-              aria-pressed={eraserOptions.penOnly}
-              onClick={() => onEraserOptionsChange({ penOnly: !eraserOptions.penOnly })}
-            >
-              Pen only
-            </button>
-            <button
-              type="button"
-              className="ink-eraser-filter"
-              aria-pressed={eraserOptions.highlightOnly}
-              onClick={() =>
-                onEraserOptionsChange({ highlightOnly: !eraserOptions.highlightOnly })
-              }
-            >
-              Highlighter only
-            </button>
-          </div>
-          <div className="ink-pen-size">
-            <input
-              className="ink-eraser-range"
-              type="range"
-              min={ERASER_SIZE_MIN}
-              max={ERASER_SIZE_MAX}
-              step={1}
-              value={eraserOptions.size}
-              aria-label="Eraser size"
-              onChange={(e) =>
-                onEraserOptionsChange({ size: Number(e.target.value) })
-              }
-            />
-            <span
-              className="ink-eraser-preview"
-              aria-hidden="true"
-              style={{ width: `${eraserPreview}px`, height: `${eraserPreview}px` }}
-            />
           </div>
         </div>
       )}
